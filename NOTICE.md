@@ -1,0 +1,55 @@
+# 第三方组件与发布合规说明（NOTICE）
+
+> 本文档是工程内的合规清单，不构成法律意见；正式商用发布前如对许可条款有疑问，建议向对应版权方确认。
+
+## 1. 本项目
+
+- 名称：离线白板（Offline Whiteboard）
+- 代码许可：MIT（见 `LICENSE`）
+- 不包含云端服务、账号系统或联网功能；用户内容只保存在本机 `%APPDATA%\离线白板`。
+
+## 2. tldraw SDK 3.15.6（重点）
+
+- 引擎：[tldraw](https://github.com/tldraw/tldraw) 3.15.6（`pnpm-lock.yaml` 锁定）。
+- 许可：**tldraw license**（source-available，**不是** MIT / Apache）。包内 `LICENSE.md` 指向 tldraw 的许可页面。
+- 3.x 许可要点（[v3.0.0 发布说明](https://tldraw.dev/releases/v3.0.0)、[License 文档](https://tldraw.dev/community/license)）：
+  - 显示 **“Made with tldraw” 水印**时，允许在商业与非商业项目中使用；
+  - 去掉水印需要购买 Business License / 商业许可；
+  - **不得移除、隐藏或以其他方式绕过水印**。
+- 本项目的实现方式：`software/离线白板/resources/app/index.html` 是包含 tldraw 运行时的单文件构建，右下角保留水印（DOM 中为 `.tl-watermark_SEE-LICENSE`，title 为 `made with tldraw`）。水印属于许可要求，不应作为 UI 清理对象。
+- 后续注意：
+  - **tldraw SDK 4.0（2025-09）起要求生产环境提供 license key**（Trial / 商业 / 非商业 Hobby，见 [License key 文档](https://tldraw.dev/sdk-features/license-key)）。本项目**没有**升级到 4.x；不要在没有取得密钥/许可的情况下升级 tldraw 主版本。
+  - 如果未来希望去掉水印或闭源商业化，需要先取得 tldraw 的商业许可。
+- 对 tldraw 源码的构建期补丁（`scripts/patch-tldraw.mjs`：降低 `streamline`、调整内部刷新 tick）只修改本地运行时行为，不改变其许可归属；再分发时仍受 tldraw license 约束。
+
+## 3. 其他第三方组件
+
+| 组件 | 用途 | 许可 |
+|---|---|---|
+| Electron / Chromium | 桌面壳、运行时 | MIT 类 + Chromium 第三方声明（`software/离线白板/LICENSES.chromium.html` 随包保留） |
+| React、React DOM | UI 运行时 | MIT |
+| Vite、@vitejs/plugin-react、vite-plugin-singlefile | 构建工具 | MIT |
+| perfect-freehand（经 tldraw 使用） | 压感笔迹算法 | MIT |
+
+发布软件文件夹时请保留：`LICENSE`、`NOTICE.md`、`LICENSES.chromium.html` 以及软件目录内各包的许可声明。
+
+## 4. 字体与生成内容
+
+- `brush_text` / `art_text` 使用**用户 Windows 系统已安装的字体**（如华文行楷 `STXingkai`、楷体 `STKaiti` 等）栅格化后转成笔迹/位图。本项目**不打包、不再分发**这些字体文件。
+- 用户在自己电脑上用系统字体生成文字输出，通常属于系统字体的正常使用范围；但不要把系统字体文件（`.ttf/.ttc`）随软件分发。
+- 默认字体缺失时会回退到系统通用字体/浏览器回退字体，不保证特定字形效果。
+
+## 5. 画布示例内容与宣发物料（发布前检查）
+
+画布中可能出现的第三方受版权保护内容**不属于软件本体**，但若被截图/录屏用于商店页面、README 首页图、宣发视频，会构成对外展示：
+
+- [ ] **不要**在截图/宣发中展示《CLANNAD》古河渚的描摹画、桌面壁纸或任何第三方动漫/游戏角色、商标、壁纸图。当前白板里的视觉子代理画作仅为能力测试留下的草稿，发布前请清理或改用独立“示例板”。
+- [ ] 推荐示例素材：自绘的小橘猫、自己写的书法/笔迹（用系统字体生成的“江山如画 / 行云流水”）、原创草图/思维导图/便签布局。
+- [ ] 宣发中对比 Microsoft Whiteboard 时只做**事实性、指名性比较**（例如“类似微软白板的局部擦除体验”），不要使用微软 Logo/截图/UI 素材，也不要暗示官方合作或背书。
+- [ ] 视频配乐/音效使用 CC0 或已获授权素材，或使用无配乐字幕版；不要使用动漫原声、商业歌曲。
+- [ ] “离线白板 / Offline Whiteboard”作为产品名发布前可再自行做一次商标近似检索；避免使用与现有制品过于接近的图标/名称。
+- [ ] 软件安装包/压缩包中不包含用户自己的白板内容、备份文件或 `%APPDATA%` 数据。
+
+## 6. 一句话结论
+
+**只要（1）保留 tldraw 水印与许可声明、（2）不打包系统字体、（3）宣发和示例内容不使用第三方动漫角色/壁纸/商业音乐/微软素材，当前软件本体不存在明显的版权或商标冲突。** 最大的许可变量是 tldraw：3.15.6 + 水印可用；升级 4.x 或去水印前需取得授权。

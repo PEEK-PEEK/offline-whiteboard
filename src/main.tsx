@@ -4,11 +4,15 @@ import { Tldraw, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
+import { PartialDrawShapeUtil, PartialEraserTool } from './partialEraser'
 
 const DOT_SPACING = 24 // 点阵逻辑间距(px,页面坐标)
 const BOARDS_KEY = 'dsh-boards-v1'
 const BG_KEY = 'dsh-bg-mode-v1'
 const AGENT_ENABLED_KEY = 'dsh-agent-enabled-v1' // AI 协作开关,默认关
+// 自定义 tldraw 扩展(模块级常量:保持引用稳定,避免重复注册)
+const SHAPE_UTILS = [PartialDrawShapeUtil]
+const CUSTOM_TOOLS = [PartialEraserTool]
 
 type Board = { id: string; name: string }
 type BgMode = 'dots' | 'grid' | 'plain'
@@ -757,6 +761,8 @@ function App() {
         key={currentId}
         persistenceKey={`offline-whiteboard-${currentId}`}
         inferDarkMode
+        shapeUtils={SHAPE_UTILS}
+        tools={CUSTOM_TOOLS}
         onMount={handleMount}
       />
       <div className="dsh-toolbar">
@@ -881,7 +887,7 @@ function App() {
             <div className="dsh-help-title">使用帮助 <button className="dsh-help-close" onClick={() => setHelpOpen(false)}>×</button></div>
             <div className="dsh-help-sec">鼠标 / 画布</div>
             <div>中键拖拽 = 平移画布 · 滚轮 = 围绕光标平滑缩放 · 空格 + 拖拽 = 平移</div>
-            <div>工具栏 = 选择 / 画笔 / 橡皮(整笔擦除) / 图形 / 箭头 / 文字 / 便签 / 图片</div>
+            <div>工具栏 = 选择 / 画笔 / 橡皮(笔迹局部擦除，非笔迹形状整块擦除) / 图形 / 箭头 / 文字 / 便签 / 图片</div>
             <div className="dsh-help-sec">数位笔(Windows Ink)</div>
             <div>靠近笔尖键按住 = 画笔 · 靠后键按住 = 套索框选 · 两键同按 = 平移 · 笔尾 = 橡皮</div>
             <div>也可在驱动里映射 Ctrl+Alt+1(画笔) / Ctrl+Alt+2(框选);落笔中误触不会打断</div>

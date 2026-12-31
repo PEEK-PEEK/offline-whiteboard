@@ -88,7 +88,7 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 | `summary.texts` | 所有有文字的形状及文字（便签、文本、图形标签、箭头标签） |
 | `summary.regions` | 按邻近关系（包围盒扩展 16px 重叠）聚类的区域：`id, bounds, shapeIds, shapeCount, textCount` |
 | `shapes[]` | 非笔迹形状：`id,type,order,bounds,rotation,color,opacity,locked,parentId,frame?,text?`；geo 另有 `geo,w,h,fill,dash,size`；arrow/line 有 `start/end` 页面坐标；image 有 `assetId, asset`；frame 有 `name,w,h` |
-| `ink[]` | 每条手绘笔迹（draw）：`id, bounds, color, size, pointCount, sampledPoints`（最多 16 点简化折线，页面坐标） |
+| `ink[]` | 每条手绘笔迹（draw）：`id, bounds, color, size, pointCount, sampledPoints`（最多 16 点简化折线，页面坐标）；若用户用局部橡皮擦过部分墨迹会带 `masked:true, maskCount:N`（原笔迹数据仍保留，`pointCount/sampledPoints` 是完整原笔画；实际可见效果以导出的 PNG/SVG 为准） |
 | `connections[]` | 箭头/绑定：`id, type, fromId, toId, props`（`toId` 对应 `shapes[].id`） |
 | `artifacts` | `image: {format,width,height,file}`、`svg: {format,file}` |
 

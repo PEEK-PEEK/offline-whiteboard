@@ -14,4 +14,13 @@ fs.copyFileSync(path.join(root, 'main.js'), path.join(appDir, 'main.js'))
 fs.copyFileSync(path.join(root, 'preload.js'), path.join(appDir, 'preload.js'))
 fs.mkdirSync(path.join(appDir, 'agent'), { recursive: true })
 fs.copyFileSync(path.join(root, 'agent', 'whiteboard-mcp.mjs'), path.join(appDir, 'agent', 'whiteboard-mcp.mjs'))
+// 发布合规与用户文档(软件目录内保留一份,便于直接出库)
+const swDir = path.join(root, 'software', '离线白板')
+for (const [src, dst] of [
+  [path.join(root, 'NOTICE.md'), path.join(swDir, 'NOTICE.md')],
+  [path.join(root, 'LICENSE'), path.join(swDir, 'LICENSE-离线白板.txt')],
+  [path.join(root, 'docs', '使用说明书.md'), path.join(swDir, '使用说明书.md')],
+]) {
+  if (fs.existsSync(src)) fs.copyFileSync(src, dst)
+}
 console.log('[sync-software] 已同步 index.html / main.js / preload.js / agent/whiteboard-mcp.mjs 到', appDir)

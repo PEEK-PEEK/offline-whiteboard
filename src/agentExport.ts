@@ -164,6 +164,9 @@ export function buildCanvasExport(editor: Editor, opts: { boardId: string; board
         }
       }
       const simplified = samplePoints(pagePts, 16).map((pt) => [pt.x, pt.y])
+      const maskCount = Array.isArray((shape.meta as { dshMasks?: unknown } | undefined)?.dshMasks)
+        ? ((shape.meta as { dshMasks?: unknown[] }).dshMasks?.length ?? 0)
+        : 0
       const item = {
         id: shape.id,
         bounds: b,
@@ -171,6 +174,7 @@ export function buildCanvasExport(editor: Editor, opts: { boardId: string; board
         size: p.size ?? 'm',
         pointCount,
         sampledPoints: simplified, // 简化路径(最多16点,页面坐标)
+        ...(maskCount > 0 ? { masked: true, maskCount } : {}),
         ...(b ? { _type: type } : {}),
       }
       ink.push(item)
@@ -273,7 +277,7 @@ export function buildCanvasExport(editor: Editor, opts: { boardId: string; board
     board: { id: opts.boardId, name: opts.boardName },
     units: {
       coordinateSystem: 'page coordinates, origin at page origin, x→right, y→down; bounds are [x,y,w,h] AABB',
-      note: 'shapes bounds are absolute page coordinates; ink sampledPoints are simplified polylines in page coordinates',
+      note: 'shapes bounds are absolute page coordinates; ink sampledPoints are simplified polylines in page coordinates; ink.masked=true means the stroke was partially erased by the user (maskCount = number of eraser passes) — pointCount/sampledPoints still describe the original stroke while rendered PNG/SVG reflect the masks',
     },
     viewport: {
       camera: { x: r2(cam.x), y: r2(cam.y), z: r2(cam.z) },
