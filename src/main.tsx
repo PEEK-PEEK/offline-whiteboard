@@ -4,7 +4,7 @@ import { Tldraw, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
 
 const DOT_SPACING = 24 // 点阵逻辑间距(px,页面坐标)
-const ERASER_R = 20 // 局部擦除半径(页面单位)
+const ERASER_R = 10 // 擦除半径(页面单位)= 遮盖线 XL 宽度的一半
 const BOARDS_KEY = 'dsh-boards-v1'
 const BG_KEY = 'dsh-bg-mode-v1'
 
@@ -19,7 +19,6 @@ function loadBoards(): Board[] {
       if (Array.isArray(arr) && arr.length > 0) return arr
     }
   } catch {}
-  // 迁移兼容:沿用旧版 persistenceKey,老数据无缝保留
   return [{ id: 'v1', name: '我的白板' }]
 }
 
@@ -160,7 +159,6 @@ function setupPenButtons(editor: Editor): () => void {
   let ctrlAlt2Down = false
 
   // 工具镜像:本模块设定时立即更新;外部变化(工具栏点击等)由轮询同步。
-  // 不在手势激活时读 getCurrentToolId()——setCurrentTool 有异步提交窗口。
   let toolMirror = 'select'
   const pollTimer = setInterval(() => {
     toolMirror = editor.getCurrentToolId()
@@ -266,17 +264,24 @@ function setupPenButtons(editor: Editor): () => void {
   }
 }
 
-/* ================= 局部擦除:把被橡皮划过的笔画几何分割(一变多) ================= */
-type ErasePt = { x: number; y: number; pressure?: number }
+/* ================= 遮盖式局部橡皮擦 ================= */
+// 擦除 = 画一条背景色粗线(遮盖线)盖住笔迹 + 松手时对路径做几何分割。
+// 原笔画数据在分割前零改动(无视觉变化);分割后一变多(微软白板语义);
+// 分割产生的断口瑕疵被背景色遮盖线盖住。遮盖线锁定不可选中。
+type ErasePt = { x: number; y: number }
 type EraseSegment = { type?: string; points?: ErasePt[]; path?: { points: ErasePt[] } }
 
-function setupPixelEraser(editor: Editor): () => void {
+function setupMaskEraser(editor: Editor): () => void {
   const container = editor.getContainer()
-  const R = ERASER_R
   let erasing = false
+  let markId: string | null = null
+  let maskId: string | null = null
+  let basePage: { x: number; y: number } | null = null
+  let localPts: ErasePt[] = []
+  let pathPts: { x: number; y: number }[] = [] // 页面坐标采样路径(供分割)
   let lastPage: { x: number; y: number } | null = null
 
-  // 橡皮光标圈:eraser 工具悬停/拖拽时显示
+  // 橡皮光标圈
   const cursor = document.createElement('div')
   cursor.className = 'dsh-eraser-cursor'
   cursor.style.opacity = '0'
@@ -285,7 +290,7 @@ function setupPixelEraser(editor: Editor): () => void {
   const placeCursor = (e: PointerEvent) => {
     const cam = editor.getCamera()
     const rect = container.getBoundingClientRect()
-    const size = Math.max(10, R * 2 * cam.z)
+    const size = Math.max(10, ERASER_R * 2 * cam.z)
     cursor.style.width = `${size}px`
     cursor.style.height = `${size}px`
     cursor.style.left = `${e.clientX - rect.left - size / 2}px`
@@ -297,10 +302,79 @@ function setupPixelEraser(editor: Editor): () => void {
   const toPage = (e: PointerEvent) => {
     const cam = editor.getCamera()
     const rect = container.getBoundingClientRect()
-    // 相机语义(实测标定):page = screen/z - cam
     return {
       x: (e.clientX - rect.left) / cam.z - cam.x,
       y: (e.clientY - rect.top) / cam.z - cam.y,
+    }
+  }
+
+  // 当前主题的遮盖色:tldraw 颜色主题化,'white' 浅色渲染白、暗色渲染暗
+  const maskColor = () => 'white'
+
+  const active = () => editor.getCurrentToolId() === 'eraser'
+  const isEraseInput = (e: PointerEvent) => {
+    if (e.pointerType === 'pen') return (e.buttons & 1) !== 0 || (e.buttons & 32) !== 0 || e.button === 5
+    return (e.buttons & 1) !== 0
+  }
+
+  const anyEd = editor as unknown as {
+    mark?: () => string
+    batch?: (fn: () => void) => void
+    history?: { squashToMark?: (markId: string) => void }
+  }
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (!active() || !isEraseInput(e)) return
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    erasing = true
+    const p0 = toPage(e)
+    basePage = p0
+    pathPts = [p0]
+    localPts = [{ x: 0, y: 0 }]
+    lastPage = p0
+    try { markId = typeof anyEd.mark === 'function' ? anyEd.mark() : null } catch { markId = null }
+    editor.createShape({
+      type: 'draw',
+      x: p0.x,
+      y: p0.y,
+      isLocked: false,
+      props: {
+        color: maskColor(),
+        size: 'xl',
+        segments: [{ type: 'free', points: [{ x: 0, y: 0 }] }],
+      },
+      meta: { dshMask: true },
+    })
+    // createShape 返回?记录 id:遍历找最新 meta shape
+    const shapes = editor.getCurrentPageShapes()
+    const mine = shapes.filter((s) => (s.meta as Record<string, unknown> | undefined)?.dshMask)
+    maskId = (mine[mine.length - 1]?.id as string) ?? null
+    try { container.setPointerCapture(e.pointerId) } catch {}
+  }
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (!active()) {
+      if (cursor.style.opacity !== '0') hideCursor()
+      return
+    }
+    placeCursor(e)
+    if (!erasing || !isEraseInput(e)) return
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    const cur = toPage(e)
+    const dist = lastPage ? Math.hypot(cur.x - lastPage.x, cur.y - lastPage.y) : 0
+    if (dist > 2) {
+      // 距上次采样 >2 页面单位才追加(降噪)
+      localPts.push({ x: cur.x - (basePage?.x ?? 0), y: cur.y - (basePage?.y ?? 0) })
+      pathPts.push(cur)
+      if (maskId) {
+        editor.updateShape({
+          id: maskId,
+          props: { segments: [{ type: 'free', points: localPts }] },
+        })
+      }
+      lastPage = cur
     }
   }
 
@@ -316,85 +390,69 @@ function setupPixelEraser(editor: Editor): () => void {
     return Math.hypot(px - (ax + t * dx), py - (ay + t * dy))
   }
 
-  const runBatched = (fn: () => void) => {
-    const anyEd = editor as unknown as { batch?: (fn: () => void) => void }
-    if (typeof anyEd.batch === 'function') anyEd.batch(fn)
-    else fn()
-  }
-
-  // 对"橡皮本帧移动线段 a→b"做局部擦除:遍历附近 draw 形状,把
-  // 落入橡皮半径的点剔除,连续保留段重组为新形状(一笔变多笔),
-  // 样式/压感/坐标全部保留,操作合并为单个撤销单元。
-  const eraseSeg = (a: { x: number; y: number }, b: { x: number; y: number }) => {
-    console.log('[eraser] seg a=' + a.x.toFixed(2) + ',' + a.y.toFixed(2) + ' b=' + b.x.toFixed(2) + ',' + b.y.toFixed(2))
+  // 对路径逐段做几何分割:剔除落入橡皮半径的点,连续保留段重组为独立形状
+  const erasePath = () => {
+    if (pathPts.length < 2) return
     const shapes = editor.getCurrentPageShapes()
-    const minX = Math.min(a.x, b.x) - R
-    const maxX = Math.max(a.x, b.x) + R
-    const minY = Math.min(a.y, b.y) - R
-    const maxY = Math.max(a.y, b.y) + R
+    const minX = Math.min(...pathPts.map((p) => p.x)) - ERASER_R
+    const maxX = Math.max(...pathPts.map((p) => p.x)) + ERASER_R
+    const minY = Math.min(...pathPts.map((p) => p.y)) - ERASER_R
+    const maxY = Math.max(...pathPts.map((p) => p.y)) + ERASER_R
     for (const shape of shapes) {
       if (shape.type !== 'draw') continue
-      const geom = editor.getShapeGeometry(shape)
-      if (!geom) continue
-      // geometry.bounds 是 shape 局部坐标,加回位置得到页面 AABB
-      const bounds = {
-        minX: geom.bounds.minX + shape.x,
-        maxX: geom.bounds.maxX + shape.x,
-        minY: geom.bounds.minY + shape.y,
-        maxY: geom.bounds.maxY + shape.y,
+      if ((shape.meta as Record<string, unknown> | undefined)?.dshMask) continue // 不分割遮盖线
+      const bounds = editor.getShapeGeometry(shape).bounds
+      const pb = {
+        minX: bounds.minX + shape.x,
+        maxX: bounds.maxX + shape.x,
+        minY: bounds.minY + shape.y,
+        maxY: bounds.maxY + shape.y,
       }
-      if (!bounds) continue
-      if (bounds.maxX < minX || bounds.minX > maxX || bounds.maxY < minY || bounds.minY > maxY) continue
-      const props = shape.props as {
-        segments?: EraseSegment[]
-        scale?: number
-      }
+      if (pb.maxX < minX || pb.minX > maxX || pb.maxY < minY || pb.minY > maxY) continue
+      const props = shape.props as { segments?: EraseSegment[]; scale?: number }
       const segments = props?.segments
       if (!segments || segments.length === 0) continue
       const scale = typeof props.scale === 'number' && props.scale > 0 ? props.scale : 1
       let changed = false
       const newSegments: EraseSegment[] = []
       for (const seg of segments) {
-        // 兼容两种 segment 形态:新版 { type, points } 与旧版 { type, path: { points } }
         const pts: ErasePt[] | undefined = Array.isArray(seg.points) ? seg.points : seg.path?.points
         if (!pts || pts.length === 0) { newSegments.push(seg); continue }
-        const inside = pts.map((p) =>
-          distToSeg(shape.x + p.x * scale, shape.y + p.y * scale, a.x, a.y, b.x, b.y) <= R + 1,
-        )
+        // 判定:任一路径段与点的距离 ≤ 半径+容差
+        const inside = pts.map((p) => {
+          const px = shape.x + p.x * scale
+          const py = shape.y + p.y * scale
+          for (let i = 1; i < pathPts.length; i++) {
+            if (distToSeg(px, py, pathPts[i - 1].x, pathPts[i - 1].y, pathPts[i].x, pathPts[i].y) <= ERASER_R + 1) return true
+          }
+          return false
+        })
         if (!inside.some(Boolean)) { newSegments.push(seg); continue }
         changed = true
         let cur: ErasePt[] = []
         for (let i = 0; i < pts.length; i++) {
           if (!inside[i]) cur.push(pts[i])
           else {
-            if (cur.length >= 2) {
-              newSegments.push(
-                seg.path ? { type: seg.type, path: { points: cur } } : { type: seg.type, points: cur },
-              )
-            }
+            if (cur.length >= 2) newSegments.push(seg.path ? { type: seg.type, path: { points: cur } } : { type: seg.type, points: cur })
             cur = []
           }
         }
-        if (cur.length >= 2) {
-          newSegments.push(
-            seg.path ? { type: seg.type, path: { points: cur } } : { type: seg.type, points: cur },
-          )
-        }
+        if (cur.length >= 2) newSegments.push(seg.path ? { type: seg.type, path: { points: cur } } : { type: seg.type, points: cur })
       }
       if (!changed) continue
-      console.log('[eraser] split shape newSegs=' + newSegments.length + ' keptPts=' + newSegments.map(s2 => (s2.points ?? s2.path?.points)?.length).join(','))
+      const runBatched = (fn: () => void) => {
+        const anyEd = editor as unknown as { batch?: (fn: () => void) => void }
+        if (typeof anyEd.batch === 'function') anyEd.batch(fn)
+        else fn()
+      }
       runBatched(() => {
         editor.deleteShape(shape.id)
         if (newSegments.length > 0) {
-          // 每段独立成一个 draw 形状:擦断后两段可各自选中/移动(微软白板语义)
           const newShapes = newSegments.map((seg) => {
             const pts: ErasePt[] = Array.isArray(seg.points) ? seg.points : seg.path?.points ?? []
             const minX = Math.min(...pts.map((p) => p.x))
             const minY = Math.min(...pts.map((p) => p.y))
-            const shifted = pts.map((p) => ({
-              x: (p.x - minX) / scale,
-              y: (p.y - minY) / scale,
-            }))
+            const shifted = pts.map((p) => ({ x: (p.x - minX) / scale, y: (p.y - minY) / scale }))
             const segOut: EraseSegment = seg.path
               ? { type: seg.type, path: { points: shifted } }
               : { type: seg.type, points: shifted }
@@ -414,51 +472,24 @@ function setupPixelEraser(editor: Editor): () => void {
     }
   }
 
-  const active = () => editor.getCurrentToolId() === 'eraser'
-  const isEraseInput = (e: PointerEvent) => {
-    if (e.pointerType === 'pen') return (e.buttons & 1) !== 0 || (e.buttons & 32) !== 0 || e.button === 5
-    return (e.buttons & 1) !== 0
-  }
-
-  // 撤销合并:拖拽开始打历史标记,每帧实时擦,结束时把标记后的
-  // 全部历史压成一条——一次拖拽 = 一次 Ctrl+Z 全撤
-  const anyHist = editor.history as unknown as { squashToMark?: (markId: string) => void }
-  const anyEdMark = editor as unknown as { mark?: () => string }
-  let eraseMarkId: string | null = null
-
-  const onPointerDown = (e: PointerEvent) => {
-    if (!active() || !isEraseInput(e)) return
-    e.preventDefault()
-    e.stopImmediatePropagation()
-    erasing = true
-    lastPage = toPage(e)
-    try {
-      eraseMarkId = typeof anyEdMark.mark === 'function' ? anyEdMark.mark() : null
-    } catch { eraseMarkId = null }
-    eraseSeg(lastPage, lastPage)
-    try { container.setPointerCapture(e.pointerId) } catch {}
-  }
-  const onPointerMove = (e: PointerEvent) => {
-    if (!active()) {
-      if (cursor.style.opacity !== '0') hideCursor()
-      return
-    }
-    placeCursor(e)
-    if (!erasing || !isEraseInput(e)) return
-    e.preventDefault()
-    e.stopImmediatePropagation()
-    const cur = toPage(e)
-    if (lastPage) eraseSeg(lastPage, cur)
-    lastPage = cur
-  }
   const onPointerUp = (e: PointerEvent) => {
     if (!erasing) return
     erasing = false
-    lastPage = null
+    // 1. 先合并遮盖线历史……顺序调整:先分割(在 mark 有效期内),再 squash
+    erasePath()
+    // 2. 遮盖线锁定:防止被框选误移动(移动会露出未擦除的数据)
     try {
-      if (eraseMarkId && typeof anyHist.squashToMark === 'function') anyHist.squashToMark(eraseMarkId)
+      if (maskId) editor.updateShape({ id: maskId, isLocked: true })
     } catch {}
-    eraseMarkId = null
+    try {
+      if (markId && typeof anyEd.history?.squashToMark === 'function') anyEd.history.squashToMark(markId)
+    } catch {}
+    markId = null
+    maskId = null
+    basePage = null
+    localPts = []
+    pathPts = []
+    lastPage = null
     try { container.releasePointerCapture(e.pointerId) } catch {}
     e.preventDefault()
     e.stopImmediatePropagation()
@@ -478,27 +509,26 @@ function setupPixelEraser(editor: Editor): () => void {
   }
 }
 
-/* ================= 点阵质感层 ================= */
+/* ================= 点阵质感层(GPU transform,无重绘) ================= */
 function setupDots(editor: Editor): () => void {
   const container = editor.getContainer()
   const dots = document.createElement('div')
   dots.className = 'dsh-dots'
   container.insertBefore(dots, container.firstChild)
 
-  let lastKey = ''
+  let lastCam = ''
   let raf = 0
   const tick = () => {
     const cam = editor.getCamera()
     const key = `${cam.x},${cam.y},${cam.z}`
-    if (key !== lastKey) {
-      lastKey = key
-      const origin = editor.pageToScreen({ x: 0, y: 0 })
-      const unit = editor.pageToScreen({ x: 1, y: 0 })
-      const scale = unit.x - origin.x
-      const rect = container.getBoundingClientRect()
-      const bg = DOT_SPACING * scale
-      dots.style.backgroundSize = `${bg}px ${bg}px`
-      dots.style.backgroundPosition = `${origin.x - rect.left}px ${origin.y - rect.top}px`
+    if (key !== lastCam) {
+      lastCam = key
+      // 层内 pattern 固定 24px,用 GPU 合成对齐 page 原点与缩放:
+      // screen(page) = (page + cam) * z → 相位 tx = cam.x*z (mod 24z) - 24z
+      const period = DOT_SPACING * cam.z
+      const tx = ((cam.x * cam.z) % period + period) % period - period
+      const ty = ((cam.y * cam.z) % period + period) % period - period
+      dots.style.transform = `translate(${tx}px, ${ty}px) scale(${cam.z})`
     }
     raf = requestAnimationFrame(tick)
   }
@@ -529,7 +559,6 @@ function App() {
     try { localStorage.setItem(BOARDS_KEY, JSON.stringify(next)) } catch {}
   }
 
-  // 首次加载也落盘,保证列表可预测
   useEffect(() => {
     try {
       if (!localStorage.getItem(BOARDS_KEY)) localStorage.setItem(BOARDS_KEY, JSON.stringify(boards))
@@ -551,6 +580,14 @@ function App() {
     setBg(next)
     try { localStorage.setItem(BG_KEY, next) } catch {}
     if (editorRef.current) applyBg(editorRef.current, next)
+    // 遮盖线重上色:深浅背景切换时,把所有遮盖线更新为当前主题色('white' 随主题自动映射)
+    try {
+      for (const s of editorRef.current.getCurrentPageShapes()) {
+        if ((s.meta as Record<string, unknown> | undefined)?.dshMask) {
+          editorRef.current.updateShape({ id: s.id, props: { color: 'white' } })
+        }
+      }
+    } catch {}
   }
 
   const createBoard = () => {
@@ -586,13 +623,12 @@ function App() {
       setupWheelZoom(editor),
       setupMiddlePan(editor),
       setupPenButtons(editor),
-      setupPixelEraser(editor),
+      setupMaskEraser(editor),
       setupDots(editor),
     ]
     return () => cleanups.forEach((c) => c())
   }
 
-  // 背景模式 / 白板切换后应用
   useEffect(() => {
     if (editorRef.current) applyBg(editorRef.current, bg)
   }, [bg, currentId])

@@ -30,12 +30,17 @@
       }
       .dsh-dots {
         position: absolute;
-        inset: 0;
+        left: -260px;
+        top: -260px;
+        right: -260px;
+        bottom: -260px;
         pointer-events: none;
         z-index: 0;
         background-image: radial-gradient(circle, rgba(0, 0, 0, 0.14) 1.1px, transparent 1.5px);
         background-size: 24px 24px;
         background-position: 0 0;
+        transform-origin: 0 0;
+        will-change: transform;
       }
       .tl-theme__dark .dsh-dots {
         background-image: radial-gradient(circle, rgba(255, 255, 255, 0.14) 1.1px, transparent 1.5px);
