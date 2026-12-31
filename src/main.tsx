@@ -371,19 +371,34 @@ function App() {
     ;(globalThis as Record<string, unknown>).__editor = editor
     editorRef.current = editor
     applyBg(editor, bgRef.current)
-    // 清理历史遗留的遮盖线(meta.dshMask 标记的背景色遮盖线)
-    try {
-      for (const sh of editor.getCurrentPageShapes()) {
-        if ((sh.meta as Record<string, unknown> | undefined)?.dshMask) {
-          editor.deleteShape(sh.id)
+    // 清理历史遗留的遮盖线(meta.dshMask 标记的背景色遮盖线):
+    // tldraw 从 IndexedDB 异步加载数据,一次性清理会跑在加载之前删不到,
+    // 所以改为持续轮询——遮盖线一出现立即删除
+    const maskCleanupTimer = setInterval(() => {
+      try {
+        for (const sh of editor.getCurrentPageShapes()) {
+          if ((sh.meta as Record<string, unknown> | undefined)?.dshMask) {
+            // 遮盖线是锁定的(isLocked),先解锁再删
+            try {
+              editor.updateShape({ id: sh.id, type: sh.type, isLocked: false } as never)
+            } catch (err) {
+              console.warn('[cleanup] unlock failed', err)
+            }
+            try {
+              editor.deleteShape(sh.id)
+            } catch (err) {
+              console.warn('[cleanup] delete failed', err)
+            }
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }, 400)
     const cleanups = [
       setupWheelZoom(editor),
       setupMiddlePan(editor),
       setupPenButtons(editor),
       setupDots(editor),
+      () => clearInterval(maskCleanupTimer),
     ]
     return () => cleanups.forEach((c) => c())
   }

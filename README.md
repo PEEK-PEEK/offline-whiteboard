@@ -6,9 +6,13 @@
 
 ## 下载使用
 
-打开 GitHub 的 [Releases](../../releases) 页面,下载最新 Release 里的 `index.html`,双击即可在浏览器中打开。推荐用 Edge 的应用模式获得无边框独立窗口体验(Windows:`msedge.exe --app=file:///你的路径/index.html`)。
+打开 GitHub 的 [Releases](../../releases) 页面,下载最新 Release 里的 `index.html`,双击即可在浏览器中打开。
+
+**桌面软件模式(推荐)**:`software/离线白板/离线白板.exe` 是打包好的绿色软件文件夹(Electron 壳,约 270MB),双击即可获得独立窗口体验,无需浏览器。数据独立存储在 `%APPDATA%\离线白板`。
 
 **所有内容保存在浏览器本地(IndexedDB),关闭后重开自动恢复;清浏览器缓存会丢失,重要内容请用菜单 → Save file 导出 `.tldr` 备份。**
+
+> 命令行/脚本启动说明:如果从 Electron 父进程的终端环境启动,请先清除 `ELECTRON_RUN_AS_NODE` 与 `CHROME_CRASHPAD_PIPE_NAME` 两个环境变量(例如 PowerShell 中 `Remove-Item Env:ELECTRON_RUN_AS_NODE; Remove-Item Env:CHROME_CRASHPAD_PIPE_NAME`)。用户双击启动不受影响。
 
 ## 功能
 
