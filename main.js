@@ -113,6 +113,7 @@ ipcMain.handle('dsh:finish-agent-command', async (_evt, id, result) => {
 
 let agentHeartbeatTimer = null
 function startAgentHeartbeat() {
+  if (agentHeartbeatTimer) { clearInterval(agentHeartbeatTimer); agentHeartbeatTimer = null }
   const dir = ensureAgentDir()
   const beat = () => {
     try {
@@ -122,6 +123,22 @@ function startAgentHeartbeat() {
   beat()
   agentHeartbeatTimer = setInterval(beat, 2000)
 }
+
+function stopAgentHeartbeat() {
+  if (agentHeartbeatTimer) { clearInterval(agentHeartbeatTimer); agentHeartbeatTimer = null }
+  try { fs.unlinkSync(path.join(AGENT_DIR(), 'app-heartbeat.json')) } catch {}
+}
+
+// AI 协作开关:默认关闭;关闭后不写心跳/不提供 agent 写入(渲染层也停止导出与轮询)
+ipcMain.handle('dsh:set-agent-enabled', async (_evt, enabled) => {
+  try {
+    if (enabled) startAgentHeartbeat()
+    else stopAgentHeartbeat()
+    return { ok: true, enabled: !!enabled }
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+})
 
 // 备份当前白板:写 {boardId}.json(原子写:先 .tmp 再重命名,旧 latest 转 .prev.json)
 ipcMain.handle('dsh:backup', async (_evt, payload) => {
@@ -205,7 +222,6 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  startAgentHeartbeat()
   createWindow()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

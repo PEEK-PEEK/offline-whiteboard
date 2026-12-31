@@ -8,6 +8,7 @@ import { executeAgentCommand } from './agentWrite'
 const DOT_SPACING = 24 // 点阵逻辑间距(px,页面坐标)
 const BOARDS_KEY = 'dsh-boards-v1'
 const BG_KEY = 'dsh-bg-mode-v1'
+const AGENT_ENABLED_KEY = 'dsh-agent-enabled-v1' // AI 协作开关,默认关
 
 type Board = { id: string; name: string }
 type BgMode = 'dots' | 'grid' | 'plain'
@@ -41,6 +42,7 @@ type DesktopBridge = {
     commands: Array<{ id: string; items?: unknown; createdAt?: string }>
   }>
   finishAgentCommand: (id: string, result: unknown) => Promise<{ ok: boolean; error?: string }>
+  setAgentEnabled?: (enabled: boolean) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>
 }
 declare global {
   interface Window {
@@ -409,6 +411,9 @@ function App() {
   const lastBackupRef = useRef<string>('')
   const [backupStatus, setBackupStatus] = useState<string>('')
   const [agentStatus, setAgentStatus] = useState<string>('')
+  const [agentEnabled, setAgentEnabled] = useState<boolean>(() => {
+    try { return localStorage.getItem(AGENT_ENABLED_KEY) === '1' } catch { return false }
+  })
   const bgRef = useRef<BgMode>(bg)
   bgRef.current = bg
 
@@ -472,10 +477,12 @@ function App() {
     ;(globalThis as Record<string, unknown>).__editor = editor
     editorRef.current = editor
     applyBg(editor, bgRef.current)
-    // 清理历史遗留的遮盖线(meta.dshMask 标记的背景色遮盖线):
-    // tldraw 从 IndexedDB 异步加载数据,一次性清理会跑在加载之前删不到,
-    // 所以改为持续轮询——遮盖线一出现立即删除
+    // 清理历史遗留的遮盖线(meta.dshMask):tldraw 从 IndexedDB 异步加载,
+    // 挂载后前 8 秒轮询检查即可,之后停止,避免长期后台扫描
+    let maskCleanupTicks = 0
     const maskCleanupTimer = setInterval(() => {
+      maskCleanupTicks++
+      if (maskCleanupTicks > 20) { clearInterval(maskCleanupTimer); return }
       try {
         for (const sh of editor.getCurrentPageShapes()) {
           if ((sh.meta as Record<string, unknown> | undefined)?.dshMask) {
@@ -509,6 +516,13 @@ function App() {
     if (editorRef.current) applyBg(editorRef.current, bg)
   }, [bg, currentId])
 
+  // AI 协作开关同步到主进程(控制心跳);关闭时不启动任何 agent 后台
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
+    if (!bridge || typeof bridge.setAgentEnabled !== 'function') return
+    bridge.setAgentEnabled(agentEnabled).catch(() => {})
+  }, [agentEnabled])
+
   // Electron 自动备份:每 8 秒检查一次,白板内容/白板列表有变化才写盘
   // (首次延迟 4 秒,避开白板切换后 tldraw 异步加载 IndexedDB 的空窗口)
   useEffect(() => {
@@ -518,6 +532,11 @@ function App() {
     const doBackup = async () => {
       const ed = editorRef.current
       if (!ed || cancelled) return
+      // 用户正在落笔/拖拽/编辑文字时不做快照序列化,避免写入卡顿;下个周期再备份
+      try {
+        const inp = ed.inputs as unknown as { isPointing?: boolean; isDragging?: boolean; buttons?: Set<number> }
+        if (inp.isPointing || inp.isDragging || (inp.buttons && inp.buttons.size > 0) || ed.getEditingShapeId()) return
+      } catch {}
       try {
         const snapshot = ed.store.getStoreSnapshot()
         const snapJson = JSON.stringify(snapshot)
@@ -556,7 +575,7 @@ function App() {
   // (给本机 DSH agent / MCP 读取画布内容与渲染图,不打扰绘制过程)
   useEffect(() => {
     const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
-    if (!bridge || typeof bridge.saveAgentExport !== 'function') return
+    if (!bridge || !agentEnabled || typeof bridge.saveAgentExport !== 'function') return
     let cancelled = false
     let lastKey = ''
     let dirtyAt = 0
@@ -618,12 +637,12 @@ function App() {
       clearInterval(timer)
       clearTimeout(first)
     }
-  }, [boards, currentId, current.name])
+  }, [boards, currentId, current.name, agentEnabled])
 
   // Agent 写回:轮询命令队列,在用户未落笔时执行(与用户共用同一画布,一步可撤销)
   useEffect(() => {
     const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
-    if (!bridge || typeof bridge.pollAgentCommands !== 'function') return
+    if (!bridge || !agentEnabled || typeof bridge.pollAgentCommands !== 'function') return
     let cancelled = false
     let busy = false
     const tick = async () => {
@@ -661,7 +680,7 @@ function App() {
       cancelled = true
       clearInterval(timer)
     }
-  }, [currentId])
+  }, [currentId, agentEnabled])
 
   // 手动恢复当前白板的最近备份(确认后覆盖当前内容)
   const restoreBackup = async () => {
@@ -682,6 +701,14 @@ function App() {
     } catch (err) {
       window.alert('恢复失败: ' + String(err))
     }
+  }
+
+  // AI 协作开关:默认关闭;关闭后渲染层不做 Agent 导出/命令轮询,主进程停心跳
+  const toggleAgent = () => {
+    const next = !agentEnabled
+    setAgentEnabled(next)
+    try { localStorage.setItem(AGENT_ENABLED_KEY, next ? '1' : '0') } catch {}
+    if (!next) setAgentStatus('')
   }
 
   // FPS 性能表(?fps 或工具栏 FPS 按钮):统计 rAF 帧率、平均帧间隔、最慢帧
@@ -827,9 +854,21 @@ function App() {
                 自动备份{backupStatus ? ' · 上次 ' + backupStatus : ' …'}
               </div>
               {typeof window !== 'undefined' && window.dshDesktop && typeof window.dshDesktop.saveAgentExport === 'function' && (
-                <div className="dsh-backup-status" data-testid="dsh-agent-status">
-                  Agent 视图{agentStatus ? ' · 上次 ' + agentStatus : ' …'}
-                </div>
+                <>
+                  <div className="dsh-backup-row" style={{ marginTop: '6px' }}>
+                    <button
+                      className="dsh-backup-btn"
+                      data-testid="dsh-agent-toggle"
+                      onClick={toggleAgent}
+                      title="开启后允许本机 DSH agent 读取/写回画布；关闭时零后台开销"
+                    >
+                      AI 协作：{agentEnabled ? '开' : '关'}
+                    </button>
+                  </div>
+                  <div className="dsh-backup-status" data-testid="dsh-agent-status">
+                    {agentEnabled ? `Agent 视图${agentStatus ? ' · 上次 ' + agentStatus : ' …'}` : 'AI 协作已关闭（纯用户模式，零后台开销）'}
+                  </div>
+                </>
               )}
             </div>
           )}
