@@ -17,6 +17,11 @@ import {
 export type MaskStroke = { w: number; pts: number[] }
 
 const MASK_KEY = 'dshMasks'
+// 渲染缓存: meta / pts 数组未变时不再重复校验全部点、不再重建 SVG path 字符串
+// (缩放/写字时所有带遮罩笔迹都会重渲染, 这是之前每帧重复做的大量工作)
+const masksCache = new WeakMap<object, MaskStroke[]>()
+const pathCache = new WeakMap<number[], string>()
+const EMPTY_MASKS: MaskStroke[] = []
 // 橡皮在屏幕上的半径(CSS 像素);换算到页面坐标时除以缩放(光标圆环用同一数值)
 export const ERASER_SCREEN_RADIUS = 13
 // mask 内容白底的覆盖范围(形状局部坐标);足够覆盖任意笔迹,未覆盖处按 SVG 规则不绘制
@@ -35,8 +40,11 @@ const STROKE_BASE: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
 /** 读取并校验一个形状上的擦除遮罩(坏数据直接忽略,避免 NaN 路径破坏渲染) */
 export function getMasks(shape: { meta?: unknown }): MaskStroke[] {
   const meta = shape.meta as Record<string, unknown> | undefined
+  if (!meta || typeof meta !== 'object') return EMPTY_MASKS
+  const cached = masksCache.get(meta)
+  if (cached) return cached
   const arr = meta?.[MASK_KEY]
-  if (!Array.isArray(arr)) return []
+  if (!Array.isArray(arr)) { masksCache.set(meta, EMPTY_MASKS); return EMPTY_MASKS }
   const out: MaskStroke[] = []
   for (const m of arr) {
     if (!m || typeof m !== 'object') continue
@@ -52,16 +60,20 @@ export function getMasks(shape: { meta?: unknown }): MaskStroke[] {
     if (!ok) continue
     out.push({ w, pts: pts as number[] })
   }
+  masksCache.set(meta, out)
   return out
 }
 
 function maskToPathD(pts: number[]): string {
+  const cached = pathCache.get(pts)
+  if (cached !== undefined) return cached
   let d = ''
   for (let i = 0; i + 1 < pts.length; i += 2) {
     const x = Math.round(pts[i] * 100) / 100
     const y = Math.round(pts[i + 1] * 100) / 100
     d += (i === 0 ? 'M' : 'L') + x + ' ' + y
   }
+  pathCache.set(pts, d)
   return d
 }
 
@@ -100,6 +112,7 @@ function MaskDefs({ id, masks, region }: { id: string; masks: MaskStroke[]; regi
 
 /** 替换 tldraw 内置 draw 形状工具:有 mask 时给笔迹包一层 SVG mask;无 mask 时完全走原渲染 */
 export class PartialDrawShapeUtil extends DrawShapeUtil {
+  private regionCache = new WeakMap<object, MaskRegion>()
   /** 带遮罩的笔迹不画 hover/选中提示线(它按未遮罩的原笔迹绘制,会显示已擦除部分的蓝色影子) */
   override indicator(shape: TLDrawShape) {
     if (getMasks(shape).length) return null
@@ -114,12 +127,16 @@ export class PartialDrawShapeUtil extends DrawShapeUtil {
    */
   private regionFor(shape: TLDrawShape): MaskRegion {
     if (shape.props.dash === 'draw') return { units: 'bbox' }
+    const cached = this.regionCache.get(shape.props as unknown as object)
+    if (cached) return cached
     try {
       const b = this.getGeometry(shape).bounds
       const base = STROKE_BASE[shape.props.size] ?? 3.5
       const sw = (base + 1) * shape.props.scale
       const pad = Math.max(12, sw * 1.8 + 6)
-      return { units: 'user', x: b.minX - pad, y: b.minY - pad, w: b.width + pad * 2, h: b.height + pad * 2 }
+      const r: MaskRegion = { units: 'user', x: b.minX - pad, y: b.minY - pad, w: b.width + pad * 2, h: b.height + pad * 2 }
+      this.regionCache.set(shape.props as unknown as object, r)
+      return r
     } catch {
       return { units: 'bbox' }
     }
@@ -376,6 +393,8 @@ export class PartialEraserTool extends StateNode {
   private gesturePts: number[] = []
   private work = new Map<TLShapeId, HitWork>()
   private deleteIds = new Set<TLShapeId>()
+  /** 整笔擦除模式下, 本手势已命中的形状: 拖动中保持灰色提示, 松手后统一删除 */
+  private wholeIds = new Set<TLShapeId>()
   private lastX = 0
   private lastY = 0
   private lastTime = 0
@@ -440,12 +459,18 @@ export class PartialEraserTool extends StateNode {
     this.pendingFlush.clear()
     this.work.clear()
     this.deleteIds.clear()
+    this.wholeIds.clear()
+    try { ed.setErasingShapes([]) } catch {}
     try {
       const s = ed.scribbles.addScribble({ color: 'muted-1', size: 12 })
       this.scribbleId = s.id
       ed.scribbles.addPoint(this.scribbleId, p.x, p.y)
     } catch {
       this.scribbleId = ''
+    }
+    // 整笔擦除: 刚按下(未移动)就命中的形状也要立即变灰提示
+    if (getEraserMode() === 'whole') {
+      this.applyWholeSegment(p.x, p.y, p.x, p.y, this.currentRadiusScreen / Math.max(0.01, ed.getZoomLevel()))
     }
   }
 
@@ -508,10 +533,15 @@ export class PartialEraserTool extends StateNode {
         ids.push(outer ? outer.id : shape.id)
       } catch { ids.push(shape.id) }
     }
+    // 不立即删除: 先登记到 erasingShapes, tldraw 会把它们显示成灰色(原生整笔橡皮的提示效果),
+    // 这样按钮选项面板也还能操作、松手前可反悔; 真正删除在 finish() 统一执行(并记录为一步撤销)。
     if (ids.length) {
-      const uniq = [...new Set(ids)].filter((id) => !!ed.getShape(id))
-      if (uniq.length) {
-        try { ed.deleteShapes(uniq) } catch (err) { console.warn('[eraser] whole delete failed', err) }
+      let added = false
+      for (const id of ids) {
+        if (!this.wholeIds.has(id)) { this.wholeIds.add(id); added = true }
+      }
+      if (added) {
+        try { ed.setErasingShapes([...this.wholeIds].filter((id) => !!ed.getShape(id))) } catch {}
       }
     }
   }
@@ -648,8 +678,13 @@ export class PartialEraserTool extends StateNode {
       this.scribbleId = ''
     }
     try {
+      try { ed.setErasingShapes([]) } catch {}
       if (cancelled) ed.bailToMark(this.markId)
       else {
+        if (this.wholeIds.size) {
+          const ids = [...this.wholeIds].filter((id) => !!ed.getShape(id))
+          if (ids.length) ed.deleteShapes(ids)
+        }
         if (this.deleteIds.size) ed.deleteShapes([...this.deleteIds])
         // 显式结束断点: 松手后的任何改动都不会和本次擦除合并撤销
         ed.markHistoryStoppingPoint('partial erase end')
@@ -659,6 +694,7 @@ export class PartialEraserTool extends StateNode {
     }
     this.work.clear()
     this.deleteIds.clear()
+    this.wholeIds.clear()
     this.gesturePts = []
     this.pendingFlush.clear()
     this.currentRadiusScreen = getEraserBaseRadius()
