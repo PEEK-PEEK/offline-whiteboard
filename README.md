@@ -12,6 +12,8 @@
 
 **所有内容保存在浏览器本地(IndexedDB),关闭后重开自动恢复;清浏览器缓存会丢失,重要内容请用菜单 → Save file 导出 `.tldr` 备份。**
 
+**桌面软件自动备份**:Electron 软件(离线白板.exe)每 8 秒检查一次,白板内容变化时自动把完整快照写入 `%APPDATA%\离线白板\backups\<白板id>.json`(保留上一版 `<白板id>.prev.json`,原子写入防损坏)。左上角「▦ 我的白板」面板底部可打开「备份文件夹」或点击「恢复最近备份」覆盖恢复当前白板。备份是纯本地文件,清浏览器缓存/重装软件都不会丢。
+
 > 命令行/脚本启动说明:如果从 Electron 父进程的终端环境启动,请先清除 `ELECTRON_RUN_AS_NODE` 与 `CHROME_CRASHPAD_PIPE_NAME` 两个环境变量(例如 PowerShell 中 `Remove-Item Env:ELECTRON_RUN_AS_NODE; Remove-Item Env:CHROME_CRASHPAD_PIPE_NAME`)。用户双击启动不受影响。
 
 ## 功能

@@ -1,0 +1,9 @@
+// Electron preload:向页面暴露安全的桌面能力(自动备份/恢复白板快照)
+const { contextBridge, ipcRenderer } = require('electron')
+
+contextBridge.exposeInMainWorld('dshDesktop', {
+  backup: (payload) => ipcRenderer.invoke('dsh:backup', payload),
+  listBackups: () => ipcRenderer.invoke('dsh:list-backups'),
+  loadBackup: (boardId) => ipcRenderer.invoke('dsh:load-backup', boardId),
+  openBackups: () => ipcRenderer.invoke('dsh:open-backups'),
+})

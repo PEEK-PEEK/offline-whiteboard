@@ -10,6 +10,27 @@ const BG_KEY = 'dsh-bg-mode-v1'
 type Board = { id: string; name: string }
 type BgMode = 'dots' | 'grid' | 'plain'
 
+// Electron preload 暴露的桌面能力(浏览器模式不存在,自动跳过)
+type BackupPayload = {
+  format: string
+  savedAt: string
+  boardId: string
+  boardName: string
+  boards: Board[]
+  snapshot: unknown
+}
+type DesktopBridge = {
+  backup: (payload: BackupPayload) => Promise<{ ok: boolean; error?: string; savedAt?: string; file?: string }>
+  listBackups: () => Promise<{ ok: boolean; backups: { file: string; mtime: number; size: number }[]; dir?: string }>
+  loadBackup: (boardId: string) => Promise<{ ok: boolean; payload?: BackupPayload; error?: string; mtime?: number }>
+  openBackups: () => Promise<{ ok: boolean; dir?: string }>
+}
+declare global {
+  interface Window {
+    dshDesktop?: DesktopBridge
+  }
+}
+
 function loadBoards(): Board[] {
   try {
     const raw = localStorage.getItem(BOARDS_KEY)
@@ -368,6 +389,8 @@ function App() {
   const [fpsOn, setFpsOn] = useState(() => typeof location !== 'undefined' && location.search.includes('fps'))
   const fpsRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<Editor | null>(null)
+  const lastBackupRef = useRef<string>('')
+  const [backupStatus, setBackupStatus] = useState<string>('')
   const bgRef = useRef<BgMode>(bg)
   bgRef.current = bg
 
@@ -467,6 +490,70 @@ function App() {
   useEffect(() => {
     if (editorRef.current) applyBg(editorRef.current, bg)
   }, [bg, currentId])
+
+  // Electron 自动备份:每 8 秒检查一次,白板内容/白板列表有变化才写盘
+  // (首次延迟 4 秒,避开白板切换后 tldraw 异步加载 IndexedDB 的空窗口)
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
+    if (!bridge) return
+    let cancelled = false
+    const doBackup = async () => {
+      const ed = editorRef.current
+      if (!ed || cancelled) return
+      try {
+        const snapshot = ed.store.getStoreSnapshot()
+        const snapJson = JSON.stringify(snapshot)
+        const boardsJson = JSON.stringify(boards)
+        const key = currentId + '|' + snapJson + '|' + boardsJson
+        if (key === lastBackupRef.current) return
+        const res = await bridge.backup({
+          format: 'dsh-whiteboard-backup-v1',
+          savedAt: new Date().toISOString(),
+          boardId: currentId,
+          boardName: current.name,
+          boards,
+          snapshot,
+        })
+        if (cancelled) return
+        if (res && res.ok) {
+          lastBackupRef.current = key
+          setBackupStatus(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+        } else {
+          setBackupStatus('失败:' + ((res && res.error) || 'unknown'))
+        }
+      } catch (err) {
+        if (!cancelled) setBackupStatus('失败:' + String(err))
+      }
+    }
+    const first = setTimeout(doBackup, 4000)
+    const timer = setInterval(doBackup, 8000)
+    return () => {
+      cancelled = true
+      clearTimeout(first)
+      clearInterval(timer)
+    }
+  }, [boards, currentId, current.name])
+
+  // 手动恢复当前白板的最近备份(确认后覆盖当前内容)
+  const restoreBackup = async () => {
+    const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
+    const ed = editorRef.current
+    if (!bridge || !ed) return
+    const res = await bridge.loadBackup(currentId)
+    if (!res || !res.ok || !res.payload) {
+      window.alert(`没有找到白板「${current.name}」的备份`)
+      return
+    }
+    const savedAt = res.payload.savedAt ? new Date(res.payload.savedAt).toLocaleString() : '未知时间'
+    if (!window.confirm(`将用备份(保存于 ${savedAt})覆盖白板「${current.name}」的当前内容,继续?`)) return
+    try {
+      ed.store.loadStoreSnapshot(res.payload.snapshot as never)
+      lastBackupRef.current = ''
+      setBackupStatus('已恢复 ' + savedAt)
+    } catch (err) {
+      window.alert('恢复失败: ' + String(err))
+    }
+  }
 
   // FPS 性能表(?fps 或工具栏 FPS 按钮):统计 rAF 帧率、平均帧间隔、最慢帧
   useEffect(() => {
@@ -587,6 +674,31 @@ function App() {
           <button className="dsh-new-board" data-testid="dsh-new-board" onClick={createBoard}>
             + 新建白板
           </button>
+          {typeof window !== 'undefined' && window.dshDesktop && (
+            <div className="dsh-backup-box">
+              <div className="dsh-backup-row">
+                <button
+                  className="dsh-backup-btn"
+                  data-testid="dsh-open-backups"
+                  onClick={() => window.dshDesktop?.openBackups()}
+                  title="打开自动备份文件夹"
+                >
+                  备份文件夹
+                </button>
+                <button
+                  className="dsh-backup-btn"
+                  data-testid="dsh-restore-backup"
+                  onClick={restoreBackup}
+                  title="用最近一次自动备份恢复当前白板"
+                >
+                  恢复最近备份
+                </button>
+              </div>
+              <div className="dsh-backup-status" data-testid="dsh-backup-status">
+                自动备份{backupStatus ? ' · 上次 ' + backupStatus : ' …'}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
