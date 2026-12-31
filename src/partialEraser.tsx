@@ -259,28 +259,52 @@ type HitWork = {
   localScale: number
 }
 
-// ---- 速度感应设置(持久化);关闭后橡皮为固定半径 ----
+// ---- 橡皮工具选项: 模式(局部/整笔)、大小档位、速度感应(全部持久化) ----
 const ERASER_SPEED_KEY = 'dsh-eraser-speed-v1'
+const ERASER_MODE_KEY = 'dsh-eraser-mode-v1'
+const ERASER_SIZE_KEY = 'dsh-eraser-size-v1'
+export type EraserMode = 'partial' | 'whole'
+export type EraserSize = 's' | 'm' | 'l' | 'xl'
+/** 各档位的基础屏幕半径(px); 光标圆环与真实擦除共用 */
+export const ERASER_BASE_RADII: Record<EraserSize, number> = { s: 8, m: 13, l: 20, xl: 29 }
 let speedEnabled = true
+let eraserMode: EraserMode = 'partial'
+let eraserSize: EraserSize = 'm'
 try { speedEnabled = localStorage.getItem(ERASER_SPEED_KEY) !== '0' } catch {}
-let currentScreenRadius = ERASER_SCREEN_RADIUS
+try { const m = localStorage.getItem(ERASER_MODE_KEY); if (m === 'whole' || m === 'partial') eraserMode = m } catch {}
+try { const z = localStorage.getItem(ERASER_SIZE_KEY); if (z === 's' || z === 'm' || z === 'l' || z === 'xl') eraserSize = z } catch {}
+
+export function getEraserBaseRadius(): number { return ERASER_BASE_RADII[eraserSize] }
+let currentScreenRadius = getEraserBaseRadius()
 
 export function getEraserSpeedEnabled(): boolean { return speedEnabled }
 export function setEraserSpeedEnabled(v: boolean): void {
   speedEnabled = !!v
   try { localStorage.setItem(ERASER_SPEED_KEY, v ? '1' : '0') } catch {}
-  currentScreenRadius = ERASER_SCREEN_RADIUS
+  currentScreenRadius = getEraserBaseRadius()
+}
+export function getEraserMode(): EraserMode { return eraserMode }
+export function setEraserMode(v: EraserMode): void {
+  eraserMode = v === 'whole' ? 'whole' : 'partial'
+  try { localStorage.setItem(ERASER_MODE_KEY, eraserMode) } catch {}
+}
+export function getEraserSize(): EraserSize { return eraserSize }
+export function setEraserSize(v: EraserSize): void {
+  eraserSize = ERASER_BASE_RADII[v] ? v : 'm'
+  try { localStorage.setItem(ERASER_SIZE_KEY, eraserSize) } catch {}
+  currentScreenRadius = getEraserBaseRadius()
 }
 /** 当前应显示的橡皮屏幕半径(px): 光标圆环每帧读取它与真实擦除保持一致 */
 export function getEraserScreenRadius(): number { return currentScreenRadius }
 export const ERASER_MAX_MULTIPLIER = 2.6
 export const ERASER_SPEED_KNEE = 250
 export const ERASER_SPEED_SLOPE = 1400
-/** 指针屏幕速度(px/s) → 橡皮屏幕半径: 慢速=基础半径, 超过 knee 后线性放大, 封顶 2.6 倍 */
+/** 指针屏幕速度(px/s) → 橡皮屏幕半径: 慢速=当前档位基础半径, 超过 knee 后线性放大, 封顶 2.6 倍 */
 export function eraserRadiusForSpeed(speedPxPerSec: number): number {
-  if (!speedEnabled) return ERASER_SCREEN_RADIUS
+  const base = getEraserBaseRadius()
+  if (!speedEnabled) return base
   const f = 1 + Math.max(0, speedPxPerSec - ERASER_SPEED_KNEE) / ERASER_SPEED_SLOPE
-  return ERASER_SCREEN_RADIUS * Math.min(ERASER_MAX_MULTIPLIER, f)
+  return base * Math.min(ERASER_MAX_MULTIPLIER, f)
 }
 
 type Aabb = { minX: number; minY: number; maxX: number; maxY: number }
@@ -409,8 +433,8 @@ export class PartialEraserTool extends StateNode {
     this.lastY = p.y
     this.lastTime = performance.now()
     this.speedSmooth = 0
-    this.currentRadiusScreen = ERASER_SCREEN_RADIUS
-    currentScreenRadius = ERASER_SCREEN_RADIUS
+    this.currentRadiusScreen = getEraserBaseRadius()
+    currentScreenRadius = this.currentRadiusScreen
     this.lastFlushAt = 0
     if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null }
     this.pendingFlush.clear()
@@ -452,7 +476,44 @@ export class PartialEraserTool extends StateNode {
     if (this.scribbleId) {
       try { ed.scribbles.addPoint(this.scribbleId, p.x, p.y) } catch {}
     }
-    this.applySegment(ax, ay, p.x, p.y)
+    if (getEraserMode() === 'whole') this.applyWholeSegment(ax, ay, p.x, p.y, this.currentRadiusScreen / zoom)
+    else this.applySegment(ax, ay, p.x, p.y)
+  }
+
+  /**
+   * 整笔原生擦除模式: 橡皮半径扫过哪个形状, 就整块删除它(笔迹/便签/图形/文字/图片/箭头都适用),
+   * 拖动中实时删除、松手后一步撤销恢复。行为对齐 tldraw 原生橡皮, 但半径跟随当前档位与速度感应。
+   */
+  private applyWholeSegment(ax: number, ay: number, bx: number, by: number, eraserR: number) {
+    const ed = this.editor
+    const ids: TLShapeId[] = []
+    for (const shape of ed.getCurrentPageShapes()) {
+      if (ed.isShapeOrAncestorLocked(shape)) continue
+      const bounds = ed.getShapePageBounds(shape.id)
+      if (!bounds) continue
+      if (segAabbDistance(ax, ay, bx, by, bounds as unknown as Aabb) > eraserR + 2) continue
+      const transform = ed.getShapePageTransform(shape.id)
+      if (!transform) continue
+      const inv = transform.clone().invert()
+      const A = inv.applyToPoint({ x: ax, y: ay })
+      const B = inv.applyToPoint({ x: bx, y: by })
+      const det = Math.abs(transform.a * transform.d - transform.b * transform.c)
+      const localScale = Math.sqrt(det) || 1
+      const localR = eraserR / Math.max(0.0001, localScale)
+      let hit = false
+      try { hit = ed.getShapeGeometry(shape).hitTestLineSegment(A, B, localR) } catch { hit = false }
+      if (!hit) continue
+      try {
+        const outer = ed.getOutermostSelectableShape(shape) as { id: TLShapeId } | undefined
+        ids.push(outer ? outer.id : shape.id)
+      } catch { ids.push(shape.id) }
+    }
+    if (ids.length) {
+      const uniq = [...new Set(ids)].filter((id) => !!ed.getShape(id))
+      if (uniq.length) {
+        try { ed.deleteShapes(uniq) } catch (err) { console.warn('[eraser] whole delete failed', err) }
+      }
+    }
   }
 
   private applySegment(ax: number, ay: number, bx: number, by: number) {
@@ -600,7 +661,7 @@ export class PartialEraserTool extends StateNode {
     this.deleteIds.clear()
     this.gesturePts = []
     this.pendingFlush.clear()
-    this.currentRadiusScreen = ERASER_SCREEN_RADIUS
-    currentScreenRadius = ERASER_SCREEN_RADIUS
+    this.currentRadiusScreen = getEraserBaseRadius()
+    currentScreenRadius = getEraserBaseRadius()
   }
 }

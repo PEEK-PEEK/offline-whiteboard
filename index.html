@@ -63,6 +63,38 @@
         z-index: 100000;
         will-change: transform;
       }
+      .dsh-eraser-panel {
+        position: fixed;
+        left: 14px;
+        top: 88px;
+        z-index: 620;
+        width: 348px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 11px 12px;
+        border-radius: 12px;
+        background: rgba(255, 255, 255, 0.97);
+        border: 1px solid rgba(0, 0, 0, 0.1);
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16);
+        color: #222;
+        font: 13px/1.3 system-ui, "Microsoft YaHei", sans-serif;
+      }
+      .dsh-er-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+      .dsh-er-label { flex: none; width: 56px; color: #777; font-size: 12px; }
+      .dsh-er-btn {
+        appearance: none;
+        padding: 4px 10px;
+        border-radius: 8px;
+        border: 1px solid rgba(0, 0, 0, 0.13);
+        background: #fff;
+        color: #333;
+        font: 12.5px/1.2 system-ui, "Microsoft YaHei", sans-serif;
+        cursor: pointer;
+      }
+      .dsh-er-btn:hover { border-color: rgba(0, 0, 0, 0.3); }
+      .dsh-er-btn.active { background: #2f6fed; border-color: #2f6fed; color: #fff; }
+      .dsh-er-hint { margin-left: auto; color: #888; font-size: 11.5px; white-space: nowrap; }
       .tl-theme__dark .dsh-dots {
         background-image: radial-gradient(circle, rgba(255, 255, 255, 0.14) 1.1px, transparent 1.5px);
       }

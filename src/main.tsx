@@ -5,12 +5,19 @@ import 'tldraw/tldraw.css'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
 import {
+  ERASER_BASE_RADII,
   PartialDrawShapeUtil,
   PartialEraserTool,
   compactAllMasks,
+  getEraserMode,
   getEraserScreenRadius,
+  getEraserSize,
   getEraserSpeedEnabled,
+  setEraserMode,
+  setEraserSize,
   setEraserSpeedEnabled,
+  type EraserMode,
+  type EraserSize,
 } from './partialEraser'
 
 const DOT_SPACING = 24 // 点阵逻辑间距(px,页面坐标)
@@ -483,6 +490,9 @@ function App() {
     try { return localStorage.getItem(AGENT_ENABLED_KEY) === '1' } catch { return false }
   })
   const [eraserSpeed, setEraserSpeed] = useState<boolean>(() => getEraserSpeedEnabled())
+  const [eraserMode, setEraserModeState] = useState<EraserMode>(() => getEraserMode())
+  const [eraserSize, setEraserSizeState] = useState<EraserSize>(() => getEraserSize())
+  const [toolId, setToolId] = useState<string>('select')
   const bgRef = useRef<BgMode>(bg)
   bgRef.current = bg
 
@@ -797,6 +807,24 @@ function App() {
     setEraserSpeedEnabled(next)
     setEraserSpeed(next)
   }
+  const changeEraserMode = (m: EraserMode) => {
+    setEraserMode(m)
+    setEraserModeState(m)
+  }
+  const changeEraserSize = (z: EraserSize) => {
+    setEraserSize(z)
+    setEraserSizeState(z)
+  }
+  // 轮询当前工具, 用于在激活橡皮时弹出工具选项面板(像画笔的样式面板一样)
+  useEffect(() => {
+    const t = setInterval(() => {
+      try {
+        const id = editorRef.current?.getCurrentToolId() || 'select'
+        setToolId((prev) => (prev === id ? prev : id))
+      } catch {}
+    }, 120)
+    return () => clearInterval(t)
+  }, [])
 
   // FPS 性能表(?fps 或工具栏 FPS 按钮):统计 rAF 帧率、平均帧间隔、最慢帧
   useEffect(() => {
@@ -848,6 +876,57 @@ function App() {
         tools={CUSTOM_TOOLS}
         onMount={handleMount}
       />
+      {toolId === 'eraser' && (
+        <div className="dsh-eraser-panel" data-testid="dsh-eraser-panel">
+          <div className="dsh-er-row">
+            <span className="dsh-er-label">擦除方式</span>
+            <button
+              className={'dsh-er-btn' + (eraserMode === 'partial' ? ' active' : '')}
+              data-testid="dsh-eraser-mode-partial"
+              onClick={() => changeEraserMode('partial')}
+              title="只擦掉橡皮圆环划过的墨迹，原笔迹数据保留，可撤销恢复"
+            >
+              局部擦除
+            </button>
+            <button
+              className={'dsh-er-btn' + (eraserMode === 'whole' ? ' active' : '')}
+              data-testid="dsh-eraser-mode-whole"
+              onClick={() => changeEraserMode('whole')}
+              title="原生橡皮：圆环碰到哪个形状就整块删除（拖动中实时删除，松手后一步撤销恢复）"
+            >
+              整笔擦除
+            </button>
+          </div>
+          <div className="dsh-er-row">
+            <span className="dsh-er-label">橡皮大小</span>
+            {(['s', 'm', 'l', 'xl'] as EraserSize[]).map((z) => (
+              <button
+                key={z}
+                className={'dsh-er-btn' + (eraserSize === z ? ' active' : '')}
+                data-testid={`dsh-eraser-size-${z}`}
+                onClick={() => changeEraserSize(z)}
+                title={`基础直径 ${ERASER_BASE_RADII[z] * 2}px（开速度快滑会临时放大）`}
+              >
+                {{ s: '小', m: '中', l: '大', xl: '特大' }[z]}
+              </button>
+            ))}
+            <span className="dsh-er-hint">直径 {ERASER_BASE_RADII[eraserSize] * 2}px</span>
+          </div>
+          <div className="dsh-er-row">
+            <button
+              className={'dsh-er-btn' + (eraserSpeed ? ' active' : '')}
+              data-testid="dsh-eraser-speed-panel-toggle"
+              onClick={toggleEraserSpeed}
+              title="开启：快速划过时橡皮半径随速度放大（最多约 2.6 倍），放慢自动收窄；按当前橡皮大小等比放大"
+            >
+              快速滑动放大：{eraserSpeed ? '开' : '关'}
+            </button>
+            <span className="dsh-er-hint">
+              {eraserMode === 'partial' ? '只擦划过的地方 · 原笔迹不丢' : '碰到即整笔删除 · 可一步撤销'}
+            </span>
+          </div>
+        </div>
+      )}
       <div className="dsh-toolbar">
         <button
           className="dsh-tb-btn"
@@ -1004,7 +1083,7 @@ function App() {
             <div className="dsh-help-title">使用帮助 <button className="dsh-help-close" onClick={() => setHelpOpen(false)}>×</button></div>
             <div className="dsh-help-sec">鼠标 / 画布</div>
             <div>中键拖拽 = 平移画布 · 滚轮 = 围绕光标平滑缩放 · 空格 + 拖拽 = 平移</div>
-            <div>工具栏 = 选择 / 画笔 / 橡皮(笔迹局部擦除，可随速度扩大；一次按下→抬起=一步撤销) / 图形 / 箭头 / 文字 / 便签 / 图片</div>
+            <div>工具栏 = 选择 / 画笔 / 橡皮（选中橡皮后左侧出现选项：局部擦除 / 整笔擦除、橡皮大小 小中大特大、快速滑动放大；一次按下→抬起=一步撤销）/ 图形 / 箭头 / 文字 / 便签 / 图片</div>
             <div className="dsh-help-sec">数位笔(Windows Ink)</div>
             <div>靠近笔尖键按住 = 画笔 · 靠后键按住 = 套索框选 · 两键同按 = 平移 · 笔尾 = 橡皮</div>
             <div>也可在驱动里映射 Ctrl+Alt+1(画笔) / Ctrl+Alt+2(框选);落笔中误触不会打断</div>
