@@ -46,7 +46,7 @@ const tl = await rpc('tools/list', {})
 expect('tools/list 工具数 = 1', tl.tools?.length, 1)
 expect('唯一工具名 = whiteboard_canvas', tl.tools?.[0]?.name, 'whiteboard_canvas')
 const propKeys = Object.keys(tl.tools?.[0]?.inputSchema?.properties || {}).sort().join(',')
-expect('工具参数 mode/include_ink/include_connections/include_image', propKeys, 'include_connections,include_image,include_ink,mode')
+expect('工具参数 action/items/mode/include_ink/include_connections/include_image', propKeys, 'action,include_connections,include_image,include_ink,items,mode,timeout_ms')
 
 const summary = await call({ mode: 'summary' })
 const sumText = summary.content?.[0]?.text || ''

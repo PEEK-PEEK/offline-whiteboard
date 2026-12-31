@@ -54,14 +54,38 @@ function readCurrent() {
 const TOOLS = [
   {
     name: 'whiteboard_canvas',
-    description: '读取用户在「离线白板」桌面软件里当前画布的全部信息（一个工具搞定）：结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述、修改时调用。mode:"summary" 只取文字摘要；include_image:true 同时返回渲染图（视觉模型用）。',
+    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；include_image:true 同时返回渲染图（视觉模型用）。当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "delete": 删除形状 {ids:[...]}\n- "clear_agent": 删除所有之前由 AI 写入的形状（用户自己的笔迹/形状不受影响）\n坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头或整理版式时调用。',
     inputSchema: {
       type: 'object',
       properties: {
+        action: { type: 'string', enum: ['read', 'write'], description: 'read(默认):读取画布; write:向画布写入(items 必填)。' },
         mode: { type: 'string', enum: ['full', 'summary'], description: 'full(默认):完整结构与笔迹; summary:仅白板名/文字清单/区域聚类/视口/选中。' },
         include_ink: { type: 'boolean', description: 'full 模式下是否包含笔迹简化路径(默认 true)；设 false 可减少输出体积。' },
         include_connections: { type: 'boolean', description: 'full 模式下是否包含箭头连线绑定关系(默认 true)。' },
         include_image: { type: 'boolean', description: '是否同时返回当前画布 PNG 渲染图(默认 false)。需要看图(手绘草图/UI 布局)时设 true。' },
+        items: {
+          type: 'array',
+          description: 'action:"write" 时的操作列表，按顺序执行。每项须含 op 字段，字段见工具描述。',
+          items: {
+            type: 'object',
+            properties: {
+              op: { type: 'string', enum: ['note', 'text', 'shape', 'arrow', 'delete', 'clear_agent'] },
+              text: { type: 'string' },
+              x: { type: 'number' }, y: { type: 'number' },
+              w: { type: 'number' }, h: { type: 'number' },
+              shape: { type: 'string' },
+              color: { type: 'string' },
+              size: { type: 'string' },
+              fill: { type: 'string' },
+              label: { type: 'string' },
+              x1: { type: 'number' }, y1: { type: 'number' }, x2: { type: 'number' }, y2: { type: 'number' },
+              from: { type: 'array', items: { type: 'number' } },
+              to: { type: 'array', items: { type: 'number' } },
+              ids: { type: 'array', items: { type: 'string' } },
+            },
+          },
+        },
+        timeout_ms: { type: 'number', description: 'action:"write" 时等待软件执行的最长时间，默认 15000ms（2s~60s）。' },
       },
       additionalProperties: false,
     },
@@ -74,6 +98,51 @@ function textResult(text, isError = false) {
 
 async function callTool(name, args = {}) {
   if (name !== 'whiteboard_canvas') return textResult(`未知工具: ${name}`, true)
+  if (args.action === 'write') {
+    if (!Array.isArray(args.items) || args.items.length === 0) {
+      return textResult('action:"write" 需要非空 items 数组（操作列表，每项含 op 等字段）', true)
+    }
+    if (args.items.length > 100) return textResult('items 过多（最多 100 项）', true)
+    const hbFile = path.join(agentDir, 'app-heartbeat.json')
+    let hbAge = Infinity
+    try {
+      const hb = JSON.parse(fs.readFileSync(hbFile, 'utf8'))
+      hbAge = Date.now() - new Date(hb.at).getTime()
+    } catch {}
+    if (!(hbAge < 15000)) {
+      return textResult(`无法写入：离线白板软件未运行或未响应（心跳年龄 ${Number.isFinite(hbAge) ? Math.round(hbAge / 1000) + 's' : '无'}）。请先打开「离线白板」软件后再试。`, true)
+    }
+    const commandsDir = path.join(agentDir, 'commands')
+    const resultsDir = path.join(agentDir, 'results')
+    try { fs.mkdirSync(commandsDir, { recursive: true }); fs.mkdirSync(resultsDir, { recursive: true }) } catch {}
+    const id = 'cmd-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+    const cmdFile = path.join(commandsDir, id + '.json')
+    const tmp = cmdFile + '.tmp'
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ id, createdAt: new Date().toISOString(), action: 'write', items: args.items }), 'utf8')
+      fs.renameSync(tmp, cmdFile)
+    } catch (err) {
+      return textResult(`写入命令队列失败: ${String(err)}`, true)
+    }
+    const timeout = Math.max(2000, Math.min(60000, Number(args.timeout_ms) || 15000))
+    const resultFile = path.join(resultsDir, id + '.json')
+    const start = Date.now()
+    while (Date.now() - start < timeout) {
+      if (fs.existsSync(resultFile)) {
+        try {
+          const res = JSON.parse(fs.readFileSync(resultFile, 'utf8'))
+          try { fs.unlinkSync(resultFile) } catch {}
+          res._note = '写入已提交到当前画布（与用户共用同一画布，用户可按 Ctrl+Z 撤销本次写入）。画布导出文件会在静默约 1.5 秒后更新；需要最新内容请再次调用 action:"read"。'
+          return textResult(JSON.stringify(res, null, 1), res.ok === false)
+        } catch (err) {
+          return textResult(`读取写入结果失败: ${String(err)}`, true)
+        }
+      }
+      await new Promise((r) => setTimeout(r, 120))
+    }
+    try { fs.unlinkSync(cmdFile) } catch {}
+    return textResult(`等待离线白板响应超时（${timeout}ms）。命令已撤回；请确认软件窗口正常后重试。`, true)
+  }
   const cur = readCurrent()
   if (!cur.ok) return textResult(cur.error, true)
   const data = cur.data

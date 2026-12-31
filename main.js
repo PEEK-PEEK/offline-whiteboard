@@ -16,6 +16,8 @@ function ensureBackupDir() {
 function ensureAgentDir() {
   const dir = AGENT_DIR()
   fs.mkdirSync(path.join(dir, 'boards'), { recursive: true })
+  fs.mkdirSync(path.join(dir, 'commands'), { recursive: true })
+  fs.mkdirSync(path.join(dir, 'results'), { recursive: true })
   return dir
 }
 
@@ -74,6 +76,52 @@ ipcMain.handle('dsh:save-agent-export', async (_evt, payload) => {
 ipcMain.handle('dsh:get-agent-dir', async () => {
   try { return { ok: true, dir: ensureAgentDir() } } catch (err) { return { ok: false, error: String(err) } }
 })
+
+// Agent 写回:命令队列(commands/*.json)由渲染层轮询执行,结果写 results/*.json
+ipcMain.handle('dsh:poll-agent-commands', async () => {
+  try {
+    const dir = path.join(ensureAgentDir(), 'commands')
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && !f.endsWith('.tmp'))
+    const commands = []
+    for (const f of files.slice(0, 20)) {
+      try {
+        const raw = fs.readFileSync(path.join(dir, f), 'utf8')
+        const data = JSON.parse(raw)
+        if (data && typeof data === 'object' && typeof data.id === 'string') commands.push(data)
+      } catch {}
+    }
+    commands.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')))
+    return { ok: true, commands }
+  } catch (err) {
+    return { ok: false, error: String(err), commands: [] }
+  }
+})
+
+ipcMain.handle('dsh:finish-agent-command', async (_evt, id, result) => {
+  try {
+    if (typeof id !== 'string' || !id) return { ok: false, error: 'invalid command id' }
+    const safe = SAFE_ID(id)
+    const dir = ensureAgentDir()
+    const payload = { id, finishedAt: new Date().toISOString(), ...(result && typeof result === 'object' ? result : { ok: false, error: 'invalid result' }) }
+    atomicWriteFile(path.join(dir, 'results', `${safe}.json`), JSON.stringify(payload))
+    try { fs.unlinkSync(path.join(dir, 'commands', `${safe}.json`)) } catch {}
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+})
+
+let agentHeartbeatTimer = null
+function startAgentHeartbeat() {
+  const dir = ensureAgentDir()
+  const beat = () => {
+    try {
+      atomicWriteFile(path.join(dir, 'app-heartbeat.json'), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), version: app.getVersion() }))
+    } catch {}
+  }
+  beat()
+  agentHeartbeatTimer = setInterval(beat, 2000)
+}
 
 // 备份当前白板:写 {boardId}.json(原子写:先 .tmp 再重命名,旧 latest 转 .prev.json)
 ipcMain.handle('dsh:backup', async (_evt, payload) => {
@@ -157,10 +205,15 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  startAgentHeartbeat()
   createWindow()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
+})
+
+app.on('before-quit', () => {
+  if (agentHeartbeatTimer) clearInterval(agentHeartbeatTimer)
 })
 
 app.on('window-all-closed', () => {

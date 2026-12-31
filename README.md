@@ -61,7 +61,9 @@
 
 ### DSH MCP 服务
 
-`agent/whiteboard-mcp.mjs` 是一个零依赖 stdio MCP server,只暴露**一个工具** `whiteboard_canvas`,参数按需组合:
+`agent/whiteboard-mcp.mjs` 是一个零依赖 stdio MCP server,只暴露**一个工具** `whiteboard_canvas`,读写都靠它:
+
+**读**:`action` 省略或 `"read"`
 
 | 参数 | 默认 | 作用 |
 |---|---|---|
@@ -70,7 +72,20 @@
 | `include_connections` | `true` | 是否包含箭头连线绑定 |
 | `include_image` | `false` | 设 `true` 时同一结果附带当前画布 PNG 渲染图 + 路径 |
 
-在 DSH 中安装 `dsh-bundle-whiteboard/`(当前主机已安装到 profile)后,新会话即可直接让 agent“看看我白板上画了什么”。也可以把 `agent/dsh-skill/SKILL.md` 复制到 `$DSH_HOME/skills/offline-whiteboard/SKILL.md` 作为使用说明与兜底读取路径。MCP server 无导出文件时会返回明确提示;数据年龄由返回的 `_mcp.dataAgeMs` 给出。
+**写**:`action:"write"` + `items` 数组,把内容写到用户当前画布(用户与 AI 共用同一画布;AI 写入是带 `meta.dshAgent` 的普通形状,可被用户编辑/移动/删除,Ctrl+Z 可一步撤销;用户正在落笔时会等落笔间隙再执行):
+
+| `op` | 字段 |
+|---|---|
+| `note` | `text, x, y, color?, size?` |
+| `text` | `text, x, y, color?, size?` |
+| `shape` | `shape, x, y, w, h, text?, color?, fill?, size?` |
+| `arrow` | `x1,y1,x2,y2`(或 `from`/`to`),`text?, color?` |
+| `delete` | `ids:[...]` |
+| `clear_agent` | 删除所有 AI 写入的形状(不动用户自己的笔迹) |
+
+写入命令走 `agent/commands/*.json` 队列 → 渲染层轮询执行 → `agent/results/*.json` 回执;主进程每 2 秒写 `agent/app-heartbeat.json`,软件未运行时写入工具直接报错。
+
+在 DSH 中安装 `dsh-bundle-whiteboard/`(当前主机已安装到 profile)后,新会话即可直接让 agent“看看我白板上画了什么”“在草图旁加便签标注”。也可以把 `agent/dsh-skill/SKILL.md` 复制到 `$DSH_HOME/skills/offline-whiteboard/SKILL.md` 作为使用说明与兜底读取路径。MCP server 无导出文件时会返回明确提示;数据年龄由返回的 `_mcp.dataAgeMs` 给出。
 
 ## 从源码构建
 

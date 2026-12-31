@@ -8,4 +8,6 @@ contextBridge.exposeInMainWorld('dshDesktop', {
   openBackups: () => ipcRenderer.invoke('dsh:open-backups'),
   saveAgentExport: (payload) => ipcRenderer.invoke('dsh:save-agent-export', payload),
   getAgentDir: () => ipcRenderer.invoke('dsh:get-agent-dir'),
+  pollAgentCommands: () => ipcRenderer.invoke('dsh:poll-agent-commands'),
+  finishAgentCommand: (id, result) => ipcRenderer.invoke('dsh:finish-agent-command', id, result),
 })

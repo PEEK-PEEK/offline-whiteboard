@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { Tldraw, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
+import { executeAgentCommand } from './agentWrite'
 
 const DOT_SPACING = 24 // 点阵逻辑间距(px,页面坐标)
 const BOARDS_KEY = 'dsh-boards-v1'
@@ -34,6 +35,12 @@ type DesktopBridge = {
     boards: Board[]
   }) => Promise<{ ok: boolean; error?: string; dir?: string; json?: string; png?: string | null; svg?: string | null }>
   getAgentDir?: () => Promise<{ ok: boolean; dir?: string; error?: string }>
+  pollAgentCommands: () => Promise<{
+    ok: boolean
+    error?: string
+    commands: Array<{ id: string; items?: unknown; createdAt?: string }>
+  }>
+  finishAgentCommand: (id: string, result: unknown) => Promise<{ ok: boolean; error?: string }>
 }
 declare global {
   interface Window {
@@ -612,6 +619,49 @@ function App() {
       clearTimeout(first)
     }
   }, [boards, currentId, current.name])
+
+  // Agent 写回:轮询命令队列,在用户未落笔时执行(与用户共用同一画布,一步可撤销)
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
+    if (!bridge || typeof bridge.pollAgentCommands !== 'function') return
+    let cancelled = false
+    let busy = false
+    const tick = async () => {
+      if (cancelled || busy) return
+      const ed = editorRef.current
+      if (!ed) return
+      try {
+        const inp = ed.inputs as unknown as { isPointing?: boolean; isDragging?: boolean; buttons?: Set<number> }
+        if (inp.isPointing || inp.isDragging || (inp.buttons && inp.buttons.size > 0)) return
+      } catch {}
+      busy = true
+      try {
+        const res = await bridge.pollAgentCommands()
+        if (cancelled || !res || !res.ok || !Array.isArray(res.commands) || res.commands.length === 0) return
+        for (const cmd of res.commands) {
+          if (!cmd || !cmd.id) continue
+          let result: unknown
+          try {
+            result = executeAgentCommand(ed, cmd)
+          } catch (err) {
+            result = { ok: false, error: String(err) }
+          }
+          try { await bridge.finishAgentCommand(cmd.id, result) } catch {}
+          if (!cancelled && (result as { ok?: boolean } | null)?.ok) {
+            setAgentStatus('收到 AI 写入 · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+          }
+        }
+      } catch {}
+      finally {
+        busy = false
+      }
+    }
+    const timer = setInterval(tick, 350)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [currentId])
 
   // 手动恢复当前白板的最近备份(确认后覆盖当前内容)
   const restoreBackup = async () => {
