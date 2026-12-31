@@ -76,6 +76,7 @@ if (ts.x < 80 || ts.y < 80 || ts.x > started.vw - 80 || ts.y > started.vh - 80) 
 const testIds = []
 let testStrokeId = null
 let testGeoId = null
+let testChordId = null
 
 try {
   // ---------- 创建测试笔迹(长波浪线,带压感) ----------
@@ -200,6 +201,65 @@ try {
   await ev(`window.__editor.redo(), 'ok'`)
   await sleep(100)
 
+  // ---------- 回归: 离开再回来擦, mask 不能抄近道"跨擦"中间 (弦线 bug) ----------
+  const chord = await evJson(`(() => {
+    const e = window.__editor
+    const before = new Set(e.getCurrentPageShapes().map(s => s.id))
+    const pts = []
+    for (let i = 0; i <= 60; i++) pts.push({ x: i * 5, y: 30, z: 0.5 })
+    e.createShapes([{ type: 'draw', x: ${target.x} - 150, y: ${target.y} - 250, props: { color: 'blue', size: 'l', dash: 'solid', isPen: true, isComplete: true, isClosed: false, scale: 1.2, fill: 'none', segments: [{ type: 'free', points: pts }] } }])
+    const id = e.getCurrentPageShapes().map(s => s.id).find(i => !before.has(i))
+    return JSON.stringify({ id, total: e.getCurrentPageShapes().length })
+  })()`)
+  testChordId = chord.id
+  testIds.push(testChordId)
+  await sleep(150)
+  const cy = ts.y - 220 // 直线测试笔迹的屏幕 y (页面 target.y - 220)
+  const lx = ts.x - 200
+  await mouse('mouseMoved', lx, cy)
+  await mouse('mousePressed', lx, cy)
+  // ① 擦左侧一段
+  for (let i = 1; i <= 6; i++) { await mouse('mouseMoved', lx + (80 * i) / 6, cy, { buttons: 1 }); await sleep(8) }
+  // ② 抬起远离笔迹 90px, 横向越过中间, 再回到右侧 (这一路不应擦到任何东西)
+  for (let i = 1; i <= 4; i++) { await mouse('mouseMoved', ts.x - 120, cy - (90 * i) / 4, { buttons: 1 }); await sleep(8) }
+  for (let i = 1; i <= 16; i++) { await mouse('mouseMoved', ts.x - 120 + (240 * i) / 16, cy - 90, { buttons: 1 }); await sleep(8) }
+  for (let i = 1; i <= 4; i++) { await mouse('mouseMoved', ts.x + 120, cy - 90 + (90 * i) / 4, { buttons: 1 }); await sleep(8) }
+  // ③ 再擦右侧一段
+  for (let i = 1; i <= 6; i++) { await mouse('mouseMoved', ts.x + 120 + (80 * i) / 6, cy, { buttons: 1 }); await sleep(8) }
+  await mouse('mouseReleased', ts.x + 200, cy)
+  await sleep(250)
+  const chordRes = await evJson(`(async () => {
+    const e = window.__editor; const id = ${JSON.stringify(testChordId)}
+    const s = e.getShape(id)
+    const masks = s?.meta?.dshMasks || []
+    const img = await e.toImage([id], { format: 'png', pixelRatio: 1, scale: 2, background: false })
+    const bmp = await createImageBitmap(img.blob)
+    const c = new OffscreenCanvas(bmp.width, bmp.height); const ctx = c.getContext('2d'); ctx.drawImage(bmp, 0, 0)
+    const d = ctx.getImageData(0, 0, bmp.width, bmp.height).data
+    const cols = []
+    for (let x = 0; x < bmp.width; x++) { let n = 0; for (let y = 0; y < bmp.height; y++) if (d[(y * bmp.width + x) * 4 + 3] > 50) n++; cols.push(n) }
+    let first = -1, last = -1
+    for (let x = 0; x < cols.length; x++) if (cols[x] > 0) { if (first < 0) first = x; last = x }
+    const runs = []; let cur = 0
+    for (let x = first; x <= last; x++) { if (cols[x] === 0) cur++; else { if (cur >= 4) runs.push(cur); cur = 0 } }
+    if (cur >= 4) runs.push(cur)
+    let inkRuns = 0
+    for (let x = 0; x < cols.length; x++) if (cols[x] > 0 && (x === 0 || cols[x - 1] === 0)) inkRuns++
+    let inkMiddle = 0
+    for (let x = Math.floor(first + (last - first) * 0.4); x <= Math.floor(first + (last - first) * 0.6); x++) inkMiddle += cols[x] || 0
+    return JSON.stringify({ exists: !!s, masks: masks.length, maskPts: masks[0]?.pts?.length || 0, ptCount: s?.props?.segments?.[0]?.points?.length || 0, width: bmp.width, first, last, zeroRuns: runs.length, runs, inkRuns, spanFrac: +((last - first + 1) / bmp.width).toFixed(3), inkMiddle })
+  })()`, true)
+  console.log('离开再回来擦除(应保留中间墨迹):', JSON.stringify(chordRes))
+  expect('回归: 笔迹仍存在且 mask 数量 = 1', chordRes.masks, 1)
+  expect('回归: mask 轨迹包含中间绕行点(点数 > 40)', chordRes.maskPts > 40, true)
+  expect('回归: 两端被擦后只剩一段连续墨迹(没有中间空洞/没有弦线跨擦)', chordRes.inkRuns, 1)
+  expect('回归: 墨迹横向范围明显缩短(两端确实被擦掉)', chordRes.spanFrac < 0.75, true)
+  expect('回归: 中间未经过区域仍有墨迹', chordRes.inkMiddle > 0, true)
+  expect('回归: 原始笔迹点数完整(61)', chordRes.ptCount, 61)
+  const chordUndo = await evJson(`(() => { const e = window.__editor; e.undo(); const s = e.getShape(${JSON.stringify(testChordId)}); return JSON.stringify({ masks: s?.meta?.dshMasks?.length || 0, ptCount: s?.props?.segments?.[0]?.points?.length || 0 }) })()`)
+  expect('回归: 撤销整个离开再回来擦除(一步, 剩 0 个 mask)', chordUndo.masks, 0)
+  expect('回归: 撤销后原始笔迹点数仍为 61', chordUndo.ptCount, 61)
+
   // ---------- 非笔迹对象(矩形)整块擦除 + 撤销恢复 ----------
   const geo = await evJson(`(() => {
     const e = window.__editor
@@ -221,7 +281,7 @@ try {
   const geoGone = await evJson(`(() => { const e = window.__editor; const id = ${JSON.stringify(geo.id)}; return JSON.stringify({ exists: !!e.getShape(id), total: e.getCurrentPageShapes().length }) })()`)
   console.log('矩形擦除后:', JSON.stringify(geoGone))
   expect('非笔迹形状(矩形)命中后整块擦除', geoGone.exists, false)
-  expect('矩形擦除后形状数 = 基线 + 1(只剩测试笔迹)', geoGone.total, baseline.count + 1)
+  expect('矩形擦除后形状数 = 基线 + 2(只剩测试笔迹 + 回归笔迹)', geoGone.total, baseline.count + 2)
   const geoUndo = await evJson(`(() => { const e = window.__editor; e.undo(); const s = e.getShape(${JSON.stringify(geo.id)}); return JSON.stringify({ exists: !!s, masks: e.getShape(${JSON.stringify(testStrokeId)})?.meta?.dshMasks?.length || 0 }) })()`)
   console.log('撤销矩形擦除后:', JSON.stringify(geoUndo))
   expect('撤销后矩形恢复', geoUndo.exists, true)

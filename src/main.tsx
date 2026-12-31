@@ -4,7 +4,7 @@ import { Tldraw, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
-import { PartialDrawShapeUtil, PartialEraserTool } from './partialEraser'
+import { ERASER_SCREEN_RADIUS, PartialDrawShapeUtil, PartialEraserTool } from './partialEraser'
 
 const DOT_SPACING = 24 // 点阵逻辑间距(px,页面坐标)
 const BOARDS_KEY = 'dsh-boards-v1'
@@ -401,6 +401,43 @@ function setupDots(editor: Editor): () => void {
   }
 }
 
+// 局部橡皮的“所见即所得”圆环光标: 直径与真实擦除直径一致(屏幕常量), 仅在橡皮工具激活且指针在画布内时显示
+function setupEraserCursor(editor: Editor): () => void {
+  const container = editor.getContainer()
+  const ring = document.createElement('div')
+  ring.className = 'dsh-eraser-cursor'
+  const d = ERASER_SCREEN_RADIUS * 2
+  ring.style.width = d + 'px'
+  ring.style.height = d + 'px'
+  ring.style.left = '0px'
+  ring.style.top = '0px'
+  ring.style.display = 'none'
+  document.body.appendChild(ring)
+  let inside = false
+  let raf = 0
+  const onEnter = () => { inside = true }
+  const onLeave = () => { inside = false }
+  const tick = () => {
+    const active = editor.getCurrentToolId() === 'eraser' && inside
+    ring.style.display = active ? 'block' : 'none'
+    if (active) {
+      const rect = container.getBoundingClientRect()
+      const p = editor.inputs.currentScreenPoint
+      ring.style.transform = `translate(${(rect.left + p.x - d / 2).toFixed(1)}px, ${(rect.top + p.y - d / 2).toFixed(1)}px)`
+    }
+    raf = requestAnimationFrame(tick)
+  }
+  container.addEventListener('pointerenter', onEnter)
+  container.addEventListener('pointerleave', onLeave)
+  raf = requestAnimationFrame(tick)
+  return () => {
+    cancelAnimationFrame(raf)
+    container.removeEventListener('pointerenter', onEnter)
+    container.removeEventListener('pointerleave', onLeave)
+    ring.remove()
+  }
+}
+
 /* ================= 应用组件 ================= */
 function App() {
   const [boards, setBoards] = useState<Board[]>(loadBoards)
@@ -510,6 +547,7 @@ function App() {
       setupMiddlePan(editor),
       setupPenButtons(editor),
       setupDots(editor),
+      setupEraserCursor(editor),
       () => clearInterval(maskCleanupTimer),
     ]
     return () => cleanups.forEach((c) => c())

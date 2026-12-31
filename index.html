@@ -52,6 +52,17 @@
         pointer-events: none;
         white-space: nowrap;
       }
+      .dsh-eraser-cursor {
+        position: fixed;
+        box-sizing: border-box;
+        border-radius: 50%;
+        border: 1.5px solid rgba(28, 28, 28, 0.78);
+        background: rgba(255, 255, 255, 0.34);
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7), 0 1px 5px rgba(0, 0, 0, 0.2);
+        pointer-events: none;
+        z-index: 100000;
+        will-change: transform;
+      }
       .tl-theme__dark .dsh-dots {
         background-image: radial-gradient(circle, rgba(255, 255, 255, 0.14) 1.1px, transparent 1.5px);
       }
