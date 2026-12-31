@@ -33,7 +33,7 @@ v1.2.0 · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw
 
 从 [GitHub Releases](https://github.com/PEEK-PEEK/offline-whiteboard/releases) 下载（或使用仓库 `release/v1.2.0/` 中的发布包）：
 
-1. 解压 `离线白板-v1.2.0-win-x64.zip`（约 110MB，解压后约 271MB）。
+1. 解压 `offline-whiteboard-v1.2.0-win-x64.zip`（约 110MB，解压后约 271MB）。
 2. 双击 `离线白板\离线白板.exe`，即可获得独立桌面窗口，无需安装。
 3. 数据保存在 `%APPDATA%\离线白板\`；白板面板底部可打开备份文件夹。
 
@@ -41,7 +41,7 @@ v1.2.0 · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw
 
 ### 方式二：浏览器单文件版
 
-双击 `离线白板-v1.2.0-浏览器单文件版.html`（约 1.9MB，Chrome / Edge），拷贝到任何电脑都能打开。仓库根目录另有 `打开白板.cmd` 与 `白板-应用模式.cmd`（Edge 无边框窗口）便于本地开发启动。
+双击 `offline-whiteboard-v1.2.0-browser.html`（约 1.9MB，Chrome / Edge），拷贝到任何电脑都能打开。仓库根目录另有 `打开白板.cmd` 与 `白板-应用模式.cmd`（Edge 无边框窗口）便于本地开发启动。
 
 > 浏览器版的数据存在浏览器 IndexedDB 中，**与桌面软件不是同一份数据**，且没有自动磁盘备份、没有 AI 协作导出；重要内容请用菜单 → Save file 导出 `.tldr`。
 
@@ -49,9 +49,9 @@ v1.2.0 · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw
 
 | 文件 | 用途 |
 |---|---|
-| `离线白板-v1.2.0-win-x64.zip` | Windows 绿色版；内含 `离线白板.exe`、`LICENSE`、`LICENSE-离线白板.txt`、`LICENSES.chromium.html`、`NOTICE.md`、`使用说明书.md` 与 `resources/app/`（含 `agent/whiteboard-mcp.mjs`） |
-| `离线白板-v1.2.0-浏览器单文件版.html` | 浏览器单文件版 |
-| `离线白板-v1.2.0-宣发短片.mp4` / `.srt` / `-封面.jpg` | 宣发短片与字幕、封面（**旁白仅限非商业发布**，见 [NOTICE.md](NOTICE.md) 第 7 节） |
+| `offline-whiteboard-v1.2.0-win-x64.zip` | Windows 绿色版；内含 `离线白板.exe`、`LICENSE`、`LICENSE-离线白板.txt`、`LICENSES.chromium.html`、`NOTICE.md`、`使用说明书.md` 与 `resources/app/`（含 `agent/whiteboard-mcp.mjs`） |
+| `offline-whiteboard-v1.2.0-browser.html` | 浏览器单文件版 |
+| `offline-whiteboard-v1.2.0-promo.mp4` / `.srt` / `-封面.jpg` | 宣发短片与字幕、封面（**旁白仅限非商业发布**，见 [NOTICE.md](NOTICE.md) 第 7 节） |
 | `NOTICE.md` / `RELEASE_NOTES.md` / `SHA256SUMS.txt` | 第三方许可与合规说明、版本说明、校验和 |
 
 完整发布与投稿物料见 [docs/发布清单.md](docs/发布清单.md)。
