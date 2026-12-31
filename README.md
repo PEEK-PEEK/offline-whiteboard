@@ -82,7 +82,9 @@
 | `text` | `text, x, y, color?, size?` |
 | `shape` | `shape, x, y, w, h, text?, color?, fill?, size?` |
 | `arrow` | `x1,y1,x2,y2`(或 `from`/`to`),`text?, color?` |
-| `brush_text` | `text, x, y, fontSize?, fontFamily?, color?, size?, strokeScale?` — 用真实 freehand 画笔笔迹写书法/文字（字体骨架化为多笔 draw，不是图片） |
+| `stroke` | `points, color?, size?, strokeScale?` — 任意自由笔迹/矢量绘制，points 支持每点压感 `[x,y,p]`/`{x,y,p}`，高精度绘制用 |
+| `update` | `id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?` — 修改/移动已有形状（不改归属标记） |
+| `brush_text` | `text, x, y, fontSize?, fontFamily?, color?, size?, strokeScale?` — 用真实 freehand 画笔笔迹写书法/文字（字体骨架化并按粗细赋压感，多笔 draw，不是图片） |
 | `art_text` | `text, x, y, fontSize?, fontFamily?, color?` — 渲染为透明 PNG 图片形状（一般用 `brush_text` 更自然） |
 | `delete` | `ids:[...]` |
 | `clear_agent` | 删除所有 AI 写入的形状(不动用户自己的笔迹) |

@@ -54,7 +54,7 @@ function readCurrent() {
 const TOOLS = [
   {
     name: 'whiteboard_canvas',
-    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；include_image:true 同时返回渲染图（视觉模型用）。当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 生成一条条 freehand draw 笔迹（骨架化字体轮廓为多笔),不是图片\n- "art_text": 书法/艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（通常用 brush_text 更好）\n- "delete": 删除形状 {ids:[...]}\n- "clear_agent": 删除所有之前由 AI 写入的形状（用户自己的笔迹/形状不受影响）\n坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头或整理版式时调用。',
+    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；include_image:true 同时返回渲染图（视觉模型用）。当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "stroke": 任意自由笔迹/矢量绘制 {points: [[x,y]|[x,y,pressure]|{x,y,p?}], color?, size?("s"|"m"|"l"|"xl"), strokeScale?(默认1.5)} —— points 为页面坐标，含压力时开启真实压感变粗细；适合高质量手绘/插画/曲线\n- "update": 修改已有形状 {id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?}；不改变归属标记，不删除\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 字体骨架化 + 粗细压感 → 多条 freehand draw 笔迹（不是图片）\n- "art_text": 艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（一般用 brush_text 更自然）\n- "delete": 删除形状 {ids:[...]}\n- "clear_agent": 删除所有之前由 AI 写入的形状（用户自己的笔迹/形状不受影响）\n坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头、画图或整理版式时调用。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -69,10 +69,15 @@ const TOOLS = [
           items: {
             type: 'object',
             properties: {
-              op: { type: 'string', enum: ['note', 'text', 'shape', 'arrow', 'art_text', 'brush_text', 'delete', 'clear_agent'] },
+              op: { type: 'string', enum: ['note', 'text', 'shape', 'arrow', 'stroke', 'update', 'art_text', 'brush_text', 'delete', 'clear_agent'] },
               text: { type: 'string' },
+              id: { type: 'string' },
+              points: { type: 'array', description: 'stroke 用: 页面坐标点数组，每点 [x,y] / [x,y,pressure] 或 {x,y,p?}' },
               x: { type: 'number' }, y: { type: 'number' },
               w: { type: 'number' }, h: { type: 'number' },
+              rotation: { type: 'number' },
+              opacity: { type: 'number' },
+              dash: { type: 'string' },
               fontSize: { type: 'number' },
               fontFamily: { type: 'string' },
               strokeScale: { type: 'number' },

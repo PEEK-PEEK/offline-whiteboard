@@ -46,7 +46,9 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 | `text` | `text, x, y, color?, size?` | 文字（默认蓝色） |
 | `shape` | `shape, x, y, w, h, text?, color?, fill?, size?` | 图形；shape 支持 rectangle / ellipse / triangle / diamond / cloud / star / heart / pentagon / hexagon / octagon / oval / rhombus / trapezoid / check-box / x-box |
 | `arrow` | `x1,y1,x2,y2` 或 `from:[x,y],to:[x,y]`，`text?, color?` | 箭头（可带标签；不自动绑定到形状） |
-| `brush_text` | `text, x, y, fontSize?, fontFamily?, color?, size?, strokeScale?` | **真实画笔笔迹写文字/书法**：字体轮廓栅格化→骨架细化→生成多条 freehand `draw` 形状（不是图片）；默认华文行楷、fontSize 260、xl 笔宽、strokeScale 1.5 |
+| `stroke` | `points, color?, size?, strokeScale?` | **任意自由笔迹 / 矢量绘制**（页面坐标）：`points` 每点 `[x,y]`、`[x,y,pressure]` 或 `{x,y,p?}`（pressure/p ∈0..1）；含压感时启用真实压感变粗细，否则模拟压感；超过 500 点自动拆成多条 draw 笔迹。高质量手绘、插画、曲线、示意图用这个 |
+| `update` | `id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?` | **修改/移动已有形状**（便签/文字/图形/箭头等）：改文本用 `text`、改位置用 `x/y`、改样式用 `color/size/...`；不改归属标记（不会把用户形状变成 AI 形状），可撤销 |
+| `brush_text` | `text, x, y, fontSize?, fontFamily?, color?, size?, strokeScale?` | **用真实画笔笔迹写字/书法**：字体轮廓栅格化→骨架细化→按字形粗细距离场给每个骨架点赋压感 → 多条真实压感的 freehand `draw` 形状（不是图片）；默认华文行楷、fontSize 260、strokeScale 1.5 |
 | `art_text` | `text, x, y, fontSize?, fontFamily?, color?` | 把文字渲染成透明 PNG 作为图片形状插入（装饰字/高保真字形用；一般笔迹请用 `brush_text`） |
 | `delete` | `ids: string[]` | 删除指定形状（只删你创建过的，或用户明确点名要删的） |
 | `clear_agent` | 无 | 删除所有 `meta.dshAgent` 标记的 AI 写入形状；**不会动用户自己的笔迹/形状** |
@@ -61,7 +63,7 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 ### 1.3 返回值与错误
 
 - `action:"read"` 返回文本 JSON；`include_image:true` 时会多一个 `image` 内容块（PNG）和一个路径文本块。
-- `action:"write"` 返回 JSON：`ok`、`createdShapeIds`、`deletedShapeIds`、`errors?`、`message`、`_note`。
+- `action:"write"` 返回 JSON：`ok`、`createdShapeIds`、`updatedShapeIds`、`deletedShapeIds`、`errors?`、`message`、`_note`。
 - 写入失败（软件未运行 / 心跳过期 / 超时 / 非法操作）会返回 `isError:true` 和中文错误信息。
 - **超时后不要立即重试**：先 `action:"read"` 看画布上是否已出现你要写的内容；确认没有再用新的写入重试，避免重复。
 
@@ -147,7 +149,7 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
    ```
    多行用 `\n`（每行独立骨架化）。
 4. 字体：默认 `"STXingkai"`（华文行楷）；可用 `fontFamily` 指定本机字体如 `"STKaiti"`（楷体）、`"STLiti"`（隶书）、`"FZShuTi"`（舒体）、`"STSong"`（宋体）。本机没有专门的瘦金体/宋金体字体。
-5. `brush_text` 是真实 freehand 笔迹（draw 形状），不是图片；笔画数可能很多（8 字约 160 条笔迹）。它用骨架中心线 + 统一笔宽，**会丢失字体粗细/顿挫**，不要向用户宣称书法级还原。
+5. `brush_text` 是真实 freehand 笔迹（draw 形状），不是图片；笔画数可能很多（8 字约 160 条笔迹）。当前已按字形距离场给骨架点赋压感（笔画粗细随原字变化），但仍是骨架化+有限栅格精度，不是逐笔轮廓级复刻，不要宣称书法级还原。
 6. 若用户要的是“图片字”/保真字形，可用 `art_text`（透明 PNG 图片形状）；但这**不是用笔写**，若用户强调“用画笔写”就不要用 `art_text`。
 7. 写完后简要告知写了什么、位置、用了什么字体；用户可 Ctrl+Z 撤销或让 AI `clear_agent`。
 
@@ -155,7 +157,8 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 
 - 读 full JSON，看 `summary.texts`、`shapes`（note/text/geo 的 `bounds`）、`summary.regions`。
 - 可新增 `text`/`geo` 标题或框（`shape` 用 rectangle + `fill:"none"`）标注分组；可写 `note` 汇总；不要擅自删除用户原有便签。
-- 如需移动已有形状：当前写回工具没有 move/update op，只能新增；如需修改请告诉用户手动调整。
+- 需要移动/改已有便签：用 `update`（`id` + `x/y` + 可选 `text/color/size`）。例如把散落便签排成两列、改颜色分组、修正文字。
+- 注意对齐与留白；先读 `bounds`，批量更新时计算好新坐标，尽量一次 `items` 完成。
 
 ### 3.5 “把 AI 写的东西清掉 / 撤销”
 
@@ -168,6 +171,45 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 - 读工具/导出只针对**当前活跃白板**（用户正在看的那块）。
 - `%APPDATA%\离线白板\agent\boards-index.json` 有白板列表，`agent\boards\<id>.json|png|svg` 有各白板副本；但 MCP 写回只作用于当前活跃白板。
 - 如果用户要求对其他白板操作：请用户先在白板面板切换到那块白板，再调用工具。
+
+### 3.7 高质量绘制 / 插画（`stroke` 自由笔迹）
+
+`stroke` 是 agent 的“矢量画笔”：`points` 用**页面坐标**，可带每点压感 `p`（0..1）。用它画曲线、轮廓、阴影、排线、图标、地图示意、手绘 UI 线框等，和用户自己画的笔迹一样可被橡皮擦、移动、选择。
+
+**作画流程建议**：
+
+1. 先读画布（`action:"read", include_image:true`）确认可用空白区域与视口；确定目标区域中心与尺寸。
+2. 把图形拆成多条平滑折线/曲线（参数方程、贝塞尔采样、点列），坐标映射到页面空白区。每个 `stroke` 的 `points` 最多 5000 点（超过 500 点自动拆成多条 draw 形状，仍是一个可撤销命令）。
+3. 压感：给点 `[x, y, p]` 设压力（起笔 0.25 → 中段 0.7~0.95 → 收笔 0.3），画笔会真实变粗细（开启真实压感）；不给压力则模拟压感。
+4. 粗细：`size` 选 `s|m|l|xl`，`strokeScale`（0.25~6，默认 1.5）控制整体线宽；线稿通常 `m + strokeScale 0.8~1.2`，粗笔/书法用 `xl + 1.2~2`。
+5. 颜色：`black/grey/blue/light-blue/yellow/orange/green/light-green/red/light-red/violet/light-violet/white`。分层绘制（先浅色填充/排线，再深色轮廓，最后高光）。
+6. 一次 `action:"write"` 放多个 `stroke`+`shape`+`text` items，保持同一坐标系；写完告知用户画了什么、在哪，可 Ctrl+Z 撤销整批。
+7. 参考图/照片类内容：若用户提供图片，可请用户拖入画布；当前写回未直接支持 image 文件，`art_text` 可插入文字图片。
+
+示例（画一条带压感的 S 曲线）：
+
+```json
+{
+  "action": "write",
+  "items": [
+    { "op": "stroke", "color": "blue", "size": "m", "strokeScale": 1.2,
+      "points": [[100,300,0.35],[140,260,0.7],[180,240,0.9],[220,260,0.75],[260,300,0.4]] }
+  ]
+}
+```
+
+### 3.8 与用户协作 · 知识整理工作流
+
+- **先读再动**：读 `selectedShapeIds`（用户当前选中的是什么）、`summary.regions`（内容块）、`summary.texts`（便签文字）、`bounds`（位置）。
+- **边画边改**：用户可能正在作画；写入会在用户落笔间隙执行，不打断。写入后绘制内容立即出现；导出文件约 1.5 秒后刷新，再读取即可看到更新。
+- **知识整理示例**：
+  1. 把散落便签用 `update` 排成列/网格：读取每个便签的 `bounds`，计算新 `x,y`，批量 `update`。
+  2. 用 `note`/`text` 写标题/总结；用 `shape` rectangle 画分组框；用 `arrow` 画关系线。
+  3. 用 `color` 给便签分组（如蓝=想法、绿=待办、橙=风险）；用 `update` 改颜色。
+  4. 把 AI 自己写的便签用 `update` 改字/移动/改色，或用 `delete` 删自己创建的 id。
+  5. 报告整理结果：列出改了什么、新建了什么、可 Ctrl+Z 撤销。
+- **不要**修改/删除用户自己的内容，除非用户明确要求（如“把那个便签改一下/删掉”）；即便获准，`update` 不会把用户形状标成 `dshAgent`（安全），`delete` 要逐个确认 id。
+- **批量原子性**：同一次 `items` 内的操作按顺序执行并合并为一个撤销单元；单条校验失败会返回 `ok:false` 与 `errors`（含 index），可按错误修正后重试。
 
 ---
 
@@ -213,8 +255,9 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 - **`clear_agent`**：只删 `meta.dshAgent` 的 AI 形状，用户内容不受影响；执行前最好确认用户意图。
 - **不要虚报结果**：写回成功以工具返回为准；不要声称“已写入”但没调用工具或工具报错。
 - **隐私**：所有数据在本机 `%APPDATA%\离线白板\`；MCP 服务不联网；不要把白板内容发送到外部服务（除非用户明确要求且平台允许）。
-- **`brush_text` 局限**：骨架化+统一笔宽，效果可读但非书法级；不要过度承诺。`art_text` 是图片形状，不是画笔笔迹。
-- **当前写回不支持**：移动/修改已有形状、写回其他非活跃白板、自动绑定箭头到形状；需要时提醒用户手动操作或说明限制。
+- **`brush_text` 局限**：已加入按字形粗细的压感，但仍是骨架化+有限栅格精度，不是原字体逐笔轮廓级还原；不要过度承诺书法级复刻。`art_text` 是图片形状，不是画笔笔迹。
+- **当前写回支持**：新建形状、`update` 修改/移动已有形状、`stroke` 自由笔迹（压感）、`brush_text` 书法笔迹、`delete`、`clear_agent`。
+- **当前写回不支持**：写回其他非活跃白板、自动绑定箭头到形状、直接插入本地图片文件（可用 `art_text` 图片字）；大画布/上千对象性能有限。
 
 ---
 
@@ -232,6 +275,8 @@ whiteboard_canvas { action:"write", items:[
   { op:"text", text:"标题", x:100, y:260 },
   { op:"shape", shape:"rectangle", x:100, y:320, w:180, h:80, text:"按钮" },
   { op:"arrow", x1:280, y1:360, x2:380, y2:360, text:"指向" },
+  { op:"stroke", color:"blue", size:"m", strokeScale:1.2, points:[[100,300,0.3],[140,260,0.9],[180,300,0.4]] },
+  { op:"update", id:"shape:...", text:"改后的文字", x:120, y:130, color:"orange" },
   { op:"brush_text", text:"江山如画", x:-3000, y:2250, fontSize:260 },
   { op:"delete", ids:["shape:..."] },
   { op:"clear_agent" }

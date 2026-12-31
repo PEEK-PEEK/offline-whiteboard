@@ -65,6 +65,17 @@ function validateItems(items: unknown): { ok: true; items: AgentItem[] } | { ok:
     } else if (op === 'brush_text') {
       if (typeof it.text !== 'string' || it.text.trim() === '') return { ok: false, error: `items[${i}](brush_text) 需要非空 text` }
       if (num(it.x) == null || num(it.y) == null) return { ok: false, error: `items[${i}](brush_text) 需要数字 x, y` }
+    } else if (op === 'stroke') {
+      if (!Array.isArray(it.points) || it.points.length < 2) return { ok: false, error: `items[${i}](stroke) 需要 points 数组(至少2点), 每点 [x,y] / [x,y,压感] 或 {x,y,p?}` }
+      if (it.points.length > 5000) return { ok: false, error: `items[${i}](stroke) points 过多(最多5000)` }
+      for (const pt of it.points as unknown[]) {
+        const ok = Array.isArray(pt)
+          ? num((pt as unknown[])[0]) != null && num((pt as unknown[])[1]) != null
+          : !!pt && typeof pt === 'object' && num((pt as Record<string, unknown>).x) != null && num((pt as Record<string, unknown>).y) != null
+        if (!ok) return { ok: false, error: `items[${i}](stroke) 存在非法点(需有限数字坐标)` }
+      }
+    } else if (op === 'update') {
+      if (typeof it.id !== 'string' || !it.id) return { ok: false, error: `items[${i}](update) 需要 string id` }
     } else if (op === 'delete') {
       if (!Array.isArray(it.ids) || it.ids.length === 0 || !it.ids.every((id) => typeof id === 'string')) {
         return { ok: false, error: `items[${i}](delete) 需要 string[] ids` }
@@ -72,7 +83,7 @@ function validateItems(items: unknown): { ok: true; items: AgentItem[] } | { ok:
     } else if (op === 'clear_agent') {
       // ok
     } else {
-      return { ok: false, error: `items[${i}] 未知 op: ${op || '(空)'}；支持 note/text/shape/arrow/art_text/brush_text/delete/clear_agent` }
+      return { ok: false, error: `items[${i}] 未知 op: ${op || '(空)'}；支持 note/text/shape/arrow/stroke/update/art_text/brush_text/delete/clear_agent` }
     }
   }
   return { ok: true, items: items as AgentItem[] }
@@ -106,6 +117,26 @@ function skeletonChainsFromLine(
   for (let i = 0, n = W * H; i < n; i++) if (data[i * 4 + 3] > 100) g[i] = 1
   const at = (x: number, y: number) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : g[y * W + x])
   const idxOf = (x: number, y: number) => y * W + x
+
+  // 距离变换:每个前景像素到背景的距离(近似笔画半径),用于给骨架点赋压感
+  const dist = new Float32Array(W * H)
+  for (let i = 0; i < W * H; i++) dist[i] = g[i] ? 1e6 : 0
+  for (let y = 1; y < H; y++) {
+    for (let x = 1; x < W; x++) {
+      const i = idxOf(x, y)
+      if (!dist[i]) continue
+      const d = Math.min(dist[i - 1] + 1, dist[i - W] + 1, dist[i - W - 1] + 1.4142, (x < W - 1 ? dist[i - W + 1] + 1.4142 : 1e6))
+      if (d < dist[i]) dist[i] = d
+    }
+  }
+  for (let y = H - 2; y >= 0; y--) {
+    for (let x = W - 2; x >= 0; x--) {
+      const i = idxOf(x, y)
+      if (!dist[i]) continue
+      const d = Math.min(dist[i + 1] + 1, dist[i + W] + 1, dist[i + W + 1] + 1.4142, (x > 0 ? dist[i + W - 1] + 1.4142 : 1e6))
+      if (d < dist[i]) dist[i] = d
+    }
+  }
 
   // Zhang-Suen 细化(8 邻域)
   let changed = true
@@ -194,16 +225,26 @@ function skeletonChainsFromLine(
     if (nbs.some((nb) => !visited.has(edgeKey(i, nb)))) trace(i)
   }
 
-  const out: { points: { x: number; y: number }[] }[] = []
+  // 以骨架点半径的 90 分位为压感基准,把笔画粗细映射到 z(0.12~1)
+  const radii: number[] = []
+  for (const chain of chains) for (const i of chain) radii.push(dist[i] || 1)
+  radii.sort((a, b) => a - b)
+  const maxR = Math.max(1, radii[Math.floor(radii.length * 0.9)] || 1)
+  const out: { points: { x: number; y: number; p: number }[] }[] = []
   for (const chain of chains) {
     if (chain.length < 5) continue
-    const pts = chain.map((i) => ({ x: i % W, y: (i / W) | 0 }))
+    const pts = chain.map((i) => ({
+      x: i % W,
+      y: (i / W) | 0,
+      p: Math.max(0.12, Math.min(1, 0.12 + 0.88 * Math.min(1, (dist[i] || 1) / maxR))),
+    }))
     // 简单滑动平均平滑
     for (let pass = 0; pass < 2; pass++) {
       for (let k = 1; k < pts.length - 1; k++) {
         pts[k] = {
           x: (pts[k - 1].x + pts[k].x * 2 + pts[k + 1].x) / 4,
           y: (pts[k - 1].y + pts[k].y * 2 + pts[k + 1].y) / 4,
+          p: (pts[k - 1].p + pts[k].p * 2 + pts[k + 1].p) / 4,
         }
       }
     }
@@ -212,7 +253,7 @@ function skeletonChainsFromLine(
   return { chains: out, pad, width: W, height: H }
 }
 
-function simplifyRDP(points: { x: number; y: number }[], eps: number): { x: number; y: number }[] {
+function simplifyRDP<T extends { x: number; y: number }>(points: T[], eps: number): T[] {
   if (points.length <= 2) return points
   const keep = new Uint8Array(points.length)
   keep[0] = 1
@@ -236,7 +277,7 @@ function simplifyRDP(points: { x: number; y: number }[], eps: number): { x: numb
       stack.push([a, maxI], [maxI, b])
     }
   }
-  const out: { x: number; y: number }[] = []
+  const out: T[] = []
   for (let i = 0; i < points.length; i++) if (keep[i]) out.push(points[i])
   return out
 }
@@ -267,14 +308,14 @@ function brushTextStrokes(
     for (const ch of chains) {
       const simp = simplifyRDP(ch.points, 1.0)
       if (simp.length < 2) continue
-      const pagePts = simp.map((p) => ({ x: lineX + (p.x - pad) * pageScale, y: lineY + (p.y - pad) * pageScale }))
+      const pagePts = simp.map((p) => ({ x: lineX + (p.x - pad) * pageScale, y: lineY + (p.y - pad) * pageScale, p: p.p ?? 0.5 }))
       // 每条笔画拆成最多 300 点的 draw 形状(长笔画)
       for (let s = 0; s < pagePts.length - 1; s += 299) {
         const seg = pagePts.slice(s, Math.min(pagePts.length, s + 300))
         if (seg.length < 2) continue
         let minX = Infinity, minY = Infinity
         for (const p of seg) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y }
-        const local = seg.map((p) => ({ x: p.x - minX, y: p.y - minY, z: 0.5 }))
+        const local = seg.map((p) => ({ x: p.x - minX, y: p.y - minY, z: p.p }))
         editor.createShape({
           type: 'draw',
           x: minX,
@@ -283,7 +324,7 @@ function brushTextStrokes(
             color,
             size,
             dash: 'draw',
-            isPen: false,
+            isPen: true,
             isComplete: true,
             scale: strokeScale,
             segments: [{ type: 'free', points: local }],
@@ -307,6 +348,7 @@ export function executeAgentCommand(editor: Editor, command: { id?: string; item
   const beforeIds = new Set(editor.getCurrentPageShapes().map((s) => s.id))
   const createdIds: string[] = []
   const deletedIds: string[] = []
+  const updatedIds: string[] = []
   const errors: { index: number; error: string }[] = []
 
   const anyEd = editor as unknown as { mark?: () => string; history?: { squashToMark?: (id: string) => void } }
@@ -444,6 +486,67 @@ export function executeAgentCommand(editor: Editor, command: { id?: string; item
           })
         } else if (op === 'brush_text') {
           brushTextStrokes(editor, it, meta)
+        } else if (op === 'stroke') {
+          // 任意自由笔迹:points 为页面坐标 [[x,y] | [x,y,pressure] | {x,y,p?}]
+          const raw = it.points as unknown[]
+          const pagePts = raw.map((pt) => {
+            if (Array.isArray(pt)) {
+              return { x: num(pt[0]) ?? 0, y: num(pt[1]) ?? 0, p: num(pt[2], 0.5) ?? 0.5, hasP: pt.length > 2 }
+            }
+            const o = pt as Record<string, unknown>
+            return { x: num(o.x) ?? 0, y: num(o.y) ?? 0, p: num(o.p ?? o.pressure, 0.5) ?? 0.5, hasP: (o.p ?? o.pressure) != null }
+          })
+          const hasPressure = pagePts.some((p) => p.hasP)
+          const color = colorOf(it.color, 'black')
+          const size = sizeOf(it.size, 'm')
+          const strokeScale = Math.max(0.25, Math.min(6, num(it.strokeScale, 1.5) ?? 1.5))
+          // 每 500 点拆一个 draw 形状
+          for (let s = 0; s < pagePts.length - 1; s += 499) {
+            const seg = pagePts.slice(s, Math.min(pagePts.length, s + 500))
+            if (seg.length < 2) continue
+            let minX = Infinity, minY = Infinity
+            for (const p of seg) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y }
+            const local = seg.map((p) => ({ x: p.x - minX, y: p.y - minY, z: Math.max(0.05, Math.min(1, p.p)) }))
+            editor.createShape({
+              type: 'draw',
+              x: minX,
+              y: minY,
+              props: {
+                color,
+                size,
+                dash: 'draw',
+                isPen: hasPressure,
+                isComplete: true,
+                scale: strokeScale,
+                segments: [{ type: 'free', points: local }],
+              },
+              meta: { ...meta, dshAgent: { ...(meta.dshAgent as Record<string, unknown>), kind: 'stroke' } },
+            })
+          }
+        } else if (op === 'update') {
+          const id = str(it.id)
+          const shape = editor.getShape(id as never) as unknown as { id: string; type: string; x: number; y: number; rotation: number; opacity: number; props: Record<string, unknown> } | undefined
+          if (!shape) throw new Error(`形状不存在: ${id}`)
+          const partial: Record<string, unknown> = { id: shape.id, type: shape.type }
+          if (num(it.x) != null) partial.x = num(it.x)
+          if (num(it.y) != null) partial.y = num(it.y)
+          if (num(it.rotation) != null) partial.rotation = num(it.rotation)
+          if (num(it.opacity) != null) partial.opacity = Math.max(0, Math.min(1, num(it.opacity) ?? 1))
+          const props: Record<string, unknown> = {}
+          const has = (k: string) => Object.prototype.hasOwnProperty.call(shape.props || {}, k)
+          if (it.color != null && has('color')) props.color = colorOf(it.color, String(shape.props.color || 'black'))
+          if (it.size != null && has('size')) props.size = sizeOf(it.size, String(shape.props.size || 'm'))
+          if (num(it.w) != null && has('w') && shape.type !== 'image') props.w = num(it.w)
+          if (num(it.h) != null && has('h') && shape.type !== 'image') props.h = num(it.h)
+          if (it.fill != null && has('fill')) props.fill = VALID_FILL.has(str(it.fill)) ? str(it.fill) : 'none'
+          if (it.dash != null && has('dash')) props.dash = str(it.dash)
+          if (typeof it.text === 'string') {
+            if (has('richText')) props.richText = richTextDoc(it.text)
+            else if (has('text')) props.text = it.text
+          }
+          if (Object.keys(props).length) partial.props = props
+          editor.updateShape(partial as never)
+          if (!updatedIds.includes(id)) updatedIds.push(id)
         } else if (op === 'delete') {
           const ids = (it.ids as string[])
           const existing = ids.filter((id) => !!editor.getShape(id))
@@ -474,9 +577,10 @@ export function executeAgentCommand(editor: Editor, command: { id?: string; item
     ok: errors.length === 0,
     createdShapeIds: createdIds,
     deletedShapeIds: deletedIds,
+    updatedShapeIds: updatedIds,
     ...(errors.length ? { errors } : {}),
     message: errors.length
       ? `部分操作失败: ${errors.map((e) => `#${e.index} ${e.error}`).join('; ')}`
-      : `已写入 ${createdIds.length} 个形状${deletedIds.length ? `，删除 ${deletedIds.length} 个` : ''}（用户可按 Ctrl+Z 撤销本次写入）`,
+      : `已写入 ${createdIds.length} 个形状${updatedIds.length ? `，更新 ${updatedIds.length} 个` : ''}${deletedIds.length ? `，删除 ${deletedIds.length} 个` : ''}（用户可按 Ctrl+Z 撤销本次写入）`,
   }
 }
