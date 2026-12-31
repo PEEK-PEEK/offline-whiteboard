@@ -81,6 +81,66 @@ function maskId(shapeId: string): string {
   return 'dsh-em-' + shapeId.replace(/[^a-zA-Z0-9_-]/g, '_')
 }
 
+/** 沿笔迹中心线按 step(局部坐标 px) 采样, 用于判断是否整条都被遮罩覆盖 */
+function sampleStrokePoints(points: { x: number; y: number }[], step = 1.5): { x: number; y: number }[] {
+  const out: { x: number; y: number }[] = []
+  if (!points.length) return out
+  out.push({ x: points[0].x, y: points[0].y })
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]
+    const b = points[i]
+    const d = Math.hypot(b.x - a.x, b.y - a.y)
+    const n = Math.max(1, Math.ceil(d / step))
+    for (let k = 1; k <= n; k++) out.push({ x: a.x + ((b.x - a.x) * k) / n, y: a.y + ((b.y - a.y) * k) / n })
+  }
+  return out
+}
+
+function distPointToMask(px: number, py: number, m: MaskStroke): number {
+  const pts = m.pts
+  const n = pts.length / 2
+  if (n === 1) return Math.hypot(px - pts[0], py - pts[1])
+  let best = Infinity
+  for (let i = 0; i < n - 1; i++) {
+    const ax = pts[i * 2], ay = pts[i * 2 + 1], bx = pts[i * 2 + 2], by = pts[i * 2 + 3]
+    const dx = bx - ax, dy = by - ay
+    const len2 = dx * dx + dy * dy
+    let t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0
+    t = t < 0 ? 0 : t > 1 ? 1 : t
+    const qx = ax + dx * t, qy = ay + dy * t
+    const d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy)
+    if (d2 < best) best = d2
+  }
+  return Math.sqrt(best)
+}
+
+/**
+ * 保守判断一条 draw 笔迹是否已被 mask 完全覆盖(没有任何可见墨迹):
+ * 沿中心线每 ≤1.5px 采样, 用该笔迹可能的最大墨迹半宽 inkR 检查每个采样点是否落在某段
+ * 足够宽的橡皮胶囊内(距离 + inkR ≤ w/2)。全部满足才返回 true; 有一处不确定就返回 false(继续保留遮罩)。
+ */
+export function isStrokeFullyErased(shape: { props?: unknown }, masks: MaskStroke[]): boolean {
+  if (!masks.length) return false
+  const p = shape.props as { segments?: { points?: { x: number; y: number }[] }[]; size?: string; scale?: number } | undefined
+  const points: { x: number; y: number }[] = []
+  for (const seg of p?.segments || []) for (const pt of seg.points || []) points.push(pt)
+  if (!points.length) return false
+  const base = STROKE_BASE[p?.size || 'm'] ?? 3.5
+  const sw = (base + 1) * (p?.scale || 1)
+  // 覆盖 dash draw 压感笔(半径≈0.6*sw)与 solid/模拟压感(≈0.5*sw), 再留余量
+  const inkR = Math.max(0.6 * sw, 0.5 * sw) + 1.5
+  for (const s of sampleStrokePoints(points, 1.5)) {
+    let covered = false
+    for (const m of masks) {
+      const half = m.w / 2
+      if (half < inkR) continue
+      if (distPointToMask(s.x, s.y, m) <= half - inkR + 0.75) { covered = true; break }
+    }
+    if (!covered) return false
+  }
+  return true
+}
+
 function MaskDefs({ id, masks, region }: { id: string; masks: MaskStroke[]; region: MaskRegion }) {
   const user = region.units === 'user'
   const maskProps = user
@@ -193,11 +253,13 @@ export function compactAllMasks(editor: {
   getShape(id: TLShapeId): TLDrawShape | undefined
   run(fn: () => void, opts?: { history?: 'ignore' | 'record' | 'skip' }): unknown
   updateShape(shape: never): unknown
-}): { shapes: number; before: number; after: number } {
+  deleteShapes(ids: TLShapeId[]): unknown
+}): { shapes: number; before: number; after: number; deleted: number } {
   const shapes = editor.getCurrentPageShapes()
   let before = 0
   let after = 0
   const changes: { id: TLShapeId; masks: MaskStroke[] }[] = []
+  const eraseIds: TLShapeId[] = []
   for (const shape of shapes) {
     if (shape.type !== 'draw') continue
     const masks = getMasks(shape)
@@ -247,6 +309,8 @@ export function compactAllMasks(editor: {
       }
     }
     before += shapeBefore
+    // 旧数据里可能已经有“整条都被遮罩盖住”的笔迹(看不见但仍存着遮罩): 直接删除, 不再保留遮罩点
+    if (out.length && isStrokeFullyErased(shape, out)) { eraseIds.push(shape.id); continue }
     after += out.reduce((s, m) => s + m.pts.length / 2, 0)
     if (out.length !== masks.length || out.some((m, idx) => m.pts.length !== masks[idx].pts.length)) {
       changes.push({ id: shape.id, masks: out })
@@ -261,7 +325,10 @@ export function compactAllMasks(editor: {
       }
     }, { history: 'ignore' })
   }
-  return { shapes: changes.length, before, after }
+  if (eraseIds.length) {
+    editor.run(() => { editor.deleteShapes(eraseIds) }, { history: 'ignore' })
+  }
+  return { shapes: changes.length, before, after, deleted: eraseIds.length }
 }
 
 type MaskEntry = { w: number; pts: number[] }
@@ -669,7 +736,36 @@ export class PartialEraserTool extends StateNode {
     if (!this.active) return
     const ed = this.editor
     if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null }
+    // 擦完后若某条笔迹已被遮罩完全盖住(没有任何可见墨迹), 直接删除整条笔迹, 不再保留它的遮罩点。
+    // 删除前先把该笔迹的 meta 还原为本次手势之前的状态(不含本次遮罩), 这样 tldraw 撤销时
+    // 恢复的是擦除前可见的原笔迹, 而不是“已被遮罩全擦掉但仍残留遮罩点”的隐藏形状。
+    const fullyErasedIds: TLShapeId[] = []
     if (!cancelled) {
+      const fullySet = new Set<TLShapeId>()
+      for (const [id, wk] of this.work) {
+        const s = ed.getShape(id)
+        if (!s) continue
+        const entries = wk.entries.filter((e) => e.pts.length >= 4).map((e) => ({ w: e.w, pts: e.pts }))
+        try {
+          if (isStrokeFullyErased(s as unknown as { props?: unknown }, wk.original.concat(entries))) fullySet.add(id)
+        } catch {}
+      }
+      if (fullySet.size) {
+        try {
+          ed.run(() => {
+            for (const id of fullySet) {
+              const s = ed.getShape(id)
+              const wk = this.work.get(id)
+              if (!s || !wk) continue
+              const meta: Record<string, unknown> = { ...(s.meta || {}) }
+              if (wk.original.length) meta[MASK_KEY] = wk.original
+              else delete meta[MASK_KEY]
+              ed.updateShape({ id, type: 'draw', meta } as never)
+            }
+          })
+        } catch (err) { console.warn('[partial-eraser] reset fully-erased meta failed', err) }
+        for (const id of fullySet) { this.pendingFlush.delete(id); fullyErasedIds.push(id) }
+      }
       try { this.flushMasks() } catch {}
     }
     this.active = false
@@ -685,7 +781,8 @@ export class PartialEraserTool extends StateNode {
           const ids = [...this.wholeIds].filter((id) => !!ed.getShape(id))
           if (ids.length) ed.deleteShapes(ids)
         }
-        if (this.deleteIds.size) ed.deleteShapes([...this.deleteIds])
+        const delIds = [...new Set([...this.deleteIds, ...fullyErasedIds])].filter((id) => !!ed.getShape(id))
+        if (delIds.length) ed.deleteShapes(delIds)
         // 显式结束断点: 松手后的任何改动都不会和本次擦除合并撤销
         ed.markHistoryStoppingPoint('partial erase end')
       }
