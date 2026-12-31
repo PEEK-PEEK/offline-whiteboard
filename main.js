@@ -2,6 +2,10 @@
 const { app, BrowserWindow } = require('electron')
 const path = require('path')
 
+// 硬件加速与全屏游戏(GPU 独占)冲突会崩溃;2D 白板软件渲染足够。
+// 想开回 GPU 加速:注释掉下一行
+app.disableHardwareAcceleration()
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1280,
