@@ -41,6 +41,16 @@ function expect(name, got, want) {
 }
 
 // ---------- 基线 ----------
+// 通过界面上的开关关闭速度感应, 让 mask 宽度/条目数可预测(避免 reload 导致 Electron 后台窗口定时器/rAF 被节流)
+await ev(`(() => { if (!document.querySelector('[data-testid="dsh-board-panel"]')) document.querySelector('[data-testid="dsh-board-btn"]').click(); return 'ok' })()`)
+await sleep(300)
+if ((await ev(`document.querySelector('[data-testid="dsh-eraser-speed-toggle"]')?.textContent || ''`)).includes('开')) {
+  await ev(`document.querySelector('[data-testid="dsh-eraser-speed-toggle"]').click(), 'ok'`)
+  await sleep(200)
+}
+expect('界面可关闭橡皮速度感应', await ev(`document.querySelector('[data-testid="dsh-eraser-speed-toggle"]')?.textContent`), '橡皮加速扩大：关')
+await ev(`(() => { if (document.querySelector('[data-testid="dsh-board-panel"]')) document.querySelector('[data-testid="dsh-board-btn"]').click(); return 'ok' })()`)
+await sleep(150)
 // 从干净的撤销栈开始,避免上一次测试的撤销/重做记录干扰本次验证(仅测试环境使用)
 await ev(`window.__editor.clearHistory(), 'ok'`)
 const baseline = await evJson(`(() => {
@@ -250,8 +260,8 @@ try {
     return JSON.stringify({ exists: !!s, masks: masks.length, maskPts: masks[0]?.pts?.length || 0, ptCount: s?.props?.segments?.[0]?.points?.length || 0, width: bmp.width, first, last, zeroRuns: runs.length, runs, inkRuns, spanFrac: +((last - first + 1) / bmp.width).toFixed(3), inkMiddle })
   })()`, true)
   console.log('离开再回来擦除(应保留中间墨迹):', JSON.stringify(chordRes))
-  expect('回归: 笔迹仍存在且 mask 数量 = 1', chordRes.masks, 1)
-  expect('回归: mask 轨迹包含中间绕行点(点数 > 40)', chordRes.maskPts > 40, true)
+  expect('回归: 左擦 + 右擦 = 两条互不相连的遮罩(离开期间不记录绕行点)', chordRes.masks, 2)
+  expect('回归: 每条遮罩只含触发命中的线段(总点数 >= 8 且远小于绕行点数)', chordRes.maskPts >= 8 && chordRes.maskPts < 40, true)
   expect('回归: 两端被擦后只剩一段连续墨迹(没有中间空洞/没有弦线跨擦)', chordRes.inkRuns, 1)
   expect('回归: 墨迹横向范围明显缩短(两端确实被擦掉)', chordRes.spanFrac < 0.75, true)
   expect('回归: 中间未经过区域仍有墨迹', chordRes.inkMiddle > 0, true)
@@ -304,6 +314,7 @@ try {
     e.setCurrentTool('select')
     const ids = ${JSON.stringify(testIds)}.filter(id => e.getShape(id))
     if (ids.length) e.run(() => e.deleteShapes(ids), { history: 'ignore' })
+    try { localStorage.setItem('dsh-eraser-speed-v1', '1') } catch {}
     e.clearHistory()
     return 'ok'
   })()`)

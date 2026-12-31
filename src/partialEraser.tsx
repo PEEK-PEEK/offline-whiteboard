@@ -158,13 +158,40 @@ export class PartialDrawShapeUtil extends DrawShapeUtil {
   }
 }
 
+type MaskEntry = { w: number; pts: number[] }
+
 type HitWork = {
   original: MaskStroke[]
-  w: number
-  pts: number[]
-  /** 手势点数组已消费到第几个点(gesturePts 以 2 个数为一个点),用于补齐中间轨迹、避免弦线跨擦 */
-  consumed: number
+  /** 本手势的 mask 条目(每次橡皮半径变化会开一条新条目,实现速度感应变宽) */
+  entries: MaskEntry[]
+  /** 当前是否紧贴该形状: 贴住时每个手势点都追加; 离开后停止记录, 再回来时另起一条 mask 条目(不画跨区域的连接弦线) */
+  active: boolean
   inv: { applyToPoint(p: { x: number; y: number }): { x: number; y: number } }
+  localScale: number
+}
+
+// ---- 速度感应设置(持久化);关闭后橡皮为固定半径 ----
+const ERASER_SPEED_KEY = 'dsh-eraser-speed-v1'
+let speedEnabled = true
+try { speedEnabled = localStorage.getItem(ERASER_SPEED_KEY) !== '0' } catch {}
+let currentScreenRadius = ERASER_SCREEN_RADIUS
+
+export function getEraserSpeedEnabled(): boolean { return speedEnabled }
+export function setEraserSpeedEnabled(v: boolean): void {
+  speedEnabled = !!v
+  try { localStorage.setItem(ERASER_SPEED_KEY, v ? '1' : '0') } catch {}
+  currentScreenRadius = ERASER_SCREEN_RADIUS
+}
+/** 当前应显示的橡皮屏幕半径(px): 光标圆环每帧读取它与真实擦除保持一致 */
+export function getEraserScreenRadius(): number { return currentScreenRadius }
+export const ERASER_MAX_MULTIPLIER = 2.6
+export const ERASER_SPEED_KNEE = 250
+export const ERASER_SPEED_SLOPE = 1400
+/** 指针屏幕速度(px/s) → 橡皮屏幕半径: 慢速=基础半径, 超过 knee 后线性放大, 封顶 2.6 倍 */
+export function eraserRadiusForSpeed(speedPxPerSec: number): number {
+  if (!speedEnabled) return ERASER_SCREEN_RADIUS
+  const f = 1 + Math.max(0, speedPxPerSec - ERASER_SPEED_KNEE) / ERASER_SPEED_SLOPE
+  return ERASER_SCREEN_RADIUS * Math.min(ERASER_MAX_MULTIPLIER, f)
 }
 
 type Aabb = { minX: number; minY: number; maxX: number; maxY: number }
@@ -221,7 +248,9 @@ function segAabbDistance(ax: number, ay: number, bx: number, by: number, b: Aabb
 
 /**
  * 替换内置橡皮(仍用工具 id 'eraser',工具栏橡皮按钮/E 键直接生效):
- * - 对 draw 笔迹做局部遮罩擦除(实时预览、松手即完成、Ctrl+Z 一步撤销)
+ * - 对 draw 笔迹做局部遮罩擦除(实时预览、松手即完成)
+ * - 每次按下→拖动→抬起 = 一步撤销(鼠标点击前后)
+ * - 橡皮半径可随指针速度扩大(设置项,默认开;圆环光标实时反映真实半径)
  * - 对便签/文字/图形/图片/箭头等非笔迹形状,保持整块擦除
  */
 export class PartialEraserTool extends StateNode {
@@ -236,9 +265,15 @@ export class PartialEraserTool extends StateNode {
   private deleteIds = new Set<TLShapeId>()
   private lastX = 0
   private lastY = 0
+  private lastTime = 0
+  private speedSmooth = 0
+  private currentRadiusScreen = ERASER_SCREEN_RADIUS
+  private pendingFlush = new Set<TLShapeId>()
+  private flushTimer: ReturnType<typeof setTimeout> | null = null
+  private lastFlushAt = 0
 
   override onEnter() {
-    // 用自定义圆环光标(与实际擦除直径一致),隐藏系统十字光标
+    // 自定义圆环光标显示真实擦除半径,隐藏系统十字光标
     this.editor.setCursor({ type: 'none', rotation: 0 })
   }
 
@@ -278,10 +313,18 @@ export class PartialEraserTool extends StateNode {
     const ed = this.editor
     const p = ed.inputs.currentPagePoint
     this.active = true
+    // 每次按下都建立独立的历史断点 → 一次按下/拖动/抬起 = 一步 Ctrl+Z
     this.markId = ed.markHistoryStoppingPoint('partial erase')
     this.gesturePts = [p.x, p.y]
     this.lastX = p.x
     this.lastY = p.y
+    this.lastTime = performance.now()
+    this.speedSmooth = 0
+    this.currentRadiusScreen = ERASER_SCREEN_RADIUS
+    currentScreenRadius = ERASER_SCREEN_RADIUS
+    this.lastFlushAt = 0
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null }
+    this.pendingFlush.clear()
     this.work.clear()
     this.deleteIds.clear()
     try {
@@ -296,12 +339,26 @@ export class PartialEraserTool extends StateNode {
   private extend() {
     const ed = this.editor
     const p = ed.inputs.currentPagePoint
-    const minStep = 1.25 / Math.max(0.05, ed.getZoomLevel())
-    if (Math.hypot(p.x - this.lastX, p.y - this.lastY) < minStep) return
+    const zoom = Math.max(0.05, ed.getZoomLevel())
+    const minStep = 1.25 / zoom
+    const dx = p.x - this.lastX
+    const dy = p.y - this.lastY
+    const dist = Math.hypot(dx, dy)
+    if (dist < minStep) return
     const ax = this.lastX
     const ay = this.lastY
     this.lastX = p.x
     this.lastY = p.y
+
+    // 速度感应: 屏幕像素/秒, 低通平滑(加速时变宽, 放慢自动收窄)
+    const now = performance.now()
+    const dt = Math.max(4, Math.min(120, now - this.lastTime || 16))
+    this.lastTime = now
+    const inst = (dist * zoom) / (dt / 1000)
+    this.speedSmooth += (inst - this.speedSmooth) * 0.35
+    this.currentRadiusScreen = eraserRadiusForSpeed(this.speedSmooth)
+    currentScreenRadius = this.currentRadiusScreen
+
     this.gesturePts.push(p.x, p.y)
     if (this.scribbleId) {
       try { ed.scribbles.addPoint(this.scribbleId, p.x, p.y) } catch {}
@@ -312,9 +369,8 @@ export class PartialEraserTool extends StateNode {
   private applySegment(ax: number, ay: number, bx: number, by: number) {
     const ed = this.editor
     const zoom = Math.max(0.01, ed.getZoomLevel())
-    const eraserR = ERASER_SCREEN_RADIUS / zoom
+    const eraserR = this.currentRadiusScreen / zoom
     const shapes = ed.getCurrentPageShapes()
-    const dirty = new Set<TLShapeId>()
 
     for (const shape of shapes) {
       if (ed.isShapeOrAncestorLocked(shape)) continue
@@ -323,83 +379,139 @@ export class PartialEraserTool extends StateNode {
 
       const bounds = ed.getShapePageBounds(shape.id)
       if (!bounds) continue
-      // 到形状页面包围盒的距离;形状自身的墨迹一定在包围盒内,所以这里不需要额外的半径余量
       const distToBox = segAabbDistance(ax, ay, bx, by, bounds as unknown as Aabb)
+      // 橡皮胶囊(路径 + 半径)是否够到该形状的页面包围盒。墨迹一定在包围盒内:
+      // 够到就必须处理; 若实际没压到墨迹, mask 几何不会改变画面(不会误擦)。
+      const near = distToBox <= eraserR + 2
 
       if (isDraw) {
-        if (this.work.has(shape.id)) continue
-        // 橡皮胶囊(路径 + 半径)够到形状 AABB 就纳入本手势的遮罩对象。
-        // 宁可多挂一个"没实际擦到墨迹"的空遮罩,也不能因为命中判定过紧而漏擦;
-        // 遮罩是否真的改变画面由几何重叠决定,不会因为多挂而擦掉没碰到的墨迹。
-        if (distToBox > eraserR + 2) continue
-        const transform = ed.getShapePageTransform(shape.id)
-        if (!transform) continue
-        const det = Math.abs(transform.a * transform.d - transform.b * transform.c)
-        const localScale = Math.sqrt(det) || 1
-        const wk: HitWork = {
-          original: getMasks(shape),
-          w: (eraserR * 2) / Math.max(0.0001, localScale),
-          pts: [],
-          consumed: 0,
-          inv: transform.clone().invert(),
+        let wk = this.work.get(shape.id)
+        if (!wk) {
+          if (!near) continue
+          const transform = ed.getShapePageTransform(shape.id)
+          if (!transform) continue
+          const det = Math.abs(transform.a * transform.d - transform.b * transform.c)
+          const localScale = Math.sqrt(det) || 1
+          wk = {
+            original: getMasks(shape),
+            entries: [],
+            active: false,
+            inv: transform.clone().invert(),
+            localScale,
+          }
+          this.work.set(shape.id, wk)
         }
-        this.work.set(shape.id, wk)
-        dirty.add(shape.id)
-      } else {
-        // 非笔迹对象保持原生橡皮的行为:命中即整块擦除(squash 进同一次撤销)
-        if (distToBox <= eraserR) {
-          try {
-            const outer = ed.getOutermostSelectableShape(shape) as { id: TLShapeId; type: string } | undefined
-            if (outer && outer.type !== 'group' && outer.type !== 'frame') this.deleteIds.add(outer.id)
-          } catch {}
+        if (near) {
+          this.appendSegment(shape.id, wk, zoom, ax, ay, bx, by)
+        } else {
+          // 离开该形状附近: 只记录"不活跃", 不再把手势绕行点灌进它的 mask
+          // (之前每个被碰过的笔迹都存下整条手势轨迹, 容易积累上万点拖慢重绘)
+          wk.active = false
         }
+      } else if (distToBox <= eraserR) {
+        // 非笔迹对象保持原生橡皮: 命中即整块擦除
+        try {
+          const outer = ed.getOutermostSelectableShape(shape) as { id: TLShapeId; type: string } | undefined
+          if (outer && outer.type !== 'group' && outer.type !== 'frame') this.deleteIds.add(outer.id)
+        } catch {}
       }
     }
+    this.scheduleFlush()
+  }
 
-    // 关键修复:对所有已触及的形状补齐「完整手势折线」上的每一个中间点。
-    // 之前只在当前线段再次命中时才追加最后一个端点,离开后再回来时 mask 会从旧点直接连到新点,
-    // 连出一条穿过笔迹的直线 → 看起来像“扩散擦除”。这里按手势点序号补齐,不再跳点。
-    const totalPoints = this.gesturePts.length / 2
-    for (const [id, wk] of this.work) {
-      while (wk.consumed < totalPoints) {
-        const idx = wk.consumed * 2
-        const q = wk.inv.applyToPoint({ x: this.gesturePts[idx], y: this.gesturePts[idx + 1] })
-        wk.pts.push(q.x, q.y)
-        wk.consumed++
-        dirty.add(id)
-      }
+  /**
+   * 把「当前手势线段 A→B」追加进某个笔迹的遮罩:
+   * - 紧贴形状期间: 每个线段只追加端点 B(连续轨迹);
+   * - 首次碰到 / 离开后再回来: 新开一条 mask 条目, 从线段起点 A 画到 B。
+   *   新条目与旧条目互不连接, 所以不会出现从旧点到新点的"弦线跨擦", 也不会丢掉触发命中的那一段。
+   * - 速度感应导致半径变化时也新开条目(首尾相接), 让每个点的擦除宽度都与当时圆环一致。
+   */
+  private appendSegment(id: TLShapeId, wk: HitWork, zoom: number, ax: number, ay: number, bx: number, by: number) {
+    const A = wk.inv.applyToPoint({ x: ax, y: ay })
+    const B = wk.inv.applyToPoint({ x: bx, y: by })
+    const w = (this.currentRadiusScreen * 2) / zoom / Math.max(0.0001, wk.localScale)
+    if (!wk.active) {
+      wk.entries.push({ w, pts: [A.x, A.y, B.x, B.y] })
+      wk.active = true
+      this.pendingFlush.add(id)
+      return
     }
+    let ent = wk.entries[wk.entries.length - 1]
+    if (!ent || Math.abs(ent.w - w) > Math.max(0.75 / Math.max(0.0001, wk.localScale), ent.w * 0.08)) {
+      // 半径变化: 新条目从上一个点(=A 附近)开始, 保证连续无断口
+      const startX = ent && ent.pts.length >= 2 ? ent.pts[ent.pts.length - 2] : A.x
+      const startY = ent && ent.pts.length >= 2 ? ent.pts[ent.pts.length - 1] : A.y
+      ent = { w, pts: [startX, startY, B.x, B.y] }
+      wk.entries.push(ent)
+    } else {
+      ent.pts.push(B.x, B.y)
+    }
+    this.pendingFlush.add(id)
+  }
 
-    if (dirty.size) {
+  /** 拖动中最多约 20 次/秒写入 store(避免一次扫过几十条笔迹时每帧重渲染导致掉帧); 松手立即补齐 */
+  private scheduleFlush() {
+    if (!this.pendingFlush.size) return
+    const now = performance.now()
+    if (now - this.lastFlushAt >= 45) { this.flushMasks(); return }
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null
+        if (this.active) this.flushMasks()
+      }, 48)
+    }
+  }
+
+  private flushMasks() {
+    if (!this.pendingFlush.size) return
+    const ed = this.editor
+    const ids = this.pendingFlush
+    this.pendingFlush = new Set()
+    this.lastFlushAt = performance.now()
+    try {
       ed.run(() => {
-        for (const id of dirty) {
+        for (const id of ids) {
           const wk = this.work.get(id)
           if (!wk) continue
           const cur = ed.getShape(id)
           if (!cur) continue
-          const masks = wk.original.concat([{ w: wk.w, pts: wk.pts.slice() }])
+          const entries = wk.entries.filter((e) => e.pts.length >= 4).map((e) => ({ w: e.w, pts: e.pts.slice() }))
+          const masks = wk.original.concat(entries)
           ed.updateShape({ id, type: 'draw', meta: { ...(cur.meta || {}), [MASK_KEY]: masks } } as never)
         }
       })
+    } catch (err) {
+      console.warn('[partial-eraser] flush failed', err)
     }
   }
 
   private finish(cancelled: boolean) {
     if (!this.active) return
-    this.active = false
     const ed = this.editor
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null }
+    if (!cancelled) {
+      try { this.flushMasks() } catch {}
+    }
+    this.active = false
     if (this.scribbleId) {
       try { ed.scribbles.stop(this.scribbleId) } catch {}
       this.scribbleId = ''
     }
     try {
       if (cancelled) ed.bailToMark(this.markId)
-      else if (this.deleteIds.size) ed.deleteShapes([...this.deleteIds])
+      else {
+        if (this.deleteIds.size) ed.deleteShapes([...this.deleteIds])
+        // 显式结束断点: 松手后的任何改动都不会和本次擦除合并撤销
+        ed.markHistoryStoppingPoint('partial erase end')
+      }
     } catch (err) {
       console.warn('[partial-eraser] finish failed', err)
     }
     this.work.clear()
     this.deleteIds.clear()
     this.gesturePts = []
+    this.pendingFlush.clear()
+    this.currentRadiusScreen = ERASER_SCREEN_RADIUS
+    currentScreenRadius = ERASER_SCREEN_RADIUS
   }
 }

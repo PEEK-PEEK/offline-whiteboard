@@ -4,7 +4,13 @@ import { Tldraw, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
-import { ERASER_SCREEN_RADIUS, PartialDrawShapeUtil, PartialEraserTool } from './partialEraser'
+import {
+  PartialDrawShapeUtil,
+  PartialEraserTool,
+  getEraserScreenRadius,
+  getEraserSpeedEnabled,
+  setEraserSpeedEnabled,
+} from './partialEraser'
 
 const DOT_SPACING = 24 // 点阵逻辑间距(px,页面坐标)
 const BOARDS_KEY = 'dsh-boards-v1'
@@ -406,9 +412,8 @@ function setupEraserCursor(editor: Editor): () => void {
   const container = editor.getContainer()
   const ring = document.createElement('div')
   ring.className = 'dsh-eraser-cursor'
-  const d = ERASER_SCREEN_RADIUS * 2
-  ring.style.width = d + 'px'
-  ring.style.height = d + 'px'
+  ring.style.width = '26px'
+  ring.style.height = '26px'
   ring.style.left = '0px'
   ring.style.top = '0px'
   ring.style.display = 'none'
@@ -423,6 +428,9 @@ function setupEraserCursor(editor: Editor): () => void {
     if (active) {
       const rect = container.getBoundingClientRect()
       const p = editor.inputs.currentScreenPoint
+      const d = getEraserScreenRadius() * 2
+      ring.style.width = d.toFixed(1) + 'px'
+      ring.style.height = d.toFixed(1) + 'px'
       ring.style.transform = `translate(${(rect.left + p.x - d / 2).toFixed(1)}px, ${(rect.top + p.y - d / 2).toFixed(1)}px)`
     }
     raf = requestAnimationFrame(tick)
@@ -455,6 +463,7 @@ function App() {
   const [agentEnabled, setAgentEnabled] = useState<boolean>(() => {
     try { return localStorage.getItem(AGENT_ENABLED_KEY) === '1' } catch { return false }
   })
+  const [eraserSpeed, setEraserSpeed] = useState<boolean>(() => getEraserSpeedEnabled())
   const bgRef = useRef<BgMode>(bg)
   bgRef.current = bg
 
@@ -752,6 +761,12 @@ function App() {
     try { localStorage.setItem(AGENT_ENABLED_KEY, next ? '1' : '0') } catch {}
     if (!next) setAgentStatus('')
   }
+  // 橡皮速度感应开关(默认开): 快速划过时按速度放大擦除半径, 放慢自动收窄; 圆环光标同步显示实际半径
+  const toggleEraserSpeed = () => {
+    const next = !eraserSpeed
+    setEraserSpeedEnabled(next)
+    setEraserSpeed(next)
+  }
 
   // FPS 性能表(?fps 或工具栏 FPS 按钮):统计 rAF 帧率、平均帧间隔、最慢帧
   useEffect(() => {
@@ -897,6 +912,16 @@ function App() {
               <div className="dsh-backup-status" data-testid="dsh-backup-status">
                 自动备份{backupStatus ? ' · 上次 ' + backupStatus : ' …'}
               </div>
+              <div className="dsh-backup-row" style={{ marginTop: '6px' }}>
+                <button
+                  className="dsh-backup-btn"
+                  data-testid="dsh-eraser-speed-toggle"
+                  onClick={toggleEraserSpeed}
+                  title="开启后：快速划过时橡皮自动扩大（最多 2.6 倍），放慢自动收窄；圆环光标显示真实擦除范围"
+                >
+                  橡皮加速扩大：{eraserSpeed ? '开' : '关'}
+                </button>
+              </div>
               {typeof window !== 'undefined' && window.dshDesktop && typeof window.dshDesktop.saveAgentExport === 'function' && (
                 <>
                   <div className="dsh-backup-row" style={{ marginTop: '6px' }}>
@@ -925,7 +950,7 @@ function App() {
             <div className="dsh-help-title">使用帮助 <button className="dsh-help-close" onClick={() => setHelpOpen(false)}>×</button></div>
             <div className="dsh-help-sec">鼠标 / 画布</div>
             <div>中键拖拽 = 平移画布 · 滚轮 = 围绕光标平滑缩放 · 空格 + 拖拽 = 平移</div>
-            <div>工具栏 = 选择 / 画笔 / 橡皮(笔迹局部擦除，非笔迹形状整块擦除) / 图形 / 箭头 / 文字 / 便签 / 图片</div>
+            <div>工具栏 = 选择 / 画笔 / 橡皮(笔迹局部擦除，可随速度扩大；一次按下→抬起=一步撤销) / 图形 / 箭头 / 文字 / 便签 / 图片</div>
             <div className="dsh-help-sec">数位笔(Windows Ink)</div>
             <div>靠近笔尖键按住 = 画笔 · 靠后键按住 = 套索框选 · 两键同按 = 平移 · 笔尾 = 橡皮</div>
             <div>也可在驱动里映射 Ctrl+Alt+1(画笔) / Ctrl+Alt+2(框选);落笔中误触不会打断</div>
