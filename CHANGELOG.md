@@ -17,6 +17,10 @@
 ### 合规
 - 新增 `NOTICE.md`：tldraw SDK 3.15.6 许可（保留 “Made with tldraw” 水印，3.x 默认条款允许商用；4.x 起需 license key，本项目未升级）、其他第三方组件、字体、宣发素材与示例内容注意事项。
 
+### 发布物料
+- `release/v1.2.0/`：Windows 绿色版 zip（约 110MB）、浏览器单文件版、`使用说明书.md`、`NOTICE.md`、`RELEASE_NOTES.md`、`SHA256SUMS.txt`。
+- 宣发短片（1920×1080，约 50 秒，原创动态图形，无第三方角色/图片）：使用本机「大肥鱼」IndexTTS2 音色合成旁白（数据集 CC-BY-NC-4.0，**仅限非商业发布**；商业发布请替换为有商用授权的音色或 explainroo 自带 Kokoro 音色）。
+
 ### 验证
 - `verify-eraser.mjs`：32/32（实时遮罩、原数据不变、SVG/PNG 导出遮罩像素验证、撤销/重做、二次擦除、非笔迹整块擦除+撤销、用户内容指纹不变、清理还原）。
 - `verify-agent-toggle.mjs`：9/9。
