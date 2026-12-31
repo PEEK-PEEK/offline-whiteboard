@@ -53,29 +53,15 @@ function readCurrent() {
 
 const TOOLS = [
   {
-    name: 'whiteboard_get_canvas',
-    description: '读取用户在「离线白板」桌面软件里当前画布的结构化信息（AI 友好 JSON）：白板名、视口、所有形状（文本/便签/图形/图片等）的页面坐标包围盒、颜色、文字内容、连线绑定关系、笔迹简化路径、区域聚类与选中状态。当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、修改时调用。需要看图时再调用 whiteboard_get_image。',
+    name: 'whiteboard_canvas',
+    description: '读取用户在「离线白板」桌面软件里当前画布的全部信息（一个工具搞定）：结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述、修改时调用。mode:"summary" 只取文字摘要；include_image:true 同时返回渲染图（视觉模型用）。',
     inputSchema: {
       type: 'object',
       properties: {
-        include_ink: { type: 'boolean', description: '是否包含笔迹简化路径(默认 true)。设为 false 可减少输出体积。' },
-        include_connections: { type: 'boolean', description: '是否包含连线绑定关系(默认 true)。' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'whiteboard_get_summary',
-    description: '轻量读取「离线白板」当前画布摘要：白板名、形状数量统计、文字内容清单、区域聚类、视口与选中的形状 id。当只需要白板内容的文字概览、不需要完整几何数据时调用。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'whiteboard_get_image',
-    description: '获取「离线白板」当前画布的渲染图（PNG，最多 1600px 边长；也可取 SVG）。适合视觉模型直接看用户画的内容，例如手绘草图、游戏 UI 布局等。返回图片数据与本地文件路径。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        format: { type: 'string', enum: ['png', 'svg'], description: '图片格式，默认 png' },
+        mode: { type: 'string', enum: ['full', 'summary'], description: 'full(默认):完整结构与笔迹; summary:仅白板名/文字清单/区域聚类/视口/选中。' },
+        include_ink: { type: 'boolean', description: 'full 模式下是否包含笔迹简化路径(默认 true)；设 false 可减少输出体积。' },
+        include_connections: { type: 'boolean', description: 'full 模式下是否包含箭头连线绑定关系(默认 true)。' },
+        include_image: { type: 'boolean', description: '是否同时返回当前画布 PNG 渲染图(默认 false)。需要看图(手绘草图/UI 布局)时设 true。' },
       },
       additionalProperties: false,
     },
@@ -87,61 +73,53 @@ function textResult(text, isError = false) {
 }
 
 async function callTool(name, args = {}) {
-  if (name === 'whiteboard_get_canvas') {
-    const cur = readCurrent()
-    if (!cur.ok) return textResult(cur.error, true)
-    const data = cur.data
-    if (args.include_ink === false) {
-      const ink = Array.isArray(data.ink) ? data.ink.map((s) => ({ ...s, sampledPoints: undefined, pointCount: s.pointCount })) : []
-      data.ink = ink
-    }
-    if (args.include_connections === false) data.connections = []
-    data._mcp = {
-      source: cur.file,
-      dataAgeMs: cur.dataAgeMs,
-      imagePath: cur.imagePath,
-      svgPath: cur.svgPath,
-      appAgentDir: agentDir,
-    }
-    return textResult(JSON.stringify(data, null, 1))
+  if (name !== 'whiteboard_canvas') return textResult(`未知工具: ${name}`, true)
+  const cur = readCurrent()
+  if (!cur.ok) return textResult(cur.error, true)
+  const data = cur.data
+  const mode = args.mode === 'summary' ? 'summary' : 'full'
+  if (mode === 'full' && args.include_ink === false) {
+    const ink = Array.isArray(data.ink) ? data.ink.map((s) => ({ ...s, sampledPoints: undefined })) : []
+    data.ink = ink
   }
-  if (name === 'whiteboard_get_summary') {
-    const cur = readCurrent()
-    if (!cur.ok) return textResult(cur.error, true)
-    const d = cur.data
-    return textResult(JSON.stringify({
-      format: d.format,
-      exportedAt: d.exportedAt,
-      board: d.board,
-      viewport: d.viewport,
-      selectedShapeIds: d.selectedShapeIds,
-      summary: d.summary,
-      dataAgeMs: cur.dataAgeMs,
-      imagePath: cur.imagePath,
-      svgPath: cur.svgPath,
-    }, null, 1))
+  if (args.include_connections === false) data.connections = []
+  data._mcp = {
+    source: cur.file,
+    dataAgeMs: cur.dataAgeMs,
+    imagePath: cur.imagePath,
+    svgPath: cur.svgPath,
+    appAgentDir: agentDir,
   }
-  if (name === 'whiteboard_get_image') {
-    const format = args.format === 'svg' ? 'svg' : 'png'
-    const cur = readCurrent()
-    if (!cur.ok) return textResult(cur.error, true)
-    if (format === 'svg') {
-      if (!cur.svgPath) return textResult('当前画布还没有 SVG 渲染图（可能画布为空或尚未导出完成）', true)
-      const svg = fs.readFileSync(cur.svgPath, 'utf8')
-      return { content: [
-        { type: 'text', text: `SVG 渲染图路径: ${cur.svgPath}\n画布: ${cur.data.board?.name || ''}；数据年龄 ${cur.dataAgeMs}ms` },
-        { type: 'text', text: svg },
-      ] }
+  let payload
+  if (mode === 'summary') {
+    payload = {
+      format: data.format,
+      exportedAt: data.exportedAt,
+      board: data.board,
+      viewport: data.viewport,
+      selectedShapeIds: data.selectedShapeIds,
+      summary: data.summary,
+      artifacts: data.artifacts,
+      _mcp: data._mcp,
     }
-    if (!cur.imagePath) return textResult(`当前画布还没有 PNG 渲染图（可能画布为空或尚未导出完成）。数据文件: ${cur.file}`, true)
-    const buf = fs.readFileSync(cur.imagePath)
-    const meta = cur.data.artifacts?.image || {}
-    return { content: [
-      { type: 'text', text: `PNG 渲染图路径: ${cur.imagePath}\n画布: ${cur.data.board?.name || ''}；导出尺寸 ${meta.width || '?'}×${meta.height || '?'}；数据年龄 ${cur.dataAgeMs}ms` },
-      { type: 'image', data: buf.toString('base64'), mimeType: 'image/png' },
-    ] }
+  } else {
+    payload = data
   }
-  return textResult(`未知工具: ${name}`, true)
+  const content = [{ type: 'text', text: JSON.stringify(payload, null, 1) }]
+  if (args.include_image === true) {
+    if (!cur.imagePath) {
+      content.push({ type: 'text', text: `当前画布还没有 PNG 渲染图（可能画布为空或尚未导出完成）。数据文件: ${cur.file}` })
+    } else {
+      const buf = fs.readFileSync(cur.imagePath)
+      const meta = data.artifacts?.image || {}
+      content.push({
+        type: 'text',
+        text: `PNG 渲染图路径: ${cur.imagePath}\n画布: ${data.board?.name || ''}；导出尺寸 ${meta.width || '?'}×${meta.height || '?'}；数据年龄 ${cur.dataAgeMs}ms`,
+      })
+      content.push({ type: 'image', data: buf.toString('base64'), mimeType: 'image/png' })
+    }
+  }
+  return { content }
 }
 
 function reply(id, result) {

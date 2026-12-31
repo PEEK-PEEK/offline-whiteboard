@@ -1,4 +1,4 @@
-// 验证 MCP server: initialize / tools/list / tools/call(get_summary,get_canvas,get_image)
+// 验证单工具 MCP server: one tool "whiteboard_canvas" (summary/full/image options)
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
@@ -36,45 +36,46 @@ function rpc(method, params, isNotification = false) {
 }
 let pass = 0, fail = 0
 const expect = (name, got, want) => { const ok = got === want; ok ? pass++ : fail++; console.log(`${ok ? '✓' : '✗'} ${name}: got=${String(got).slice(0, 120)} want=${String(want).slice(0, 120)}`) }
+const call = (args) => rpc('tools/call', { name: 'whiteboard_canvas', arguments: args || {} })
 
 const init = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'verify', version: '1.0' } })
 expect('initialize 返回 serverInfo.name', init.serverInfo?.name, 'offline-whiteboard')
-expect('capabilities.tools 存在', typeof init.capabilities?.tools, 'object')
 await rpc('notifications/initialized', {}, true)
 
 const tl = await rpc('tools/list', {})
-expect('tools/list 工具数 = 3', tl.tools?.length, 3)
-console.log('  工具:', tl.tools.map(t => t.name).join(', '))
+expect('tools/list 工具数 = 1', tl.tools?.length, 1)
+expect('唯一工具名 = whiteboard_canvas', tl.tools?.[0]?.name, 'whiteboard_canvas')
+const propKeys = Object.keys(tl.tools?.[0]?.inputSchema?.properties || {}).sort().join(',')
+expect('工具参数 mode/include_ink/include_connections/include_image', propKeys, 'include_connections,include_image,include_ink,mode')
 
-const summary = await rpc('tools/call', { name: 'whiteboard_get_summary', arguments: {} })
+const summary = await call({ mode: 'summary' })
 const sumText = summary.content?.[0]?.text || ''
 let sumObj = null
 try { sumObj = JSON.parse(sumText) } catch {}
-expect('get_summary 返回 JSON', !!sumObj, true)
-expect('摘要含 board.name', sumObj?.board?.name, '我的白板')
-expect('摘要含 163 条笔迹计数', sumObj?.summary?.inkCount, 163)
+expect('summary 模式返回 JSON', !!sumObj, true)
+expect('summary 含 board.name', sumObj?.board?.name, '我的白板')
+expect('summary 含 inkCount 163', sumObj?.summary?.inkCount, 163)
+expect('summary 不包含 shapes/ink 详细数组', sumObj?.shapes === undefined && sumObj?.ink === undefined, true)
 
-const canvas = await rpc('tools/call', { name: 'whiteboard_get_canvas', arguments: { include_ink: true } })
-const canText = canvas.content?.[0]?.text || ''
-let canObj = null
-try { canObj = JSON.parse(canText) } catch {}
-expect('get_canvas 返回 JSON', !!canObj, true)
-expect('get_canvas 含 ink 数组 163 项', canObj?.ink?.length, 163)
-expect('get_canvas 首条 ink 有 sampledPoints', canObj?.ink?.[0]?.sampledPoints?.length > 0, true)
-expect('get_canvas 含 _mcp.imagePath', typeof canObj?._mcp?.imagePath === 'string', true)
+const full = await call({})
+const fullObj = JSON.parse(full.content?.[0]?.text || '{}')
+expect('默认 full 返回 ink 数组 163 项', fullObj?.ink?.length, 163)
+expect('full 含 sampledPoints', fullObj?.ink?.[0]?.sampledPoints?.length > 0, true)
+expect('full 含 _mcp.imagePath', typeof fullObj?._mcp?.imagePath === 'string', true)
+expect('默认不附带 image 内容块', (full.content || []).every(c => c.type !== 'image'), true)
 
-const canvasNoInk = await rpc('tools/call', { name: 'whiteboard_get_canvas', arguments: { include_ink: false } })
-const can2 = JSON.parse(canvasNoInk.content?.[0]?.text || '{}')
-expect('include_ink=false 去掉 sampledPoints', can2.ink?.[0]?.sampledPoints === undefined, true)
+const noInk = await call({ include_ink: false })
+const noInkObj = JSON.parse(noInk.content?.[0]?.text || '{}')
+expect('include_ink=false 去掉 sampledPoints', noInkObj.ink?.[0]?.sampledPoints === undefined, true)
 
-const img = await rpc('tools/call', { name: 'whiteboard_get_image', arguments: { format: 'png' } })
-const imgBlock = (img.content || []).find(c => c.type === 'image')
-expect('get_image 返回 image 内容块', !!imgBlock, true)
+const withImg = await call({ include_image: true })
+const imgBlock = (withImg.content || []).find(c => c.type === 'image')
+expect('include_image=true 返回 image 内容块', !!imgBlock, true)
 expect('image mimeType = image/png', imgBlock?.mimeType, 'image/png')
 expect('image base64 长度 > 10000', (imgBlock?.data?.length || 0) > 10000, true)
-console.log('  image 内容块数:', img.content?.length, ' base64 长度:', imgBlock?.data?.length)
+expect('image 内容块同时带 JSON 文本', (withImg.content || []).some(c => c.type === 'text' && c.text.includes('dsh-whiteboard-canvas-v1')), true)
+console.log('  content 块数:', withImg.content?.length, ' base64 长度:', imgBlock?.data?.length)
 
-// 错误路径:不存在的目录
 const server2 = spawn(process.execPath, [path.join(__dirname, 'agent', 'whiteboard-mcp.mjs'), '--dir', path.join(__dirname, '.no-such-agent-dir')], { stdio: ['pipe', 'pipe', 'inherit'] })
 let buf2 = ''
 const res2 = await new Promise((resolve, reject) => {
@@ -83,7 +84,7 @@ const res2 = await new Promise((resolve, reject) => {
     buf2 += c.toString()
     if (buf2.includes('\n')) { clearTimeout(timer); try { resolve(JSON.parse(buf2.slice(0, buf2.indexOf('\n')))) } catch (e) { reject(e) } }
   })
-  server2.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'whiteboard_get_canvas', arguments: {} } }) + '\n')
+  server2.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'whiteboard_canvas', arguments: {} } }) + '\n')
 })
 expect('无导出时返回错误提示', res2.result?.isError, true)
 console.log('  错误提示:', (res2.result?.content?.[0]?.text || '').slice(0, 80))

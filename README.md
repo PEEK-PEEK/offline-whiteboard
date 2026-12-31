@@ -61,13 +61,14 @@
 
 ### DSH MCP 服务
 
-`agent/whiteboard-mcp.mjs` 是一个零依赖 stdio MCP server,提供工具:
+`agent/whiteboard-mcp.mjs` 是一个零依赖 stdio MCP server,只暴露**一个工具** `whiteboard_canvas`,参数按需组合:
 
-| 工具 | 作用 |
-|---|---|
-| `whiteboard_get_summary` | 轻量摘要:白板名、形状计数、文字清单、区域聚类、选中 id、视口 |
-| `whiteboard_get_canvas` | 完整结构化 JSON(`include_ink:false` 可省掉笔迹路径) |
-| `whiteboard_get_image` | 当前画布 PNG/SVG 渲染图 |
+| 参数 | 默认 | 作用 |
+|---|---|---|
+| `mode` | `"full"` | `"full"` 完整结构化 JSON;`"summary"` 仅白板名/文字清单/区域/视口/选中 |
+| `include_ink` | `true` | 是否包含每笔的简化路径;`false` 可减小输出 |
+| `include_connections` | `true` | 是否包含箭头连线绑定 |
+| `include_image` | `false` | 设 `true` 时同一结果附带当前画布 PNG 渲染图 + 路径 |
 
 在 DSH 中安装 `dsh-bundle-whiteboard/`(当前主机已安装到 profile)后,新会话即可直接让 agent“看看我白板上画了什么”。也可以把 `agent/dsh-skill/SKILL.md` 复制到 `$DSH_HOME/skills/offline-whiteboard/SKILL.md` 作为使用说明与兜底读取路径。MCP server 无导出文件时会返回明确提示;数据年龄由返回的 `_mcp.dataAgeMs` 给出。
 
