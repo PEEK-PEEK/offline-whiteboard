@@ -877,53 +877,70 @@ function App() {
         onMount={handleMount}
       />
       {toolId === 'eraser' && (
-        <div className="dsh-eraser-panel" data-testid="dsh-eraser-panel">
-          <div className="dsh-er-row">
-            <span className="dsh-er-label">擦除方式</span>
+        <div className="dsh-eraser-panel" data-testid="dsh-eraser-panel" role="toolbar" aria-label="橡皮选项">
+          <div className="dsh-er-section dsh-er-grid2">
             <button
               className={'dsh-er-btn' + (eraserMode === 'partial' ? ' active' : '')}
               data-testid="dsh-eraser-mode-partial"
+              aria-label="局部擦除"
+              aria-pressed={eraserMode === 'partial'}
+              title="局部擦除：只擦圆环划过的墨迹，原笔迹不丢，可撤销恢复"
               onClick={() => changeEraserMode('partial')}
-              title="只擦掉橡皮圆环划过的墨迹，原笔迹数据保留，可撤销恢复"
             >
-              局部擦除
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+                <path d="M22 21H7" />
+                <path d="m5 11 9 9" />
+              </svg>
             </button>
             <button
               className={'dsh-er-btn' + (eraserMode === 'whole' ? ' active' : '')}
               data-testid="dsh-eraser-mode-whole"
+              aria-label="整笔擦除"
+              aria-pressed={eraserMode === 'whole'}
+              title="整笔擦除（原生效果）：圆环碰到哪个形状就整块删除，松手后一步撤销恢复"
               onClick={() => changeEraserMode('whole')}
-              title="原生橡皮：圆环碰到哪个形状就整块删除（拖动中实时删除，松手后一步撤销恢复）"
             >
-              整笔擦除
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 6h18" />
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+                <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                <line x1="10" x2="10" y1="11" y2="17" />
+                <line x1="14" x2="14" y1="11" y2="17" />
+              </svg>
             </button>
           </div>
-          <div className="dsh-er-row">
-            <span className="dsh-er-label">橡皮大小</span>
-            {(['s', 'm', 'l', 'xl'] as EraserSize[]).map((z) => (
+          <div className="dsh-er-section dsh-er-grid4">
+            {(['s', 'm', 'l', 'xl'] as EraserSize[]).map((z, zi) => (
               <button
                 key={z}
                 className={'dsh-er-btn' + (eraserSize === z ? ' active' : '')}
                 data-testid={`dsh-eraser-size-${z}`}
+                aria-label={`橡皮大小：${{ s: '小', m: '中', l: '大', xl: '特大' }[z]}`}
+                aria-pressed={eraserSize === z}
+                title={`橡皮大小：${{ s: '小', m: '中', l: '大', xl: '特大' }[z]}（直径 ${ERASER_BASE_RADII[z] * 2}px${eraserSpeed ? '；快速滑动时临时放大' : ''}）`}
                 onClick={() => changeEraserSize(z)}
-                title={`基础直径 ${ERASER_BASE_RADII[z] * 2}px（开速度快滑会临时放大）`}
               >
-                {{ s: '小', m: '中', l: '大', xl: '特大' }[z]}
+                <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r={[3, 4.5, 6, 7.5][zi]} fill="currentColor" />
+                </svg>
               </button>
             ))}
-            <span className="dsh-er-hint">直径 {ERASER_BASE_RADII[eraserSize] * 2}px</span>
           </div>
-          <div className="dsh-er-row">
+          <div className="dsh-er-section">
             <button
-              className={'dsh-er-btn' + (eraserSpeed ? ' active' : '')}
+              className={'dsh-er-btn dsh-er-speed' + (eraserSpeed ? ' on' : '')}
               data-testid="dsh-eraser-speed-panel-toggle"
+              aria-label="快速滑动放大"
+              aria-pressed={eraserSpeed}
+              title={`快速滑动放大：${eraserSpeed ? '开' : '关'}。开启后快速划过时橡皮半径随速度放大（最多约 2.6 倍），放慢自动收窄；与当前橡皮大小等比`}
               onClick={toggleEraserSpeed}
-              title="开启：快速划过时橡皮半径随速度放大（最多约 2.6 倍），放慢自动收窄；按当前橡皮大小等比放大"
             >
-              快速滑动放大：{eraserSpeed ? '开' : '关'}
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" />
+              </svg>
+              <span className="dsh-er-switch" aria-hidden="true"><span className="dsh-er-knob" /></span>
             </button>
-            <span className="dsh-er-hint">
-              {eraserMode === 'partial' ? '只擦划过的地方 · 原笔迹不丢' : '碰到即整笔删除 · 可一步撤销'}
-            </span>
           </div>
         </div>
       )}
