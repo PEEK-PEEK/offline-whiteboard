@@ -7,3 +7,6 @@ user-sim/
 software/离线白板/
 software/*.zip
 software/neutralino-win_x64.exe
+
+# local release artifacts
+release/
