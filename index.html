@@ -36,6 +36,21 @@
         background-image: radial-gradient(circle, rgba(0, 0, 0, 0.14) 1.1px, transparent 1.5px);
         background-size: 24px 24px;
         background-position: 0 0;
+        transform-origin: 0 0;
+        will-change: transform;
+      }
+      .dsh-fps {
+        position: fixed;
+        left: 12px;
+        top: 46px;
+        z-index: 700;
+        padding: 4px 8px;
+        border-radius: 6px;
+        background: rgba(0, 0, 0, 0.72);
+        color: #4ade80;
+        font: 12px/1.4 ui-monospace, Consolas, monospace;
+        pointer-events: none;
+        white-space: nowrap;
       }
       .tl-theme__dark .dsh-dots {
         background-image: radial-gradient(circle, rgba(255, 255, 255, 0.14) 1.1px, transparent 1.5px);

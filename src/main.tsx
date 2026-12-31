@@ -268,33 +268,91 @@ function setupPenButtons(editor: Editor): () => void {
 
 
 /* ================= 点阵质感层 ================= */
+// 两种模式自动切换:
+// 1) GPU transform 模式(常用缩放级别):点阵层只更新 CSS transform(translate+scale),
+//    由合成器直接完成,不触发重绘;相位用 modulo 24 对齐到 tldraw 页面网格。
+//    pageToScreen = (page + cam) * z,点阵中心落在 z*(cam + 12 + 24k),与笔画层严格同步。
+// 2) 重绘模式(缩放到很小,transform 模式覆盖不全屏时兜底):保持 v1.1 的
+//    background-size/position 更新方式,任意缩放级别都保证全屏覆盖。
 function setupDots(editor: Editor): () => void {
   const container = editor.getContainer()
   const dots = document.createElement('div')
   dots.className = 'dsh-dots'
   container.insertBefore(dots, container.firstChild)
 
+  const PAD = 300 // transform 模式下的覆盖余量(px,局部坐标)
+  const PERIOD = DOT_SPACING
   let lastKey = ''
+  let mode: 'transform' | 'bg' | '' = ''
   let raf = 0
+
+  const applyBgMode = (rect: DOMRect, z: number) => {
+    if (mode !== 'bg') {
+      mode = 'bg'
+      dots.style.left = '0'
+      dots.style.top = '0'
+      dots.style.right = '0'
+      dots.style.bottom = '0'
+      dots.style.width = 'auto'
+      dots.style.height = 'auto'
+      dots.style.transform = ''
+    }
+    const origin = editor.pageToScreen({ x: 0, y: 0 })
+    const bg = PERIOD * z
+    dots.style.backgroundSize = `${bg}px ${bg}px`
+    dots.style.backgroundPosition = `${origin.x - rect.left}px ${origin.y - rect.top}px`
+  }
+
+  const applyTransformMode = (rect: DOMRect, cam: { x: number; y: number; z: number }) => {
+    const W = rect.width
+    const H = rect.height
+    if (mode !== 'transform') {
+      mode = 'transform'
+      dots.style.left = `${-PAD}px`
+      dots.style.top = `${-PAD}px`
+      dots.style.right = 'auto'
+      dots.style.bottom = 'auto'
+      dots.style.width = `${W + PAD * 2}px`
+      dots.style.height = `${H + PAD * 2}px`
+      dots.style.backgroundSize = `${PERIOD}px ${PERIOD}px`
+      dots.style.backgroundPosition = '0 0'
+    }
+    const z = cam.z
+    // A ∈ (-24, 0]:只吸收整数个 24 周期,格点不变(相位等价),但保证左/上边缘覆盖到 0
+    const A = cam.x - PERIOD * Math.ceil(cam.x / PERIOD)
+    const B = cam.y - PERIOD * Math.ceil(cam.y / PERIOD)
+    // 元素左上角在容器 (-PAD,-PAD);transform-origin 0 0;
+    // 局部点 p 的容器坐标 = -PAD + z*p + t;取 t = PAD + z*A 使格点落在 z*(cam+12+24k)
+    dots.style.transform = `translate(${(PAD + z * A).toFixed(2)}px, ${(PAD + z * B).toFixed(2)}px) scale(${z})`
+  }
+
   const tick = () => {
     const cam = editor.getCamera()
     const key = `${cam.x},${cam.y},${cam.z}`
     if (key !== lastKey) {
       lastKey = key
-      const origin = editor.pageToScreen({ x: 0, y: 0 })
-      const unit = editor.pageToScreen({ x: 1, y: 0 })
-      const scale = unit.x - origin.x
       const rect = container.getBoundingClientRect()
-      const bg = DOT_SPACING * scale
-      dots.style.backgroundSize = `${bg}px ${bg}px`
-      dots.style.backgroundPosition = `${origin.x - rect.left}px ${origin.y - rect.top}px`
+      const W = rect.width
+      const H = rect.height
+      const z = cam.z
+      // transform 模式覆盖条件:z*(W+2PAD-24) >= W 且 z*(H+2PAD-24) >= H
+      const minZ = Math.max(W / (W + 2 * PAD - PERIOD), H / (H + 2 * PAD - PERIOD))
+      if (z >= minZ) applyTransformMode(rect, cam)
+      else applyBgMode(rect, z)
     }
     raf = requestAnimationFrame(tick)
   }
   raf = requestAnimationFrame(tick)
 
+  // 窗口缩放后下一次 tick 重算尺寸
+  const ro = typeof ResizeObserver !== 'undefined'
+    ? new ResizeObserver(() => { lastKey = '' })
+    : null
+  ro?.observe(container)
+
   return () => {
     if (raf) cancelAnimationFrame(raf)
+    ro?.disconnect()
     dots.remove()
   }
 }
@@ -307,6 +365,8 @@ function App() {
   const [renameId, setRenameId] = useState<string | null>(null)
   const [bg, setBg] = useState<BgMode>(loadBg)
   const [helpOpen, setHelpOpen] = useState(false)
+  const [fpsOn, setFpsOn] = useState(() => typeof location !== 'undefined' && location.search.includes('fps'))
+  const fpsRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<Editor | null>(null)
   const bgRef = useRef<BgMode>(bg)
   bgRef.current = bg
@@ -408,6 +468,43 @@ function App() {
     if (editorRef.current) applyBg(editorRef.current, bg)
   }, [bg, currentId])
 
+  // FPS 性能表(?fps 或工具栏 FPS 按钮):统计 rAF 帧率、平均帧间隔、最慢帧
+  useEffect(() => {
+    if (!fpsOn) return
+    let raf = 0
+    let last = performance.now()
+    let frames = 0
+    let acc = 0
+    let worst = 0
+    let lastReport = last
+    const update = (t: number) => {
+      const dt = t - last
+      last = t
+      frames++
+      acc += dt
+      if (dt > worst) worst = dt
+      if (t - lastReport >= 500) {
+        const el = fpsRef.current
+        if (el) {
+          const fps = Math.round((frames * 1000) / (t - lastReport))
+          const avg = (acc / frames).toFixed(1)
+          let zoomTxt = ''
+          try {
+            if (editorRef.current) zoomTxt = ` · ${Math.round(editorRef.current.getCamera().z * 100)}%`
+          } catch {}
+          el.textContent = `${fps} FPS · 平均 ${avg}ms · 最慢 ${worst.toFixed(1)}ms${zoomTxt}`
+        }
+        frames = 0
+        acc = 0
+        worst = 0
+        lastReport = t
+      }
+      raf = requestAnimationFrame(update)
+    }
+    raf = requestAnimationFrame(update)
+    return () => cancelAnimationFrame(raf)
+  }, [fpsOn])
+
   const bgIcon = bg === 'dots' ? '∷' : bg === 'grid' ? '⊞' : '□'
   const bgTitle = bg === 'dots' ? '背景:点阵(点击切换)' : bg === 'grid' ? '背景:网格(点击切换)' : '背景:素白(点击切换)'
 
@@ -444,7 +541,17 @@ function App() {
         >
           ?
         </button>
+        <button
+          className="dsh-tb-btn"
+          data-testid="dsh-fps-btn"
+          onClick={() => setFpsOn(!fpsOn)}
+          title="帧率性能表"
+        >
+          FPS
+        </button>
       </div>
+
+      {fpsOn && <div className="dsh-fps" data-testid="dsh-fps" ref={fpsRef} />}
 
       {panelOpen && (
         <div className="dsh-panel" data-testid="dsh-board-panel">
@@ -494,7 +601,7 @@ function App() {
             <div className="dsh-help-sec">通用快捷键</div>
             <div>Ctrl+Z / Ctrl+Shift+Z = 撤销 / 重做 · Del = 删除选中 · Ctrl+D = 复制 · Esc = 取消选择</div>
             <div className="dsh-help-sec">其他</div>
-            <div>地址后加 ?pdebug 可显示笔事件原始值(排查按键问题)</div>
+            <div>地址后加 ?pdebug 可显示笔事件原始值(排查按键问题) · ?fps 显示帧率性能表</div>
           </div>
         </div>
       )}
