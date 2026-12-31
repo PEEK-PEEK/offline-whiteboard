@@ -4,6 +4,8 @@
 
 ![截图](docs/screenshot.png)
 
+📖 **完整使用说明书：[docs/使用说明书.md](docs/使用说明书.md)**(启动方式、界面/操作、数位笔手势、多白板、备份恢复、Agent/DSH 集成、故障排查、构建与已知边界)
+
 ## 下载使用
 
 打开 GitHub 的 [Releases](../../releases) 页面,下载最新 Release 里的 `index.html`,双击即可在浏览器中打开。

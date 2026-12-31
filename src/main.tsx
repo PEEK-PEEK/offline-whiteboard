@@ -840,14 +840,20 @@ function App() {
         <div className="dsh-help-mask" onClick={() => setHelpOpen(false)}>
           <div className="dsh-help" data-testid="dsh-help" onClick={(e) => e.stopPropagation()}>
             <div className="dsh-help-title">使用帮助 <button className="dsh-help-close" onClick={() => setHelpOpen(false)}>×</button></div>
-            <div className="dsh-help-sec">鼠标</div>
-            <div>中键拖拽 = 平移画布 · 滚轮 = 缩放 · 空格 + 拖拽 = 平移</div>
-            <div className="dsh-help-sec">数位笔(需驱动配合,见 README)</div>
-            <div>靠近笔尖键按住 = 画笔 · 靠后键按住 = 套索框选 · 两键同按 = 平移 · 笔尾 = 局部橡皮擦</div>
+            <div className="dsh-help-sec">鼠标 / 画布</div>
+            <div>中键拖拽 = 平移画布 · 滚轮 = 围绕光标平滑缩放 · 空格 + 拖拽 = 平移</div>
+            <div>工具栏 = 选择 / 画笔 / 橡皮(整笔擦除) / 图形 / 箭头 / 文字 / 便签 / 图片</div>
+            <div className="dsh-help-sec">数位笔(Windows Ink)</div>
+            <div>靠近笔尖键按住 = 画笔 · 靠后键按住 = 套索框选 · 两键同按 = 平移 · 笔尾 = 橡皮</div>
+            <div>也可在驱动里映射 Ctrl+Alt+1(画笔) / Ctrl+Alt+2(框选);落笔中误触不会打断</div>
+            <div className="dsh-help-sec">左上工具条</div>
+            <div>▦ 我的白板 = 多白板 / 备份恢复 / Agent 状态 · ∷ = 背景(点阵/网格/素白) · FPS = 性能表</div>
             <div className="dsh-help-sec">通用快捷键</div>
             <div>Ctrl+Z / Ctrl+Shift+Z = 撤销 / 重做 · Del = 删除选中 · Ctrl+D = 复制 · Esc = 取消选择</div>
+            <div className="dsh-help-sec">Agent / DSH</div>
+            <div>画布自动导出给 DSH Agent(agent 目录的 current.json/png),可通过 MCP 工具 whiteboard_canvas 读画布、写便签/标注/笔迹</div>
             <div className="dsh-help-sec">其他</div>
-            <div>地址后加 ?pdebug 可显示笔事件原始值(排查按键问题) · ?fps 显示帧率性能表</div>
+            <div>完整说明书: docs/使用说明书.md · 浏览器版地址后加 ?pdebug 可显示笔事件原始值</div>
           </div>
         </div>
       )}
