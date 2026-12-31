@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Offline Whiteboard Canvas",
+    "description": "Connects the local Offline Whiteboard app so the agent can read what you draw, write and arrange on the canvas.",
+    "detail": "docs/DETAIL.md"
+  }
+}

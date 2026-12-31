@@ -4,6 +4,7 @@ const path = require('path')
 const fs = require('fs')
 
 const BACKUP_DIR = () => path.join(app.getPath('userData'), 'backups')
+const AGENT_DIR = () => path.join(app.getPath('userData'), 'agent')
 const SAFE_ID = (id) => String(id || 'board').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
 
 function ensureBackupDir() {
@@ -11,6 +12,68 @@ function ensureBackupDir() {
   fs.mkdirSync(dir, { recursive: true })
   return dir
 }
+
+function ensureAgentDir() {
+  const dir = AGENT_DIR()
+  fs.mkdirSync(path.join(dir, 'boards'), { recursive: true })
+  return dir
+}
+
+function atomicWriteFile(file, data) {
+  const tmp = file + '.tmp'
+  fs.writeFileSync(tmp, data)
+  fs.renameSync(tmp, file)
+}
+
+// Agent 友好导出:current.json / current.png / current.svg(+ boards/<id>.* 副本)
+// 供本机 MCP server / 外部 agent 读取当前白板
+ipcMain.handle('dsh:save-agent-export', async (_evt, payload) => {
+  try {
+    if (!payload || typeof payload !== 'object' || typeof payload.json !== 'string') {
+      return { ok: false, error: 'invalid payload' }
+    }
+    if (payload.json.length > 50 * 1024 * 1024) return { ok: false, error: 'agent export too large (>50MB)' }
+    const dir = ensureAgentDir()
+    const boardDir = path.join(dir, 'boards')
+    const id = SAFE_ID(payload.boardId || 'board')
+    atomicWriteFile(path.join(dir, 'current.json'), payload.json)
+    atomicWriteFile(path.join(boardDir, `${id}.json`), payload.json)
+    if (typeof payload.pngBase64 === 'string' && payload.pngBase64.length > 0) {
+      const png = Buffer.from(payload.pngBase64, 'base64')
+      atomicWriteFile(path.join(dir, 'current.png'), png)
+      atomicWriteFile(path.join(boardDir, `${id}.png`), png)
+    } else {
+      try { fs.unlinkSync(path.join(dir, 'current.png')) } catch {}
+      try { fs.unlinkSync(path.join(boardDir, `${id}.png`)) } catch {}
+    }
+    if (typeof payload.svg === 'string' && payload.svg.length > 0) {
+      atomicWriteFile(path.join(dir, 'current.svg'), payload.svg)
+      atomicWriteFile(path.join(boardDir, `${id}.svg`), payload.svg)
+    } else {
+      try { fs.unlinkSync(path.join(dir, 'current.svg')) } catch {}
+      try { fs.unlinkSync(path.join(boardDir, `${id}.svg`)) } catch {}
+    }
+    if (Array.isArray(payload.boards)) {
+      atomicWriteFile(
+        path.join(dir, 'boards-index.json'),
+        JSON.stringify({ updatedAt: new Date().toISOString(), boards: payload.boards }, null, 2),
+      )
+    }
+    return {
+      ok: true,
+      dir,
+      json: path.join(dir, 'current.json'),
+      png: typeof payload.pngBase64 === 'string' && payload.pngBase64.length > 0 ? path.join(dir, 'current.png') : null,
+      svg: typeof payload.svg === 'string' && payload.svg.length > 0 ? path.join(dir, 'current.svg') : null,
+    }
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+})
+
+ipcMain.handle('dsh:get-agent-dir', async () => {
+  try { return { ok: true, dir: ensureAgentDir() } } catch (err) { return { ok: false, error: String(err) } }
+})
 
 // 备份当前白板:写 {boardId}.json(原子写:先 .tmp 再重命名,旧 latest 转 .prev.json)
 ipcMain.handle('dsh:backup', async (_evt, payload) => {

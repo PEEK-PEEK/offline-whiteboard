@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Tldraw, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
+import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 
 const DOT_SPACING = 24 // 点阵逻辑间距(px,页面坐标)
 const BOARDS_KEY = 'dsh-boards-v1'
@@ -24,6 +25,15 @@ type DesktopBridge = {
   listBackups: () => Promise<{ ok: boolean; backups: { file: string; mtime: number; size: number }[]; dir?: string }>
   loadBackup: (boardId: string) => Promise<{ ok: boolean; payload?: BackupPayload; error?: string; mtime?: number }>
   openBackups: () => Promise<{ ok: boolean; dir?: string }>
+  saveAgentExport: (payload: {
+    boardId: string
+    boardName: string
+    json: string
+    pngBase64?: string | null
+    svg?: string | null
+    boards: Board[]
+  }) => Promise<{ ok: boolean; error?: string; dir?: string; json?: string; png?: string | null; svg?: string | null }>
+  getAgentDir?: () => Promise<{ ok: boolean; dir?: string; error?: string }>
 }
 declare global {
   interface Window {
@@ -391,6 +401,7 @@ function App() {
   const editorRef = useRef<Editor | null>(null)
   const lastBackupRef = useRef<string>('')
   const [backupStatus, setBackupStatus] = useState<string>('')
+  const [agentStatus, setAgentStatus] = useState<string>('')
   const bgRef = useRef<BgMode>(bg)
   bgRef.current = bg
 
@@ -531,6 +542,74 @@ function App() {
       cancelled = true
       clearTimeout(first)
       clearInterval(timer)
+    }
+  }, [boards, currentId, current.name])
+
+  // Agent 友好导出:静默 1.5 秒后写 current.json / current.png / current.svg
+  // (给本机 DSH agent / MCP 读取画布内容与渲染图,不打扰绘制过程)
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
+    if (!bridge || typeof bridge.saveAgentExport !== 'function') return
+    let cancelled = false
+    let lastKey = ''
+    let dirtyAt = 0
+    let saving = false
+    const tick = async () => {
+      if (cancelled || saving) return
+      const ed = editorRef.current
+      if (!ed) return
+      let key = ''
+      try {
+        const cam = ed.getCamera()
+        const sel = ed.getSelectedShapeIds().join(',')
+        key =
+          currentId +
+          '|' +
+          JSON.stringify(ed.store.getStoreSnapshot()) +
+          '|' +
+          `${cam.x.toFixed(2)},${cam.y.toFixed(2)},${cam.z.toFixed(4)}` +
+          '|' +
+          sel
+      } catch {
+        return
+      }
+      const now = Date.now()
+      if (key !== lastKey) {
+        lastKey = key
+        dirtyAt = now
+        return
+      }
+      if (!dirtyAt || now - dirtyAt < 1500) return
+      dirtyAt = 0
+      saving = true
+      try {
+        const exp = buildCanvasExport(ed, { boardId: currentId, boardName: current.name })
+        const art = await renderCanvasArtifacts(ed)
+        if (art.pngBase64) exp.artifacts.image = { format: 'png', width: art.width, height: art.height, file: 'current.png' }
+        if (art.svg) exp.artifacts.svg = { format: 'svg', file: 'current.svg' }
+        const res = await bridge.saveAgentExport({
+          boardId: currentId,
+          boardName: current.name,
+          json: JSON.stringify(exp),
+          pngBase64: art.pngBase64,
+          svg: art.svg,
+          boards,
+        })
+        if (!cancelled) {
+          setAgentStatus(res && res.ok ? new Date().toLocaleTimeString('zh-CN', { hour12: false }) : '失败:' + ((res && res.error) || 'unknown'))
+        }
+      } catch (err) {
+        if (!cancelled) setAgentStatus('失败:' + String(err))
+      } finally {
+        saving = false
+      }
+    }
+    const timer = setInterval(tick, 700)
+    const first = setTimeout(tick, 1200)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+      clearTimeout(first)
     }
   }, [boards, currentId, current.name])
 
@@ -697,6 +776,11 @@ function App() {
               <div className="dsh-backup-status" data-testid="dsh-backup-status">
                 自动备份{backupStatus ? ' · 上次 ' + backupStatus : ' …'}
               </div>
+              {typeof window !== 'undefined' && window.dshDesktop && typeof window.dshDesktop.saveAgentExport === 'function' && (
+                <div className="dsh-backup-status" data-testid="dsh-agent-status">
+                  Agent 视图{agentStatus ? ' · 上次 ' + agentStatus : ' …'}
+                </div>
+              )}
             </div>
           )}
         </div>

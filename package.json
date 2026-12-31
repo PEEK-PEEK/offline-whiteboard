@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node scripts/patch-tldraw.mjs && vite build"
+    "build": "node scripts/patch-tldraw.mjs && vite build && node scripts/sync-software.mjs"
   },
   "dependencies": {
     "react": "^19.0.0",

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "离线白板画布",
+    "description": "连接本机「离线白板」软件，让 agent 能读取你在画布上绘制、书写和摆放的内容。",
+    "detail": "docs/DETAIL.md"
+  }
+}

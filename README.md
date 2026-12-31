@@ -51,6 +51,26 @@
 
 > 按键行为异常?地址后加 `?pdebug` 打开诊断层,查看笔事件原始值(type / button / buttons)。
 
+## Agent 友好画布(DSH MCP)
+
+桌面软件会把当前白板自动导出成 agent 可读的信息(画布静默约 1.5 秒后写盘,纯本地、不联网):
+
+- `%APPDATA%\离线白板\agent\current.json` — 结构化画布:形状类型、页面坐标包围盒、文字(便签/文本/图形标签/箭头标签)、连线绑定关系、笔迹简化路径、区域聚类、选中形状 id、视口与摘要
+- `current.png` / `current.svg` — 当前画布渲染图(最大边长 1600px,适合视觉模型)
+- `boards-index.json` 与 `boards/<id>.json|png|svg` — 多白板索引与副本
+
+### DSH MCP 服务
+
+`agent/whiteboard-mcp.mjs` 是一个零依赖 stdio MCP server,提供工具:
+
+| 工具 | 作用 |
+|---|---|
+| `whiteboard_get_summary` | 轻量摘要:白板名、形状计数、文字清单、区域聚类、选中 id、视口 |
+| `whiteboard_get_canvas` | 完整结构化 JSON(`include_ink:false` 可省掉笔迹路径) |
+| `whiteboard_get_image` | 当前画布 PNG/SVG 渲染图 |
+
+在 DSH 中安装 `dsh-bundle-whiteboard/`(当前主机已安装到 profile)后,新会话即可直接让 agent“看看我白板上画了什么”。也可以把 `agent/dsh-skill/SKILL.md` 复制到 `$DSH_HOME/skills/offline-whiteboard/SKILL.md` 作为使用说明与兜底读取路径。MCP server 无导出文件时会返回明确提示;数据年龄由返回的 `_mcp.dataAgeMs` 给出。
+
 ## 从源码构建
 
 ```bash
