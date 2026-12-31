@@ -19,6 +19,19 @@ type RawShape = {
 
 const r2 = (v: number) => Math.round(v * 100) / 100
 
+// 内容指纹(与 exportedAt/视口无关):画布内容变化才变,便于 agent 判断"上次读之后有没有变化"
+function contentRevision(parts: unknown): string {
+  const text = JSON.stringify(parts)
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0
+  }
+  return 'rev-' + h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')
+}
+
 function richTextToPlain(node: unknown): string {
   if (node == null) return ''
   if (typeof node === 'string') return node
@@ -271,8 +284,19 @@ export function buildCanvasExport(editor: Editor, opts: { boardId: string; board
   const viewportPage = boxToBounds(editor.getViewportPageBounds())
   const selected = [...editor.getSelectedShapeIds()]
 
+  const revision = contentRevision({
+    board: opts.boardId,
+    shapes: exportedShapes.map((s) => {
+      const { order: _order, ...rest } = s as Record<string, unknown>
+      return rest
+    }),
+    ink,
+    connections,
+  })
+
   return {
     format: 'dsh-whiteboard-canvas-v1',
+    revision,
     exportedAt: new Date().toISOString(),
     board: { id: opts.boardId, name: opts.boardName },
     units: {

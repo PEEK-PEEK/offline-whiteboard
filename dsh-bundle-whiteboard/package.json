@@ -1,10 +1,14 @@
 {
   "name": "@local/offline-whiteboard-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "Offline Whiteboard canvas reader (MCP, stdio)",
-  "exports": { "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
+  "description": "Offline Whiteboard canvas MCP (stdio): read the current canvas and write notes, shapes, arrows and ink; requires the app's AI collaboration toggle.",
+  "exports": {
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
   "files": ["cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
 }

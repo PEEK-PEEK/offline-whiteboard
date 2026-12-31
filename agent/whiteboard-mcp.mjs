@@ -5,6 +5,7 @@ import readline from 'node:readline'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import crypto from 'node:crypto'
 
 const APP_NAME = '离线白板'
 function defaultAgentDir() {
@@ -29,6 +30,105 @@ let agentDir = defaultAgentDir()
 const currentJson = () => path.join(agentDir, 'current.json')
 const currentPng = () => path.join(agentDir, 'current.png')
 const currentSvg = () => path.join(agentDir, 'current.svg')
+const revisionStateFile = () => path.join(agentDir, 'mcp-revision.json')
+
+function stableHash(value) {
+  return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16)
+}
+
+// 为每个形状/笔迹生成不含易变字段(order)的指纹,用于计算"上次读之后"的增删改
+function fingerprintMap(data) {
+  const map = new Map()
+  for (const s of Array.isArray(data.shapes) ? data.shapes : []) {
+    if (!s || typeof s.id !== 'string') continue
+    const { order: _order, ...rest } = s
+    map.set(s.id, 's:' + stableHash(rest))
+  }
+  for (const s of Array.isArray(data.ink) ? data.ink : []) {
+    if (!s || typeof s.id !== 'string') continue
+    const { _type: _t, ...rest } = s
+    map.set(s.id, 'i:' + stableHash(rest))
+  }
+  return map
+}
+
+function loadRevisionState() {
+  try {
+    const st = JSON.parse(fs.readFileSync(revisionStateFile(), 'utf8'))
+    if (st && typeof st.revision === 'number' && typeof st.hash === 'string' && st.fingerprints && typeof st.fingerprints === 'object') {
+      return st
+    }
+  } catch {}
+  return null
+}
+
+function saveRevisionState(state) {
+  try {
+    const file = revisionStateFile()
+    const tmp = file + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify(state), 'utf8')
+    fs.renameSync(tmp, file)
+  } catch {}
+}
+
+// 返回递增整数 revision 与相对上一次 read 的变更集合(同一份导出重复读不会递增)
+function computeChanges(data) {
+  const boardId = String(data.board?.id || '')
+  const shapeEntries = Array.isArray(data.shapes) ? data.shapes.map((s) => {
+    const { order: _order, ...rest } = s || {}
+    return rest
+  }) : []
+  const hash = typeof data.revision === 'string' && data.revision.startsWith('rev-')
+    ? data.revision
+    : stableHash({ board: boardId, shapes: shapeEntries, ink: data.ink || [], connections: data.connections || [] })
+  const fingerprints = fingerprintMap(data)
+  const prev = loadRevisionState()
+  const sameExport = prev && prev.hash === hash && prev.boardId === boardId
+  if (sameExport) {
+    return {
+      revision: prev.revision,
+      changesSinceLastRead: {
+        previousRevision: prev.revision,
+        deletedShapeIds: [],
+        changedShapeIds: [],
+        addedShapeIds: [],
+        unchanged: true,
+        since: prev.lastExportedAt || null,
+      },
+      hash,
+      fingerprints,
+      prev,
+    }
+  }
+  const revision = (prev?.revision || 0) + 1
+  const prevFp = prev && prev.boardId === boardId ? prev.fingerprints : null
+  const deletedShapeIds = prevFp ? Object.keys(prevFp).filter((id) => !fingerprints.has(id)) : []
+  const changedShapeIds = prevFp
+    ? [...fingerprints].filter(([id, h]) => prevFp[id] && prevFp[id] !== h).map(([id]) => id)
+    : []
+  const addedShapeIds = prevFp
+    ? [...fingerprints].filter(([id]) => !prevFp[id]).map(([id]) => id)
+    : []
+  const changesSinceLastRead = {
+    previousRevision: prev?.revision || 0,
+    deletedShapeIds,
+    changedShapeIds,
+    addedShapeIds,
+    ...(prevFp ? {} : { bootstrap: true }),
+    since: prev?.lastExportedAt || null,
+  }
+  const nextState = {
+    revision,
+    hash,
+    boardId,
+    exportedAt: data.exportedAt || null,
+    lastExportedAt: data.exportedAt || null,
+    fingerprints: Object.fromEntries(fingerprints),
+    updatedAt: new Date().toISOString(),
+  }
+  saveRevisionState(nextState)
+  return { revision, changesSinceLastRead, hash, fingerprints, prev }
+}
 
 function readCurrent() {
   const file = currentJson()
@@ -54,7 +154,7 @@ function readCurrent() {
 const TOOLS = [
   {
     name: 'whiteboard_canvas',
-    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；include_image:true 同时返回渲染图（视觉模型用）。当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "stroke": 任意自由笔迹/矢量绘制 {points: [[x,y]|[x,y,pressure]|{x,y,p?}], color?, size?("s"|"m"|"l"|"xl"), strokeScale?(默认1.5)} —— points 为页面坐标，含压力时开启真实压感变粗细；适合高质量手绘/插画/曲线\n- "update": 修改已有形状 {id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?}；不改变归属标记，不删除\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 字体骨架化 + 粗细压感 → 多条 freehand draw 笔迹（不是图片）\n- "art_text": 艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（一般用 brush_text 更自然）\n- "delete": 删除形状 {ids:[...]}\n- "clear_agent": 删除所有之前由 AI 写入的形状（用户自己的笔迹/形状不受影响）\n坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头、画图或整理版式时调用。',
+    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；include_image:true 同时返回渲染图（视觉模型用）。\n变更感知：顶层 revision 是画布内容指纹（内容与视口变化才变）；_mcp.revision 是相对上次 read 递增的整数版本；_mcp.changesSinceLastRead 给出 {previousRevision, deletedShapeIds, changedShapeIds, addedShapeIds, unchanged?} —— 即用户在上次读之后删了/改了/新增了哪些形状（首次读标记 bootstrap:true）。同一份导出重复读不会递增 revision。\n当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销；需先在白板面板底部开启「AI 协作」开关，默认关闭）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "stroke": 任意自由笔迹/矢量绘制 {points: [[x,y]|[x,y,pressure]|{x,y,p?}], color?, size?("s"|"m"|"l"|"xl"), strokeScale?(默认1.5)} —— points 为页面坐标，含压力时开启真实压感变粗细；适合高质量手绘/插画/曲线\n- "update": 修改已有形状 {id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?}；不改变归属标记，不删除\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 字体骨架化 + 粗细压感 → 多条 freehand draw 笔迹（不是图片）\n- "art_text": 艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（一般用 brush_text 更自然）\n- "delete": 删除形状 {ids:[...]}\n- "clear_agent": 删除所有之前由 AI 写入的形状（所有 meta.dshAgent 形状，用户自己的笔迹/形状不受影响；谨慎使用）\n坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头、画图或整理版式时调用。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -118,7 +218,7 @@ async function callTool(name, args = {}) {
       hbAge = Date.now() - new Date(hb.at).getTime()
     } catch {}
     if (!(hbAge < 15000)) {
-      return textResult(`无法写入：离线白板软件未运行或未响应（心跳年龄 ${Number.isFinite(hbAge) ? Math.round(hbAge / 1000) + 's' : '无'}）。请先打开「离线白板」软件后再试。`, true)
+      return textResult(`无法写入：离线白板软件未运行，或「AI 协作」开关未开启（心跳年龄 ${Number.isFinite(hbAge) ? Math.round(hbAge / 1000) + 's' : '无'}）。请先打开「离线白板」软件，在「▦ 我的白板」面板底部把「AI 协作」切到「开」后重试。`, true)
     }
     const commandsDir = path.join(agentDir, 'commands')
     const resultsDir = path.join(agentDir, 'results')
@@ -154,6 +254,8 @@ async function callTool(name, args = {}) {
   const cur = readCurrent()
   if (!cur.ok) return textResult(cur.error, true)
   const data = cur.data
+  const change = computeChanges(data)
+  if (typeof data.revision !== 'string') data.revision = 'rev-' + change.hash
   const mode = args.mode === 'summary' ? 'summary' : 'full'
   if (mode === 'full' && args.include_ink === false) {
     const ink = Array.isArray(data.ink) ? data.ink.map((s) => ({ ...s, sampledPoints: undefined })) : []
@@ -166,11 +268,14 @@ async function callTool(name, args = {}) {
     imagePath: cur.imagePath,
     svgPath: cur.svgPath,
     appAgentDir: agentDir,
+    revision: change.revision,
+    changesSinceLastRead: change.changesSinceLastRead,
   }
   let payload
   if (mode === 'summary') {
     payload = {
       format: data.format,
+      revision: data.revision,
       exportedAt: data.exportedAt,
       board: data.board,
       viewport: data.viewport,
@@ -218,8 +323,8 @@ rl.on('line', (line) => {
     reply(msg.id, {
       protocolVersion: msg.params?.protocolVersion || '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'offline-whiteboard', version: '1.0.0' },
-      instructions: '离线白板画布读取服务：用户正在使用离线白板桌面软件时，用 whiteboard_get_canvas 读取结构化画布内容，用 whiteboard_get_image 查看渲染图。数据由软件自动导出到本机 agent 目录，纯本地、不联网。',
+      serverInfo: { name: 'offline-whiteboard', version: '1.1.0' },
+      instructions: '离线白板画布读写服务：用户正在使用「离线白板」桌面软件时，用单工具 whiteboard_canvas 读取结构化画布/渲染图或写回便签、文字、图形、箭头与笔迹。写入需先在白板面板底部开启「AI 协作」开关（默认关）。_mcp.revision 与 changesSinceLastRead 反映上次读之后的增删改。数据由软件自动导出到本机 agent 目录，纯本地、不联网。',
     })
     return
   }

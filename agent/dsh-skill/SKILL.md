@@ -5,7 +5,7 @@ description: "读取或写入本机「离线白板」桌面软件的当前画布
 
 # 离线白板（offline-whiteboard）· Agent 使用手册
 
-> ⚠️ **AI 协作开关默认关闭**：用户需先在白板面板「▦ 我的白板」底部点击 `AI 协作：关` 切到 `开`，agent 才能读写画布。如果工具返回“未找到画布导出文件”或“无法写入：离线白板软件未运行或未响应”，优先提醒用户打开软件并开启「AI 协作」开关，再重试。
+> ⚠️ **AI 协作开关默认关闭**：用户需先在白板面板「▦ 我的白板」底部点击 `AI 协作：关` 切到 `开`，agent 才能读写画布。如果工具返回“未找到画布导出文件”或“无法写入：离线白板软件未运行，或「AI 协作」开关未开启”，优先提醒用户打开软件并开启「AI 协作」开关，再重试。关闭时零后台导出/心跳/轮询。
 
 「离线白板」是用户本机运行的桌面白板软件（Electron）。软件会把当前白板自动导出成结构化 JSON + 渲染图；agent 通过 **一个 MCP 工具 `whiteboard_canvas`** 读取画布，也可以把便签、文字、图形、箭头、手绘笔迹写回用户当前画布，与用户一起编辑同一块白板。
 
@@ -14,6 +14,7 @@ description: "读取或写入本机「离线白板」桌面软件的当前画布
 > 2. **看图才能懂草图**：纯手绘内容没有语义标签，要理解“画的是什么”，读的时候加 `include_image:true`（视觉模型）。
 > 3. **不要擅自写**：只有用户明确要求往白板添加/修改/清理时才写；纯提问/分析只读。
 > 4. **以工具返回为准**：写入成功以返回的 `ok:true` 与 `createdShapeIds` 为准；超时不要盲目重试（先读画布确认是否已写入，避免重复贴）。
+5. **先读增量再动手**：每次开始协作先 `read` 一次，比较 `_mcp.revision` 与 `_mcp.changesSinceLastRead`，就能知道用户在上次读之后删了/改了/新增了哪些形状，避免对着旧快照写回或复活已删除的内容。
 
 ---
 
@@ -29,6 +30,16 @@ MCP server：`whiteboard`；工具名：`whiteboard_canvas`。所有读取与写
 | `include_ink` | `true` | full 模式下是否包含每条手绘笔迹的简化路径 `sampledPoints`；设 `false` 可减小输出体积 |
 | `include_connections` | `true` | 是否包含箭头/连线绑定关系 |
 | `include_image` | `false` | 设 `true` 时同一结果里附带当前画布 PNG 渲染图（image 内容块 + 本地路径） |
+
+**变更感知字段（`mode:"full"` 与 `"summary"` 都有）**
+
+| 字段 | 说明 |
+|---|---|
+| `revision` | 顶层内容指纹（`rev-...`），仅随画布内容变化，不随视口平移/缩放或 `exportedAt` 变化 |
+| `_mcp.revision` | 相对上次 `read` 递增的整数版本；同一份导出重复读不会递增 |
+| `_mcp.changesSinceLastRead` | `{ previousRevision, deletedShapeIds, changedShapeIds, addedShapeIds, since }`：上次读取后用户（或 AI）删掉、改动、新增的形状 id；`unchanged:true` 表示内容没变；首次读到某块白板时带 `bootstrap:true` 且差异数组为空 |
+
+用法：跨轮协作或用户说“我刚删了/改了几个”时，先看 `_mcp.changesSinceLastRead.deletedShapeIds` / `changedShapeIds`，不要基于缓存里的旧 id 做 `update`/`delete`；切换白板会重置差异基线（自增 revision 但差异为空）。
 
 **调用建议**
 
@@ -66,7 +77,7 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 
 - `action:"read"` 返回文本 JSON；`include_image:true` 时会多一个 `image` 内容块（PNG）和一个路径文本块。
 - `action:"write"` 返回 JSON：`ok`、`createdShapeIds`、`updatedShapeIds`、`deletedShapeIds`、`errors?`、`message`、`_note`。
-- 写入失败（软件未运行 / 心跳过期 / 超时 / 非法操作）会返回 `isError:true` 和中文错误信息。
+- 写入失败（软件未运行 / AI 协作未开启 / 心跳过期 / 超时 / 非法操作）会返回 `isError:true` 和中文错误信息。心跳文件是 `app-heartbeat.json`，只有开关开启时主进程每 2 秒写一次，超过 15 秒即拒绝写入。
 - **超时后不要立即重试**：先 `action:"read"` 看画布上是否已出现你要写的内容；确认没有再用新的写入重试，避免重复。
 
 ---
@@ -79,6 +90,7 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 |---|---|
 | `board` | `{ id, name }` 当前白板 |
 | `exportedAt` | 导出时间 ISO；`_mcp.dataAgeMs` 是文件年龄（ms） |
+| `revision` | 画布内容指纹（`rev-...`），内容不变则不变 |
 | `units` | 坐标说明：页面坐标，原点在页面原点，x→右、y→下 |
 | `viewport` | `camera {x,y,z}`、`screen {x,y,w,h}`、`visiblePageBounds {x,y,w,h}`（用户现在屏幕里能看到的区域） |
 | `selectedShapeIds` | 用户当前选中的形状 id（用户说“这个/选中的”时优先看它） |
@@ -92,7 +104,7 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 | `connections[]` | 箭头/绑定：`id, type, fromId, toId, props`（`toId` 对应 `shapes[].id`） |
 | `artifacts` | `image: {format,width,height,file}`、`svg: {format,file}` |
 
-`action:"read", mode:"summary"` 只返回精简版：`format/exportedAt/board/viewport/selectedShapeIds/summary/artifacts/_mcp`（没有 `shapes/ink/connections`）。
+`action:"read", mode:"summary"` 只返回精简版：`format/revision/exportedAt/board/viewport/selectedShapeIds/summary/artifacts/_mcp`（没有 `shapes/ink/connections`）。
 
 **读图与读 JSON 的分工**
 
@@ -215,6 +227,16 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 
 ---
 
+### 3.9 思考搭子的 5 种高价值用法
+
+以下用法都遵循「先读后写、不覆盖用户内容、默认关闭、可撤销/清理」：
+
+1. **贴批注 / 对照点评**：`read`（`include_image:true` + `_mcp.changesSinceLastRead` 看用户刚改了哪里）→ 在目标区域旁留白处贴 `note` 或 `text`，必要时 `arrow` 指向具体形状；批注用统一颜色（如 `orange`），与用户内容分开。
+2. **归类便签 / 分组框**：读 `summary.texts` 与 `regions` → 按语义给便签分类，用 `update` 改颜色分组、用 `shape` rectangle(`fill:"none"`) 画分组框、`text` 写组标题；不擅自删用户便签。
+3. **从草图提炼大纲**：`read` 视觉图 + `shapes/summary.texts` → 在画布右侧或下方空白区写一份结构化大纲（`text` 标题 + 多条 `note` 要点），把画面里的想法变成可执行的清单；输出大纲文本给用户确认后再写回。
+4. **补图例与标题**：读 `ink`/`shapes` 的颜色与区域 → 在角落补一个图例（颜色小方块 `shape` + `text` 说明）和整体标题，让草图可读、可分享。
+5. **把乱标注整理成结构**：先 `read` 拿所有标注 id 与 `bounds` → 用 `update` 把散落便签排成列/网格、对齐基线，合并重复说明时用 `delete` 只删确认过的 AI 便签；一次 `items` 完成，用户一次 Ctrl+Z 即可回退。
+
 ## 4. 兜底与故障处理
 
 ### 4.1 MCP 工具不可用时的兜底
@@ -233,12 +255,13 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 
 | 现象 | 原因/处理 |
 |---|---|
-| `未找到画布导出文件` | 软件未启动，或刚启动还没导出；请用户打开「离线白板」并等待 2 秒重试 |
+| `未找到画布导出文件` | 软件未启动，或刚启动/刚开 AI 协作还没导出；请用户打开「离线白板」并开启「AI 协作」，等待 2 秒重试 |
+| `无法写入：...「AI 协作」开关未开启` | 白板底部「AI 协作：关」→ 点成「开」；关闭时软件不写心跳也不轮询命令 |
 | `dataAgeMs` 很大（>30s） | 用户可能刚改动画布还没导出（约 1.5s 防抖）；等待/重读；或确认软件窗口未最小化到后台无响应 |
-| 写入返回 `无法写入：离线白板软件未运行或未响应` | `app-heartbeat.json` 过期（软件没开/卡住）；请用户打开或恢复软件后重试 |
-| 写入超时（15000ms） | 命令已撤回；先读画布确认是否已经写入（避免重复），再决定是否重试或请用户检查软件 |
+| 写入返回心跳过期/软件未响应 | `app-heartbeat.json` 超过 15 秒（软件没开/卡住/开关关了）；请用户打开或恢复软件、确认开关为开后重试 |
+| 写入超时（15000ms） | 可能命令已执行但回执丢失；**先 `read` 确认画布上是否已有目标内容**（并看 `_mcp.revision` 是否递增），不要盲目重试；确认没有再决定是否重试 |
 | 返回 `ok:false` + `errors` | 查看 `errors` 里的 `index`/`error`；检查 op 字段与必填项（如 note/text 需要 text 与 x,y） |
-| 没有 `whiteboard_canvas` 工具 | 新开 DSH 会话；确认 `@local/offline-whiteboard-mcp` 已启用；MCP 进程可能需重启 |
+| 没有 `whiteboard_canvas` 工具 | 新开 DSH 会话；确认插件「离线白板画布」(`@local/offline-whiteboard-mcp`) 已启用；MCP 进程可能需重启 |
 | 图片看不到 | 当前模型可能不支持图像输入；使用 JSON 的结构化信息并说明限制，不要编造草图内容 |
 
 ### 4.3 数据新鲜度
@@ -254,12 +277,14 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 - **只读优先**：分析类请求不要写入；写入必须服务用户明确意图（“帮我加/标/写/整理”）。
 - **不覆盖用户内容**：新增形状放在空白处/可见区域内，避免压住用户笔迹或覆盖已有便签；优先读 `viewport.visiblePageBounds` 和 `summary.totalBounds`。
 - **`delete` 慎用**：仅删除自己确认由 AI 创建的形状（用 `createdShapeIds` 或先读画布确认 id）；不要删用户的笔迹/形状。
-- **`clear_agent`**：只删 `meta.dshAgent` 的 AI 形状，用户内容不受影响；执行前最好确认用户意图。
+- **`clear_agent`**：一次性删除**所有** `meta.dshAgent` 标记的 AI 形状（含之前其他轮次/其他会话写的），用户内容不受影响；执行前最好确认用户意图，不要当成“清空画板”用。
+- **只作用于当前活跃白板**：读/写都是用户当前正在看的那块；不写其他白板，切换白板后需重新读取。
 - **不要虚报结果**：写回成功以工具返回为准；不要声称“已写入”但没调用工具或工具报错。
 - **隐私**：所有数据在本机 `%APPDATA%\离线白板\`；MCP 服务不联网；不要把白板内容发送到外部服务（除非用户明确要求且平台允许）。
 - **`brush_text` 局限**：已加入按字形粗细的压感，但仍是骨架化+有限栅格精度，不是原字体逐笔轮廓级还原；不要过度承诺书法级复刻。`art_text` 是图片形状，不是画笔笔迹。
 - **当前写回支持**：新建形状、`update` 修改/移动已有形状、`stroke` 自由笔迹（压感）、`brush_text` 书法笔迹、`delete`、`clear_agent`。
 - **当前写回不支持**：写回其他非活跃白板、自动绑定箭头到形状、直接插入本地图片文件（可用 `art_text` 图片字）；大画布/上千对象性能有限。
+- **变更感知是相对“上次 MCP read”**：若同一 agent 目录被多个会话共用，差异基线是共享的；`_mcp.changesSinceLastRead` 反映自任何一次读取以来的累计变更，而非严格“本会话上次读取”。
 
 ---
 

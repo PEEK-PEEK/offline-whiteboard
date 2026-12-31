@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Offline Whiteboard Canvas",
-    "description": "Connects the local Offline Whiteboard app so the agent can read what you draw, write and arrange on the canvas.",
+    "description": "Connects the local Offline Whiteboard app through one MCP tool, whiteboard_canvas. Read the current canvas as structured shapes, text, ink, regions and PNG, or write notes, text, shapes, arrows, freehand strokes, calligraphy and deletions. Enable AI collaboration at the bottom of the app's My Boards panel first (off by default); data stays on this machine, writes affect only the active board, and each AI write is one Ctrl+Z undo step.",
     "detail": "docs/DETAIL.md"
   }
 }

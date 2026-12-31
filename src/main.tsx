@@ -1100,16 +1100,17 @@ function App() {
             <div className="dsh-help-title">使用帮助 <button className="dsh-help-close" onClick={() => setHelpOpen(false)}>×</button></div>
             <div className="dsh-help-sec">鼠标 / 画布</div>
             <div>中键拖拽 = 平移画布 · 滚轮 = 围绕光标平滑缩放 · 空格 + 拖拽 = 平移</div>
-            <div>工具栏 = 选择 / 画笔 / 橡皮（选中橡皮后左侧出现选项：局部擦除 / 整笔擦除、橡皮大小 小中大特大、快速滑动放大；一次按下→抬起=一步撤销）/ 图形 / 箭头 / 文字 / 便签 / 图片</div>
+            <div>工具栏 = 选择 / 画笔 / 橡皮 / 图形 / 箭头 / 文字 / 便签 / 图片。选中橡皮后右上角出现图标面板：橡皮图标=局部擦除（只擦划过的地方，原笔迹不丢）、垃圾桶图标=整笔擦除（碰到先变灰提示，松手整笔删除）、4 个圆点=橡皮大小 小(16px)/中(26px)/大(40px)/特大(58px)、闪电+开关=快速滑动放大；悬停图标可看说明。一次按下→拖动→抬起 = 一步撤销；整条被擦光会自动删除整条笔迹，不留遮罩</div>
             <div className="dsh-help-sec">数位笔(Windows Ink)</div>
             <div>靠近笔尖键按住 = 画笔 · 靠后键按住 = 套索框选 · 两键同按 = 平移 · 笔尾 = 橡皮</div>
-            <div>也可在驱动里映射 Ctrl+Alt+1(画笔) / Ctrl+Alt+2(框选);落笔中误触不会打断</div>
+            <div>也可在驱动里映射 Ctrl+Alt+1(画笔) / Ctrl+Alt+2(框选);落笔中误触不会打断。鼠标和数位笔可混用：鼠标移动/按下会自动退出防误触的 pen mode，左键选择/涂鸦/点击正常；再落笔时防误触自动恢复</div>
             <div className="dsh-help-sec">左上工具条</div>
-            <div>▦ 我的白板 = 多白板 / 备份恢复 / Agent 状态 · ∷ = 背景(点阵/网格/素白) · FPS = 性能表</div>
+            <div>▦ 我的白板 = 多白板 / 画布体检（形状数 · 局部擦除数 · 遮罩点数）/ 备份恢复 / 橡皮开关 / AI 协作开关（默认关） · ∷ = 背景(点阵/网格/素白) · FPS = 性能表</div>
+            <div>画布用久了：新白板记一个新草稿，旧板留在列表里不占运行性能；单板超过 800 个形状会在画布体检里提示分板。启动时会自动压缩旧遮罩数据、清理“整条已擦光”的残留形状</div>
             <div className="dsh-help-sec">通用快捷键</div>
             <div>Ctrl+Z / Ctrl+Shift+Z = 撤销 / 重做 · Del = 删除选中 · Ctrl+D = 复制 · Esc = 取消选择</div>
             <div className="dsh-help-sec">Agent / DSH</div>
-            <div>画布自动导出给 DSH Agent(agent 目录的 current.json/png),可通过 MCP 工具 whiteboard_canvas 读画布、写便签/标注/笔迹</div>
+            <div>AI 协作默认关闭（零后台）。在「▦ 我的白板」底部打开「AI 协作：开」后，软件会导出当前画布 current.json/png/svg 并心跳，DSH 通过 MCP 工具 whiteboard_canvas 读写同一块白板：读结构/图片，写便签、文字、图形、箭头、自由笔迹，update 改已有便签，delete/clear_agent 清理 AI 自己写的内容；写入可 Ctrl+Z 撤销</div>
             <div className="dsh-help-sec">其他</div>
             <div>完整说明书: docs/使用说明书.md · 浏览器版地址后加 ?pdebug 可显示笔事件原始值</div>
           </div>

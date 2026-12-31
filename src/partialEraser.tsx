@@ -37,6 +37,15 @@ type MaskRegion =
 // 与 tldraw 的 STROKE_SIZES 对应(s=2,m=3.5,l=5,xl=10),用于估算描边外扩范围
 const STROKE_BASE: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
 
+/** draw 笔迹在形状局部坐标中的墨迹半宽估算(覆盖压感笔/solid/模拟压感/scale 变化) */
+function strokeInkHalfWidth(props: { size?: string; scale?: number } | undefined): number {
+  const base = STROKE_BASE[props?.size || 'm'] ?? 3.5
+  const sw = (base + 1) * (props?.scale || 1)
+  // 压感笔 realPressureSettings.size = 1 + 1.2*sw → 最大半径 0.6*sw+0.5;
+  // solid/模拟压感 size = sw → 半径 ≤ 0.5*sw; 再留 1.5px 平滑/渲染余量
+  return 0.6 * sw + 1.5
+}
+
 /** 读取并校验一个形状上的擦除遮罩(坏数据直接忽略,避免 NaN 路径破坏渲染) */
 export function getMasks(shape: { meta?: unknown }): MaskStroke[] {
   const meta = shape.meta as Record<string, unknown> | undefined
@@ -125,10 +134,7 @@ export function isStrokeFullyErased(shape: { props?: unknown }, masks: MaskStrok
   const points: { x: number; y: number }[] = []
   for (const seg of p?.segments || []) for (const pt of seg.points || []) points.push(pt)
   if (!points.length) return false
-  const base = STROKE_BASE[p?.size || 'm'] ?? 3.5
-  const sw = (base + 1) * (p?.scale || 1)
-  // 覆盖 dash draw 压感笔(半径≈0.6*sw)与 solid/模拟压感(≈0.5*sw), 再留余量
-  const inkR = Math.max(0.6 * sw, 0.5 * sw) + 1.5
+  const inkR = strokeInkHalfWidth(p)
   for (const s of sampleStrokePoints(points, 1.5)) {
     let covered = false
     for (const m of masks) {
@@ -343,6 +349,24 @@ type HitWork = {
   localScale: number
 }
 
+/** 一次手势期间 shapes 与页面 AABB 不变, 按下时缓存一次, 避免每个 pointermove 重算几何/包围盒 */
+type GestureEntry = {
+  id: TLShapeId
+  shape: TLDrawShape
+  type: string
+  locked: boolean
+  bounds: Aabb
+  /** 形状局部坐标下的墨迹半宽(draw 笔迹); 命中 margin = eraserR/localScale + inkLocal */
+  inkLocal: number
+  /** 页面坐标下的预筛外扩(比 inkLocal 略宽以覆盖父级缩放); 只用来过滤候选, 不作为命中判定 */
+  inkPad: number
+  /** 命中后惰性计算: 变换逆矩阵与局部尺度 */
+  inv?: { applyToPoint(p: { x: number; y: number }): { x: number; y: number } }
+  localScale?: number
+  /** 惰性计算: 最外层可选形状 id(null 表示不可单独整块删除) */
+  outerId?: TLShapeId | null
+}
+
 // ---- 橡皮工具选项: 模式(局部/整笔)、大小档位、速度感应(全部持久化) ----
 const ERASER_SPEED_KEY = 'dsh-eraser-speed-v1'
 const ERASER_MODE_KEY = 'dsh-eraser-mode-v1'
@@ -397,50 +421,58 @@ type Aabb = { minX: number; minY: number; maxX: number; maxY: number }
 function segAabbDistance(ax: number, ay: number, bx: number, by: number, b: Aabb): number {
   const dx = bx - ax
   const dy = by - ay
-  // Liang-Barsky: 线段与矩形是否相交
+  // Liang-Barsky: 线段与矩形是否相交(无闭包/数组分配)
   let t0 = 0
   let t1 = 1
-  const clip = (p: number, q: number): boolean => {
-    if (p === 0) return q >= 0
-    const r = q / p
-    if (p < 0) {
-      if (r > t1) return false
-      if (r > t0) t0 = r
+  let ok = true
+  if (dx === 0) {
+    if (ax < b.minX || ax > b.maxX) ok = false
+  } else {
+    let r0 = (b.minX - ax) / dx
+    let r1 = (b.maxX - ax) / dx
+    if (r0 > r1) { const tmp = r0; r0 = r1; r1 = tmp }
+    if (r0 > t0) t0 = r0
+    if (r1 < t1) t1 = r1
+    if (t0 > t1) ok = false
+  }
+  if (ok) {
+    if (dy === 0) {
+      if (ay < b.minY || ay > b.maxY) ok = false
     } else {
-      if (r < t0) return false
-      if (r < t1) t1 = r
+      let r0 = (b.minY - ay) / dy
+      let r1 = (b.maxY - ay) / dy
+      if (r0 > r1) { const tmp = r0; r0 = r1; r1 = tmp }
+      if (r0 > t0) t0 = r0
+      if (r1 < t1) t1 = r1
+      if (t0 > t1) ok = false
     }
-    return true
   }
-  if (clip(-dx, ax - b.minX) && clip(dx, b.maxX - ax) && clip(-dy, ay - b.minY) && clip(dy, b.maxY - ay)) return 0
-  const dist2 = (px: number, py: number, qx: number, qy: number) => {
-    const ex = qx - px
-    const ey = qy - py
-    return ex * ex + ey * ey
-  }
-  const pointSegDist2 = (px: number, py: number): number => {
-    const len2 = dx * dx + dy * dy
-    if (len2 === 0) return dist2(px, py, ax, ay)
-    let t = ((px - ax) * dx + (py - ay) * dy) / len2
-    t = Math.max(0, Math.min(1, t))
-    return dist2(px, py, ax + dx * t, ay + dy * t)
-  }
-  const pointRectDist2 = (px: number, py: number): number => {
-    const ex = px < b.minX ? b.minX - px : px > b.maxX ? px - b.maxX : 0
-    const ey = py < b.minY ? b.minY - py : py > b.maxY ? py - b.maxY : 0
-    return ex * ex + ey * ey
-  }
+  if (ok) return 0
   // 不相交时:最近点要么在端点-矩形之间,要么在矩形角点-线段之间
-  return Math.sqrt(
-    Math.min(
-      pointRectDist2(ax, ay),
-      pointRectDist2(bx, by),
-      pointSegDist2(b.minX, b.minY),
-      pointSegDist2(b.maxX, b.minY),
-      pointSegDist2(b.maxX, b.maxY),
-      pointSegDist2(b.minX, b.maxY),
-    ),
-  )
+  const len2 = dx * dx + dy * dy
+  let best = pointRectDist2(ax, ay, b)
+  const dEnd = pointRectDist2(bx, by, b)
+  if (dEnd < best) best = dEnd
+  let d = pointSegDist2(b.minX, b.minY, ax, ay, dx, dy, len2); if (d < best) best = d
+  d = pointSegDist2(b.maxX, b.minY, ax, ay, dx, dy, len2); if (d < best) best = d
+  d = pointSegDist2(b.maxX, b.maxY, ax, ay, dx, dy, len2); if (d < best) best = d
+  d = pointSegDist2(b.minX, b.maxY, ax, ay, dx, dy, len2); if (d < best) best = d
+  return Math.sqrt(best)
+}
+
+function pointRectDist2(px: number, py: number, b: Aabb): number {
+  const ex = px < b.minX ? b.minX - px : px > b.maxX ? px - b.maxX : 0
+  const ey = py < b.minY ? b.minY - py : py > b.maxY ? py - b.maxY : 0
+  return ex * ex + ey * ey
+}
+
+function pointSegDist2(px: number, py: number, ax: number, ay: number, dx: number, dy: number, len2: number): number {
+  let t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0
+  if (t < 0) t = 0
+  else if (t > 1) t = 1
+  const ex = px - (ax + dx * t)
+  const ey = py - (ay + dy * t)
+  return ex * ex + ey * ey
 }
 
 /**
@@ -470,6 +502,7 @@ export class PartialEraserTool extends StateNode {
   private pendingFlush = new Set<TLShapeId>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
   private lastFlushAt = 0
+  private gesture: GestureEntry[] = []
 
   override onEnter() {
     // 自定义圆环光标显示真实擦除半径,隐藏系统十字光标
@@ -527,6 +560,7 @@ export class PartialEraserTool extends StateNode {
     this.work.clear()
     this.deleteIds.clear()
     this.wholeIds.clear()
+    this.gesture = this.buildGestureCache()
     try { ed.setErasingShapes([]) } catch {}
     try {
       const s = ed.scribbles.addScribble({ color: 'muted-1', size: 12 })
@@ -573,43 +607,74 @@ export class PartialEraserTool extends StateNode {
   }
 
   /**
+   * 按下时一次性缓存当前页所有形状及其页面 AABB(手势期间不变), 之后每帧只遍历这份缓存。
+   */
+  private buildGestureCache(): GestureEntry[] {
+    const ed = this.editor
+    const entries: GestureEntry[] = []
+    for (const shape of ed.getCurrentPageShapes()) {
+      const bounds = ed.getShapePageBounds(shape.id)
+      if (!bounds) continue
+      const inkLocal = shape.type === 'draw' ? strokeInkHalfWidth(shape.props as { size?: string; scale?: number }) : 0
+      entries.push({
+        id: shape.id,
+        shape,
+        type: shape.type,
+        locked: ed.isShapeOrAncestorLocked(shape),
+        bounds: bounds as unknown as Aabb,
+        inkLocal,
+        inkPad: inkLocal * 1.5 + 3,
+      })
+    }
+    return entries
+  }
+
+  /** 惰性计算变换: 只有候选 AABB 靠近橡皮时才取 pageTransform */
+  private ensureTransform(entry: GestureEntry): boolean {
+    if (entry.inv) return true
+    const transform = this.editor.getShapePageTransform(entry.id)
+    if (!transform) return false
+    const det = Math.abs(transform.a * transform.d - transform.b * transform.c)
+    entry.localScale = Math.sqrt(det) || 1
+    entry.inv = transform.clone().invert()
+    return true
+  }
+
+  /**
    * 整笔原生擦除模式: 橡皮半径扫过哪个形状, 就整块删除它(笔迹/便签/图形/文字/图片/箭头都适用),
-   * 拖动中实时删除、松手后一步撤销恢复。行为对齐 tldraw 原生橡皮, 但半径跟随当前档位与速度感应。
+   * 拖动中实时变灰、松手后一步撤销恢复。行为对齐 tldraw 原生橡皮, 但半径跟随当前档位与速度感应。
    */
   private applyWholeSegment(ax: number, ay: number, bx: number, by: number, eraserR: number) {
     const ed = this.editor
-    const ids: TLShapeId[] = []
-    for (const shape of ed.getCurrentPageShapes()) {
-      if (ed.isShapeOrAncestorLocked(shape)) continue
-      const bounds = ed.getShapePageBounds(shape.id)
-      if (!bounds) continue
-      if (segAabbDistance(ax, ay, bx, by, bounds as unknown as Aabb) > eraserR + 2) continue
-      const transform = ed.getShapePageTransform(shape.id)
-      if (!transform) continue
-      const inv = transform.clone().invert()
+    let added = false
+    for (const entry of this.gesture) {
+      if (entry.locked) continue
+      // 预筛: 包含橡皮半径 + 墨迹半宽(粗笔迹的可见墨迹可能超出中心线 AABB)
+      if (segAabbDistance(ax, ay, bx, by, entry.bounds) > eraserR + entry.inkPad + 2) continue
+      if (!this.ensureTransform(entry)) continue
+      const inv = entry.inv!
       const A = inv.applyToPoint({ x: ax, y: ay })
       const B = inv.applyToPoint({ x: bx, y: by })
-      const det = Math.abs(transform.a * transform.d - transform.b * transform.c)
-      const localScale = Math.sqrt(det) || 1
-      const localR = eraserR / Math.max(0.0001, localScale)
+      // geometry 是中心线几何; 命中 margin 必须加上墨迹半宽, 否则圆环压住墨迹边缘却不命中
+      const localR = eraserR / Math.max(0.0001, entry.localScale!) + entry.inkLocal
       let hit = false
-      try { hit = ed.getShapeGeometry(shape).hitTestLineSegment(A, B, localR) } catch { hit = false }
+      try { hit = ed.getShapeGeometry(entry.id).hitTestLineSegment(A, B, localR) } catch { hit = false }
       if (!hit) continue
-      try {
-        const outer = ed.getOutermostSelectableShape(shape) as { id: TLShapeId } | undefined
-        ids.push(outer ? outer.id : shape.id)
-      } catch { ids.push(shape.id) }
+      let outerId = entry.outerId
+      if (outerId === undefined) {
+        try {
+          const outer = ed.getOutermostSelectableShape(entry.shape) as { id: TLShapeId } | undefined
+          outerId = outer ? outer.id : entry.id
+        } catch { outerId = entry.id }
+        entry.outerId = outerId
+      }
+      if (!this.wholeIds.has(outerId)) { this.wholeIds.add(outerId); added = true }
     }
     // 不立即删除: 先登记到 erasingShapes, tldraw 会把它们显示成灰色(原生整笔橡皮的提示效果),
     // 这样按钮选项面板也还能操作、松手前可反悔; 真正删除在 finish() 统一执行(并记录为一步撤销)。
-    if (ids.length) {
-      let added = false
-      for (const id of ids) {
-        if (!this.wholeIds.has(id)) { this.wholeIds.add(id); added = true }
-      }
-      if (added) {
-        try { ed.setErasingShapes([...this.wholeIds].filter((id) => !!ed.getShape(id))) } catch {}
-      }
+    // 仅在集合变化时更新,避免每帧通知编辑器重绘灰色提示。
+    if (added) {
+      try { ed.setErasingShapes([...this.wholeIds].filter((id) => !!ed.getShape(id))) } catch {}
     }
   }
 
@@ -617,39 +682,33 @@ export class PartialEraserTool extends StateNode {
     const ed = this.editor
     const zoom = Math.max(0.01, ed.getZoomLevel())
     const eraserR = this.currentRadiusScreen / zoom
-    const shapes = ed.getCurrentPageShapes()
 
-    for (const shape of shapes) {
-      if (ed.isShapeOrAncestorLocked(shape)) continue
-      const isDraw = shape.type === 'draw'
-      if (!isDraw && (shape.type === 'group' || shape.type === 'frame')) continue
+    for (const entry of this.gesture) {
+      if (entry.locked) continue
+      const isDraw = entry.type === 'draw'
+      if (!isDraw && (entry.type === 'group' || entry.type === 'frame')) continue
 
-      const bounds = ed.getShapePageBounds(shape.id)
-      if (!bounds) continue
-      const distToBox = segAabbDistance(ax, ay, bx, by, bounds as unknown as Aabb)
+      const distToBox = segAabbDistance(ax, ay, bx, by, entry.bounds)
       // 橡皮胶囊(路径 + 半径)是否够到该形状的页面包围盒。墨迹一定在包围盒内:
       // 够到就必须处理; 若实际没压到墨迹, mask 几何不会改变画面(不会误擦)。
-      const near = distToBox <= eraserR + 2
+      const near = distToBox <= eraserR + entry.inkPad + 2
 
       if (isDraw) {
-        let wk = this.work.get(shape.id)
+        let wk = this.work.get(entry.id)
         if (!wk) {
           if (!near) continue
-          const transform = ed.getShapePageTransform(shape.id)
-          if (!transform) continue
-          const det = Math.abs(transform.a * transform.d - transform.b * transform.c)
-          const localScale = Math.sqrt(det) || 1
+          if (!this.ensureTransform(entry)) continue
           wk = {
-            original: getMasks(shape),
+            original: getMasks(entry.shape),
             entries: [],
             active: false,
-            inv: transform.clone().invert(),
-            localScale,
+            inv: entry.inv!,
+            localScale: entry.localScale!,
           }
-          this.work.set(shape.id, wk)
+          this.work.set(entry.id, wk)
         }
         if (near) {
-          this.appendSegment(shape.id, wk, zoom, ax, ay, bx, by)
+          this.appendSegment(entry.id, wk, zoom, ax, ay, bx, by)
         } else {
           // 离开该形状附近: 只记录"不活跃", 不再把手势绕行点灌进它的 mask
           // (之前每个被碰过的笔迹都存下整条手势轨迹, 容易积累上万点拖慢重绘)
@@ -657,10 +716,15 @@ export class PartialEraserTool extends StateNode {
         }
       } else if (distToBox <= eraserR) {
         // 非笔迹对象保持原生橡皮: 命中即整块擦除
-        try {
-          const outer = ed.getOutermostSelectableShape(shape) as { id: TLShapeId; type: string } | undefined
-          if (outer && outer.type !== 'group' && outer.type !== 'frame') this.deleteIds.add(outer.id)
-        } catch {}
+        let outerId = entry.outerId
+        if (outerId === undefined) {
+          try {
+            const outer = ed.getOutermostSelectableShape(entry.shape) as { id: TLShapeId; type: string } | undefined
+            outerId = outer && outer.type !== 'group' && outer.type !== 'frame' ? outer.id : null
+          } catch { outerId = null }
+          entry.outerId = outerId
+        }
+        if (outerId) this.deleteIds.add(outerId)
       }
     }
     this.scheduleFlush()
@@ -792,6 +856,7 @@ export class PartialEraserTool extends StateNode {
     this.work.clear()
     this.deleteIds.clear()
     this.wholeIds.clear()
+    this.gesture = []
     this.gesturePts = []
     this.pendingFlush.clear()
     this.currentRadiusScreen = getEraserBaseRadius()

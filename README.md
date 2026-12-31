@@ -1,99 +1,71 @@
-# 离线白板 Offline Whiteboard
+# 离线白板 · Offline Whiteboard
 
-一个完全离线的单文件白板,双击即用,无需网络、无需账号。基于 tldraw 引擎与 perfect-freehand 笔迹算法,针对数位板(高漫 / XP-Pen / Wacom 等)做了完整的手势适配。
+> **一块完全离线、双击即用的「即兴运思草稿纸」**：为数位笔手写与局部擦除打磨，不联网、不登录，AI 协作可选且默认关闭。
 
-![截图](docs/screenshot.png)
+v1.2.0 · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw/tldraw) 3.15.6（保留 “Made with tldraw” 水印）
 
-📖 **完整使用说明书：[docs/使用说明书.md](docs/使用说明书.md)**(启动方式、界面/操作、数位笔手势、多白板、备份恢复、Agent/DSH 集成、故障排查、构建与已知边界)
+![界面截图（早期版本，仅示意，待更新）](docs/screenshot.png)
 
-## 下载使用
+*上图为早期版本界面截图，待更新；当前版本左上角工具条含「▦ 我的白板 / 背景 / ? / FPS」，选中橡皮后右上角出现纯图标选项面板，白板面板顶部显示「画布体检」。*
 
-打开 GitHub 的 [Releases](../../releases) 页面,下载最新 Release 里的 `index.html`,双击即可在浏览器中打开。
+📖 **完整使用说明书：[docs/使用说明书.md](docs/使用说明书.md)**（启动方式、界面与操作、橡皮、数位笔手势、画布体检、多白板、备份恢复、AI/DSH 集成、排错、构建与已知边界）
 
-**桌面软件模式(推荐)**:`software/离线白板/离线白板.exe` 是打包好的绿色软件文件夹(Electron 壳,约 270MB),双击即可获得独立窗口体验,无需浏览器。数据独立存储在 `%APPDATA%\离线白板`。
+## 为什么是它
 
-**所有内容保存在浏览器本地(IndexedDB),关闭后重开自动恢复;清浏览器缓存会丢失,重要内容请用菜单 → Save file 导出 `.tldr` 备份。**
+想记下一闪而过的念头时，打开软件不该比想法还慢。离线白板把「铺开一张草稿纸」做到最轻：双击即用、离线优先、压感跟手、写错只擦划过的地方；写满一张就新建一张，旧板留在列表里归档。需要 AI 帮忙读草图或贴标注时，再手动打开本机协作开关。
 
-**桌面软件自动备份**:Electron 软件(离线白板.exe)每 8 秒检查一次,白板内容变化时自动把完整快照写入 `%APPDATA%\离线白板\backups\<白板id>.json`(保留上一版 `<白板id>.prev.json`,原子写入防损坏)。左上角「▦ 我的白板」面板底部可打开「备份文件夹」或点击「恢复最近备份」覆盖恢复当前白板。备份是纯本地文件,清浏览器缓存/重装软件都不会丢。
+## 功能亮点
 
-> 命令行/脚本启动说明:如果从 Electron 父进程的终端环境启动,请先清除 `ELECTRON_RUN_AS_NODE` 与 `CHROME_CRASHPAD_PIPE_NAME` 两个环境变量(例如 PowerShell 中 `Remove-Item Env:ELECTRON_RUN_AS_NODE; Remove-Item Env:CHROME_CRASHPAD_PIPE_NAME`)。用户双击启动不受影响。
+- **完全离线、零账号**：无云端、无遥测、无联网请求；内容只保存在本机（Electron IndexedDB + 本地自动备份）。
+- **即兴草稿纸式多白板**：新建 / 切换 / 重命名 / 删除，每块白板独立保存，旧板保留不加载、不占运行性能；面板顶部「画布体检」显示形状数、带局部擦除的笔迹数、遮罩点数，单板超过 800 个形状会提示分板。
+- **数位笔友好**：perfect-freehand 压感笔迹；Windows Ink 桶键与驱动快捷键双通道手势（侧键 1 = 画笔、侧键 2 = 套索框选、两键同按 = 平移、笔尾 = 橡皮）；鼠标与数位笔可混用（鼠标事件自动退出 tldraw 防误触 pen mode，再落笔自动恢复）。
+- **非破坏性局部橡皮**（v1.2.0）：选中橡皮后**右上角**出现 tldraw 风格纯图标小面板（悬停显示 `title` 说明）——第一行切换「局部擦除 / 整笔擦除」，第二行 4 档大小（16 / 26 / 40 / 58px 直径），第三行「快速滑动放大」开关（默认开，最多约 2.6 倍，圆环光标与真实擦除一致）。
+  - 局部擦除只擦掉橡皮划过的墨迹，原笔画采样点 / 压感 / 线宽完整保留，以 SVG `<mask>` 记录，PNG/SVG 导出与备份均生效；一次按下→拖动→抬起 = 一步撤销；离开再回来另起遮罩不跨擦；整条笔迹被完全擦光则直接删除、不留遮罩点，一步 `Ctrl+Z` 恢复原笔迹。
+  - 整笔擦除为原生效果：拖动中命中形状先变灰提示，松手后统一删除，一步撤销，`Esc` / 切工具可取消。
+  - 橡皮模式、大小、快速滑动放大均本地持久化；启动时自动压缩历史膨胀遮罩并清理全盖隐藏形状，带遮罩笔迹有渲染缓存。
+- **跟手的画布**：无限画布、滚轮围绕光标平滑缩放（指数插值）、中键拖拽 / 空格+拖拽平移、点阵 / 网格 / 素白背景切换、多页、深色模式、导出 PNG / SVG / `.tldr`。构建期自动打补丁优化高刷屏笔迹（`streamline` 0.62→0.28、内部 tick 目标 60→240fps），工具栏 `FPS` 按钮可看实时帧率。
+- **自动本地备份**：桌面软件每 8 秒检查一次，内容变化且避开落笔/拖拽/编辑后原子写入 `%APPDATA%\离线白板\backups\`，保留上一版 `.prev.json`；面板底部可打开备份文件夹或一键恢复最近备份。
+- **可选 AI / DSH 协作**：默认关闭（关闭时零后台开销）；打开后本机 DSH agent 可通过单工具 `whiteboard_canvas` 结构化读取画布与渲染图，写回便签 / 文字 / 图形 / 箭头 / 自由笔迹 / 书法字，并支持修改已有形状与一键清理 AI 标注。
 
-## 功能
+## 下载与快速开始
 
-- 完全离线的单文件(~1.9MB),拷贝到任何电脑双击即用
-- 压感笔迹、**非破坏性局部橡皮**(只擦掉橡皮划过的墨迹，原笔迹数据完整保留；便签/文字/图形/图片等非笔迹对象仍是整块擦除)、直线/箭头/矩形/椭圆/三角形、便签、文本、图片
-- 无限画布,滚轮围绕光标平滑缩放(Figma 式指数插值,带滑动感),中键拖拽平移
-- **性能优化**:点阵背景层使用 GPU transform 合成(不触发重绘、与笔画层同一相机变换严格对齐,格点相位误差 0.0000),缩放到 71% 以下自动切回重绘兜底;Electron 软件启用 GPU 硬件加速;工具栏 **FPS** 按钮显示实时帧率 / 平均帧耗时 / 最慢帧 / 当前缩放
-- **高刷屏笔迹跟手**:构建时自动打补丁降低 tldraw 笔迹 `streamline`(0.62→0.28,笔尖拖后归零),并把 tldraw 内部 tick 节流目标从 60fps 提到 240fps(145Hz 屏上笔迹不再被限到 ~39Hz,每帧刷新)
-- **多白板管理**:新建 / 切换 / 重命名 / 删除,每块白板独立保存
-- **背景切换**:点阵 / 网格 / 素白,一键循环
-- 多页管理、深色模式、导出 PNG / SVG / `.tldr` 工程文件
-- 数位板手势全适配(见下)
+### 方式一：Windows 绿色版（推荐）
 
-## 数位笔手势(双通道,任一生效即可)
+从 [GitHub Releases](https://github.com/PEEK-PEEK/offline-whiteboard/releases) 下载（或使用仓库 `release/v1.2.0/` 中的发布包）：
 
-**通道A:Windows Ink 桶键**(驱动侧键保持默认):
+1. 解压 `离线白板-v1.2.0-win-x64.zip`（约 110MB，解压后约 271MB）。
+2. 双击 `离线白板\离线白板.exe`，即可获得独立桌面窗口，无需安装。
+3. 数据保存在 `%APPDATA%\离线白板\`；白板面板底部可打开备份文件夹。
 
-| 笔上按键 | 按住时 |
+> 若从 Electron 父进程的终端环境启动，请先清除 `ELECTRON_RUN_AS_NODE` 与 `CHROME_CRASHPAD_PIPE_NAME` 两个环境变量（例如 PowerShell：`Remove-Item Env:ELECTRON_RUN_AS_NODE; Remove-Item Env:CHROME_CRASHPAD_PIPE_NAME`）。用户双击启动不受影响。
+
+### 方式二：浏览器单文件版
+
+双击 `离线白板-v1.2.0-浏览器单文件版.html`（约 1.9MB，Chrome / Edge），拷贝到任何电脑都能打开。仓库根目录另有 `打开白板.cmd` 与 `白板-应用模式.cmd`（Edge 无边框窗口）便于本地开发启动。
+
+> 浏览器版的数据存在浏览器 IndexedDB 中，**与桌面软件不是同一份数据**，且没有自动磁盘备份、没有 AI 协作导出；重要内容请用菜单 → Save file 导出 `.tldr`。
+
+### 发布包目录
+
+| 文件 | 用途 |
 |---|---|
-| 侧键 1(靠近笔尖) | 切换为**画笔** |
-| 侧键 2(靠后) | 切换为**套索框选** |
-| 两键同时按住 | 切换为**平移画布** |
-| 笔尾橡皮端(若有) | **橡皮擦** |
+| `离线白板-v1.2.0-win-x64.zip` | Windows 绿色版；内含 `离线白板.exe`、`LICENSE`、`LICENSE-离线白板.txt`、`LICENSES.chromium.html`、`NOTICE.md`、`使用说明书.md` 与 `resources/app/`（含 `agent/whiteboard-mcp.mjs`） |
+| `离线白板-v1.2.0-浏览器单文件版.html` | 浏览器单文件版 |
+| `离线白板-v1.2.0-宣发短片.mp4` / `.srt` / `-封面.jpg` | 宣发短片与字幕、封面（**旁白仅限非商业发布**，见 [NOTICE.md](NOTICE.md) 第 7 节） |
+| `NOTICE.md` / `RELEASE_NOTES.md` / `SHA256SUMS.txt` | 第三方许可与合规说明、版本说明、校验和 |
 
-**通道B:驱动映射快捷键**(推荐,在驱动里把侧键映射为键盘组合键):
+完整发布与投稿物料见 [docs/发布清单.md](docs/发布清单.md)。
 
-| 驱动侧键映射 | 按住时 |
-|---|---|
-| Ctrl+Alt+1(映射到靠近笔尖的键) | **画笔** |
-| Ctrl+Alt+2(映射到靠后的键) | **套索框选** |
-| 两键同时按住 | **平移画布** |
+## API / AI 集成入口
 
-所有手势均为"按住临时生效,松开恢复手势前的工具";落笔绘画中误碰侧键不会打断笔画;已屏蔽"长按笔尖弹右键菜单"。
+桌面软件内置零依赖 stdio MCP server `agent/whiteboard-mcp.mjs`（serverName `whiteboard`），对外只暴露一个工具 `whiteboard_canvas`：
 
-> 按键行为异常?地址后加 `?pdebug` 打开诊断层,查看笔事件原始值(type / button / buttons)。
+- **读**：`action` 省略或 `"read"`，`mode: "full" | "summary"`、`include_ink`、`include_connections`、`include_image`；返回结构化 JSON（内容指纹 `revision`、形状、文字、页面坐标包围盒、笔迹简化路径、区域聚类、连线绑定、视口与选中 id）与可选 PNG 渲染图。`_mcp.revision` 递增、`_mcp.changesSinceLastRead` 给出相对上次读取的 `deletedShapeIds` / `changedShapeIds` / `addedShapeIds`，让 AI 知道你刚删了/改了什么。
+- **写**：`action: "write"` + `items`，支持 `note`、`text`、`shape`、`arrow`、`stroke`、`update`、`brush_text`、`art_text`、`delete`、`clear_agent`；写入的是当前画布上的普通形状，用户可继续编辑、可 `Ctrl+Z` 撤销；用户正在落笔时自动顺延到落笔间隙。
+- **开关**：左上「▦ 我的白板」面板底部 `AI 协作：开/关`，**默认关闭**；关闭时不导出、不渲染 PNG、不写心跳、不轮询命令；此时写入会明确报错提示开启开关。
+- **数据与回执**：`%APPDATA%\离线白板\agent\current.json|png|svg`、`boards-index.json`、`boards/<id>.*`、`app-heartbeat.json`、`mcp-revision.json`、`commands/*.json`、`results/*.json`；软件未运行或开关未开时写入会明确报错。
 
-## Agent 友好画布(DSH MCP)
-
-> **AI 协作是可选开关，默认关闭**：在白板面板「▦ 我的白板」底部点击 `AI 协作：关` 切到 `开` 后，才启用画布导出/心跳/agent 读写；关闭时渲染层不导出、不轮询命令、主进程不写心跳——纯白板零额外后台开销。
-
-桌面软件会把当前白板自动导出成 agent 可读的信息(画布静默约 1.5 秒后写盘,纯本地、不联网):
-
-- `%APPDATA%\离线白板\agent\current.json` — 结构化画布:形状类型、页面坐标包围盒、文字(便签/文本/图形标签/箭头标签)、连线绑定关系、笔迹简化路径、区域聚类、选中形状 id、视口与摘要
-- `current.png` / `current.svg` — 当前画布渲染图(最大边长 1600px,适合视觉模型)
-- `boards-index.json` 与 `boards/<id>.json|png|svg` — 多白板索引与副本
-
-### DSH MCP 服务
-
-`agent/whiteboard-mcp.mjs` 是一个零依赖 stdio MCP server,只暴露**一个工具** `whiteboard_canvas`,读写都靠它:
-
-**读**:`action` 省略或 `"read"`
-
-| 参数 | 默认 | 作用 |
-|---|---|---|
-| `mode` | `"full"` | `"full"` 完整结构化 JSON;`"summary"` 仅白板名/文字清单/区域/视口/选中 |
-| `include_ink` | `true` | 是否包含每笔的简化路径;`false` 可减小输出 |
-| `include_connections` | `true` | 是否包含箭头连线绑定 |
-| `include_image` | `false` | 设 `true` 时同一结果附带当前画布 PNG 渲染图 + 路径 |
-
-**写**:`action:"write"` + `items` 数组,把内容写到用户当前画布(用户与 AI 共用同一画布;AI 写入是带 `meta.dshAgent` 的普通形状,可被用户编辑/移动/删除,Ctrl+Z 可一步撤销;用户正在落笔时会等落笔间隙再执行):
-
-| `op` | 字段 |
-|---|---|
-| `note` | `text, x, y, color?, size?` |
-| `text` | `text, x, y, color?, size?` |
-| `shape` | `shape, x, y, w, h, text?, color?, fill?, size?` |
-| `arrow` | `x1,y1,x2,y2`(或 `from`/`to`),`text?, color?` |
-| `stroke` | `points, color?, size?, strokeScale?` — 任意自由笔迹/矢量绘制，points 支持每点压感 `[x,y,p]`/`{x,y,p}`，高精度绘制用 |
-| `update` | `id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?` — 修改/移动已有形状（不改归属标记） |
-| `brush_text` | `text, x, y, fontSize?, fontFamily?, color?, size?, strokeScale?` — 用真实 freehand 画笔笔迹写书法/文字（字体骨架化并按粗细赋压感，多笔 draw，不是图片） |
-| `art_text` | `text, x, y, fontSize?, fontFamily?, color?` — 渲染为透明 PNG 图片形状（一般用 `brush_text` 更自然） |
-| `delete` | `ids:[...]` |
-| `clear_agent` | 删除所有 AI 写入的形状(不动用户自己的笔迹) |
-
-写入命令走 `agent/commands/*.json` 队列 → 渲染层轮询执行 → `agent/results/*.json` 回执;主进程每 2 秒写 `agent/app-heartbeat.json`,软件未运行时写入工具直接报错。
-
-在 DSH 中安装 `dsh-bundle-whiteboard/`(当前主机已安装到 profile)后,新会话即可直接让 agent“看看我白板上画了什么”“在草图旁加便签标注”。也可以把 `agent/dsh-skill/SKILL.md` 复制到 `$DSH_HOME/skills/offline-whiteboard/SKILL.md` 作为使用说明与兜底读取路径。MCP server 无导出文件时会返回明确提示;数据年龄由返回的 `_mcp.dataAgeMs` 给出。
+DSH 侧用 `dsh-bundle-whiteboard/`（`@local/offline-whiteboard-mcp`，serverName `whiteboard`）挂载 MCP，skill 见 `agent/dsh-skill/SKILL.md`（另安装到 `F:\DSH\数据\skills\offline-whiteboard\SKILL.md`，保持同步）。面向用户的分步安装、典型用法（批注 / 归类便签 / 从草图提炼大纲 / 补图例标题 / 整理乱标注）与排错见 [docs/AI与DSH集成.md](docs/AI与DSH集成.md)；插件集成的最终配置以 `dsh-bundle-whiteboard/` 与当前版本为准。
 
 ## 从源码构建
 
@@ -102,17 +74,17 @@ pnpm install
 pnpm build
 ```
 
-产物为 `dist/index.html` 单文件,包含全部引擎与字体。
+`pnpm build` 依次执行 `scripts/patch-tldraw.mjs`（优化 streamline / tick）→ `vite build`（产出 `dist/index.html` 单文件，约 1.9MB）→ `scripts/sync-software.mjs`（同步到本机 `software/离线白板/resources/app`，目录不存在则跳过）。平台现状：Windows x64 优先；macOS/Linux 需另行构建并适配驱动手势。
 
-## 许可证
+## 许可证与合规
 
-本项目代码以 [MIT](LICENSE) 许可发布。
-
-内嵌的 **tldraw SDK 3.15.6** 遵循 tldraw 自己的许可（tldraw license，非 MIT）。3.x 版本的默认条款允许在**保留 “Made with tldraw” 水印**的前提下用于商业和非商业项目，**不得移除或隐藏水印**；界面右下角的水印是许可要求，不是可关闭的 UI。tldraw SDK 4.0 起要求许可证密钥（license key），本项目**没有**升级到 4.x；若将来升级或想去除水印，需先向 tldraw 取得相应授权。详见 [NOTICE.md](NOTICE.md)。
-
-其余第三方组件（Electron / Chromium、React、Vite 等）为 MIT/BSD 类许可，发布时请保留各自的许可与版权声明。
+- 本项目代码以 [MIT](LICENSE) 发布。
+- 内嵌 **tldraw SDK 3.15.6** 遵循 tldraw 自己的许可（**非 MIT**）。3.x 默认条款允许在**保留 “Made with tldraw” 水印**的前提下商用与非商用；**不得移除、隐藏或绕过水印**（右下角水印是许可要求，不是可关闭的 UI）。tldraw 4.x 起需 license key，本项目未升级；如需去水印或升级，请先取得相应授权。
+- `brush_text` / `art_text` 使用用户 Windows 系统已安装字体，**不打包、不再分发字体文件**。
+- 宣发短片使用「大肥鱼」IndexTTS2 音色（数据集 CC-BY-NC-4.0），**仅限非商业发布**；示例内容与画面不得使用第三方动漫角色、壁纸或商业音乐。完整清单见 [NOTICE.md](NOTICE.md)。
 
 ## 致谢
 
-- [tldraw](https://github.com/tldraw/tldraw) — 无限画布引擎
+- [tldraw](https://github.com/tldraw/tldraw) — 无限画布引擎（保留 “Made with tldraw” 水印）
 - [perfect-freehand](https://github.com/steveruizok/perfect-freehand) — 压感笔迹算法
+- Electron / Chromium、React、Vite 等开源组件（许可声明随绿色版保留）

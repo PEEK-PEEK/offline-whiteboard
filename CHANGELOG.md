@@ -2,6 +2,13 @@
 
 ## v1.2.0（2026-01-01）
 
+### 发布前收尾（v1.2.0）
+- **整笔擦除所见即所得修复**：命中判定 margin 加入该笔迹墨迹半宽（覆盖 dash draw 压感笔、solid、不同 size/scale），圆环压住墨迹边缘即变灰提示，不再漏选；拖动中灰显、松手删除、一步撤销不变。新增 `verify-whole-eraser.mjs` **26/26**（边缘命中/单击/不误选/撤销/清理）。
+- **擦除性能**：橡皮手势级缓存（手势开始一次缓存 shapes、页面 AABB、锁定状态、transform 等，pointermove 不再逐形状重查 `getCurrentPageShapes/getShapePageBounds`）；60 条临时笔迹 × 60 次 pointermove 的 `applySegment` 平均耗时 **0.447ms → 0.183ms**，整笔模式 **0.410ms → 0.203ms**。`verify-eraser.mjs` 仍 **41/41**。
+- **AI/DSH 插件级集成 v1.1.0**：bundle 规范化（exports、中英 description/详情、reconnect）；MCP 增加内容指纹 `revision`、递增 `_mcp.revision` 与 `_mcp.changesSinceLastRead`（added/changed/deletedShapeIds）；AI 关闭时写回报错明确提示开启「AI 协作」；`verify-ai-plugin.mjs` 协议级 **36/36**、活体临时白板 **30/30**；SKILL 同步。
+- **宣发短片升级**：暖纸+石墨+钴蓝编辑风、章节编号/页脚/产品 UI mockup/压感笔迹与橡皮扫过/便签虚线网络/镜头运动/暗色收尾；大肥鱼旁白做温和清理（80Hz 高通、轻量 afftdn、8kHz -2dB、deesser、轻压缩、+1.4dB 回补，原 WAV 备份在 assets/narration-orig）；51.3s / 1080p / -14 LUFS / 旁白可懂度 100% / verify 0 warning。
+- **文档**：README 重写、使用说明书对齐、新增 `docs/AI与DSH集成.md` 与 `docs/发布清单.md`（GitHub Release 物料 + B 站投稿文案）；内嵌帮助面板更新。
+
 ### 用户端
 - **非破坏性局部橡皮**（`src/partialEraser.tsx`）：只擦掉橡皮划过的墨迹，原始笔画数据（采样点/压感/线宽）完整保留；被擦区域以 SVG `<mask>` 记录在 `shape.meta.dshMasks`，渲染、导出 PNG/SVG、备份、复制粘贴、移动/旋转/缩放均自动生效。一次拖动 = 一步撤销，撤销只移除遮罩。
   - 便签/文字/图形/箭头/图片等非笔迹对象保持整块擦除，同样一步撤销。

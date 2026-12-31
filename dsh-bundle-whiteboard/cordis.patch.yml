@@ -9,3 +9,4 @@
           - 'F:\DSH\工作区\工程区\offline-whiteboard\software\离线白板\resources\app\agent\whiteboard-mcp.mjs'
         toolCallTimeoutMs: 30000
         failOnStartupError: false
+        reconnect: { enabled: true, initialDelayMs: 1000, maxDelayMs: 30000, maxAttempts: 5 }
