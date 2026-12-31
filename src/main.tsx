@@ -371,6 +371,14 @@ function App() {
     ;(globalThis as Record<string, unknown>).__editor = editor
     editorRef.current = editor
     applyBg(editor, bgRef.current)
+    // 清理历史遗留的遮盖线(meta.dshMask 标记的背景色遮盖线)
+    try {
+      for (const sh of editor.getCurrentPageShapes()) {
+        if ((sh.meta as Record<string, unknown> | undefined)?.dshMask) {
+          editor.deleteShape(sh.id)
+        }
+      }
+    } catch {}
     const cleanups = [
       setupWheelZoom(editor),
       setupMiddlePan(editor),
