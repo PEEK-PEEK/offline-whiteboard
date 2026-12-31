@@ -447,6 +447,24 @@ function setupEraserCursor(editor: Editor): () => void {
   }
 }
 
+// tldraw 在检测到数位笔后会自动打开 isPenMode(用于防手掌误触), 但之后它会丢弃所有鼠标指针事件,
+// 表现为“数位笔能画, 鼠标左键完全没反应, 只有自定义中键平移可用”。
+// 在捕获阶段先于 tldraw 的处理: 只要来的是鼠标就退出 pen mode, 同一事件即可正常交给工具处理。
+function setupPenModeRelease(editor: Editor): () => void {
+  const release = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse') return
+    try {
+      if (editor.getInstanceState().isPenMode) editor.updateInstanceState({ isPenMode: false })
+    } catch {}
+  }
+  window.addEventListener('pointerdown', release, true)
+  window.addEventListener('pointermove', release, true)
+  return () => {
+    window.removeEventListener('pointerdown', release, true)
+    window.removeEventListener('pointermove', release, true)
+  }
+}
+
 /* ================= 应用组件 ================= */
 function App() {
   const [boards, setBoards] = useState<Board[]>(loadBoards)
@@ -567,6 +585,7 @@ function App() {
       setupPenButtons(editor),
       setupDots(editor),
       setupEraserCursor(editor),
+      setupPenModeRelease(editor),
       () => { clearTimeout(compactTimer1); clearTimeout(compactTimer2) },
       () => clearInterval(maskCleanupTimer),
     ]
@@ -869,6 +888,30 @@ function App() {
       {panelOpen && (
         <div className="dsh-panel" data-testid="dsh-board-panel">
           <div className="dsh-panel-title">白板</div>
+          {editorRef.current && (() => {
+            // 画布体检: 用久了有没有膨胀(形状数/局部擦除遮罩点数), 超过 800 个形状时建议拆新板
+            let total = 0
+            let masked = 0
+            let maskPts = 0
+            try {
+              const shapes = editorRef.current.getCurrentPageShapes()
+              total = shapes.length
+              for (const s of shapes) {
+                const ms = (s.meta as { dshMasks?: { pts?: number[] }[] } | undefined)?.dshMasks
+                if (Array.isArray(ms) && ms.length) {
+                  masked++
+                  for (const m of ms) maskPts += (m.pts?.length || 0) / 2
+                }
+              }
+            } catch {}
+            const heavy = total > 800
+            return (
+              <div className="dsh-backup-status" data-testid="dsh-canvas-health" style={{ marginBottom: 6 }}>
+                画布体检：{total} 个形状 · {masked} 条局部擦除{masked ? ` · ${maskPts} 个遮罩点` : ''}
+                {heavy ? ' · 画布较大，建议新建白板继续（旧板保留）' : ''}
+              </div>
+            )
+          })()}
           {boards.map((b) => (
             <div key={b.id} className={'dsh-board-item' + (b.id === currentId ? ' dsh-current' : '')}>
               {renameId === b.id ? (
