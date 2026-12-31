@@ -7,6 +7,7 @@ import { executeAgentCommand } from './agentWrite'
 import {
   PartialDrawShapeUtil,
   PartialEraserTool,
+  compactAllMasks,
   getEraserScreenRadius,
   getEraserSpeedEnabled,
   setEraserSpeedEnabled,
@@ -527,6 +528,15 @@ function App() {
     ;(globalThis as Record<string, unknown>).__editor = editor
     editorRef.current = editor
     applyBg(editor, bgRef.current)
+    // 启动后压缩历史遗留的膨胀遮罩(数据异步加载, 分两次兜底; 纯视觉等价, 不进撤销历史)
+    const compactNow = () => {
+      try {
+        const r = compactAllMasks(editor)
+        if (r.shapes > 0) console.info(`[eraser] compacted masks: ${r.before} → ${r.after} points in ${r.shapes} shapes`)
+      } catch (err) { console.warn('[eraser] compact failed', err) }
+    }
+    const compactTimer1 = setTimeout(compactNow, 2500)
+    const compactTimer2 = setTimeout(compactNow, 7000)
     // 清理历史遗留的遮盖线(meta.dshMask):tldraw 从 IndexedDB 异步加载,
     // 挂载后前 8 秒轮询检查即可,之后停止,避免长期后台扫描
     let maskCleanupTicks = 0
@@ -557,6 +567,7 @@ function App() {
       setupPenButtons(editor),
       setupDots(editor),
       setupEraserCursor(editor),
+      () => { clearTimeout(compactTimer1); clearTimeout(compactTimer2) },
       () => clearInterval(maskCleanupTimer),
     ]
     return () => cleanups.forEach((c) => c())

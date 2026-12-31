@@ -100,6 +100,12 @@ function MaskDefs({ id, masks, region }: { id: string; masks: MaskStroke[]; regi
 
 /** 替换 tldraw 内置 draw 形状工具:有 mask 时给笔迹包一层 SVG mask;无 mask 时完全走原渲染 */
 export class PartialDrawShapeUtil extends DrawShapeUtil {
+  /** 带遮罩的笔迹不画 hover/选中提示线(它按未遮罩的原笔迹绘制,会显示已擦除部分的蓝色影子) */
+  override indicator(shape: TLDrawShape) {
+    if (getMasks(shape).length) return null
+    return super.indicator(shape)
+  }
+
   /**
    * 遮罩区域策略:
    * - 默认笔迹(dash='draw')渲染的是填充墨迹路径,元素包围盒已包含全部墨迹,用 objectBoundingBox 最快;
@@ -156,6 +162,89 @@ export class PartialDrawShapeUtil extends DrawShapeUtil {
     // 形状缩放时 mask 跟着缩放,保持擦除位置对齐
     return { ...res, meta: { ...shape.meta, [MASK_KEY]: scaled } } as ReturnType<DrawShapeUtil['onResize']>
   }
+}
+
+/**
+ * 等价压缩旧版本遗留的膨胀遮罩(纯视觉等价, 不改变任何画出来的效果):
+ * 旧逻辑在橡皮碰过某条笔迹后,把手势的整条剩余轨迹都写进它的 mask; 很多点远在笔迹之外,
+ * 对画面毫无影响却会在每次缩放/写字重绘时被重新解析成 SVG path, 拖慢到 20~30fps。
+ * 这里对每条 mask 折线只保留「进入笔迹局部包围盒(按该段橡皮宽度外扩)」附近的点,
+ * 远处的点直接丢弃; 折线离开再进入时自动拆成多条 mask, 效果不变。
+ */
+export function compactAllMasks(editor: {
+  getCurrentPageShapes(): TLDrawShape[]
+  getShape(id: TLShapeId): TLDrawShape | undefined
+  run(fn: () => void, opts?: { history?: 'ignore' | 'record' | 'skip' }): unknown
+  updateShape(shape: never): unknown
+}): { shapes: number; before: number; after: number } {
+  const shapes = editor.getCurrentPageShapes()
+  let before = 0
+  let after = 0
+  const changes: { id: TLShapeId; masks: MaskStroke[] }[] = []
+  for (const shape of shapes) {
+    if (shape.type !== 'draw') continue
+    const masks = getMasks(shape)
+    if (!masks.length) continue
+    const props = shape.props as unknown as {
+      segments?: { points?: { x: number; y: number }[] }[]
+      scale?: number
+    }
+    // 笔迹在形状局部坐标中的包围盒
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (const seg of props.segments || []) {
+      for (const pt of seg.points || []) {
+        if (pt.x < minX) minX = pt.x
+        if (pt.y < minY) minY = pt.y
+        if (pt.x > maxX) maxX = pt.x
+        if (pt.y > maxY) maxY = pt.y
+      }
+    }
+    if (!Number.isFinite(minX)) continue
+    // 墨迹可能超出采样点多少: 保守用 40*scale(覆盖 xl 笔宽与压感)
+    const inkPad = 40 * (props.scale || 1) + 4
+    const out: MaskStroke[] = []
+    let shapeBefore = 0
+    for (const m of masks) {
+      const n = m.pts.length / 2
+      shapeBefore += n
+      const pad = m.w / 2 + inkPad + 2
+      const bx0 = minX - pad, by0 = minY - pad, bx1 = maxX + pad, by1 = maxY + pad
+      const inside: boolean[] = new Array(n)
+      for (let i = 0; i < n; i++) {
+        const x = m.pts[i * 2], y = m.pts[i * 2 + 1]
+        inside[i] = x >= bx0 && x <= bx1 && y >= by0 && y <= by1
+      }
+      // 找出 [enter, leave] 的连续段, 并在两端各带一个外点(保留穿过边界的那一小段)
+      let i = 0
+      while (i < n) {
+        while (i < n && !inside[i]) i++
+        if (i >= n) break
+        const start = Math.max(0, i - 1)
+        let j = i
+        while (j < n && inside[j]) j++
+        const end = Math.min(n - 1, j)
+        const pts: number[] = []
+        for (let k = start; k <= end; k++) pts.push(m.pts[k * 2], m.pts[k * 2 + 1])
+        if (pts.length >= 4) out.push({ w: m.w, pts })
+        i = j
+      }
+    }
+    before += shapeBefore
+    after += out.reduce((s, m) => s + m.pts.length / 2, 0)
+    if (out.length !== masks.length || out.some((m, idx) => m.pts.length !== masks[idx].pts.length)) {
+      changes.push({ id: shape.id, masks: out })
+    }
+  }
+  if (changes.length) {
+    editor.run(() => {
+      for (const ch of changes) {
+        const cur = editor.getShape(ch.id)
+        if (!cur) continue
+        editor.updateShape({ id: ch.id, type: 'draw', meta: { ...(cur.meta || {}), [MASK_KEY]: ch.masks } } as never)
+      }
+    }, { history: 'ignore' })
+  }
+  return { shapes: changes.length, before, after }
 }
 
 type MaskEntry = { w: number; pts: number[] }
