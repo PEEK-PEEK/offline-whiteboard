@@ -4,6 +4,7 @@
 // - 自定义 draw 形状工具在渲染/导出时用 SVG <mask> 隐藏被覆盖的区域
 // - 撤销 = 移除 mask 更新;笔迹原样恢复,未被擦到的区域像素级不变
 import { cloneElement, type ReactElement, type ReactNode } from 'react'
+import { useSyncExternalStore } from 'react'
 import {
   DrawShapeUtil,
   StateNode,
@@ -13,6 +14,7 @@ import {
   type TLResizeInfo,
   type TLShapeId,
 } from 'tldraw'
+import { isCanvasShapeHidden } from './inkCanvas'
 
 export type MaskStroke = { w: number; pts: number[] }
 
@@ -26,6 +28,21 @@ const EMPTY_MASKS: MaskStroke[] = []
 export const ERASER_SCREEN_RADIUS = 13
 // mask 内容白底的覆盖范围(形状局部坐标);足够覆盖任意笔迹,未覆盖处按 SVG 规则不绘制
 const MASK_REGION = 50000
+const INK_CANVAS_CHANGE = 'dsh-ink-canvas-change'
+
+/** Canvas/SVG 切换时让所有 draw DOM 组件重新渲染 (切换无需刷新页面) */
+function useCanvasMode(): boolean {
+  return useSyncExternalStore(
+    (onChange) => {
+      window.addEventListener(INK_CANVAS_CHANGE, onChange)
+      return () => window.removeEventListener(INK_CANVAS_CHANGE, onChange)
+    },
+    () => {
+      try { return localStorage.getItem('dsh-ink-canvas-v1') === '1' } catch { return false }
+    },
+    () => false,
+  )
+}
 // objectBoundingBox 区域:相对形状自身包围盒外扩 30%,只光栅化形状附近的小块区域
 // (实测 80 条带遮罩笔迹连续平移: 固定 10 万像素区域 ~76fps → objectBoundingBox ~138fps)
 const BBOX_MASK = { maskUnits: 'objectBoundingBox', x: -0.3, y: -0.3, width: 1.6, height: 1.6 } as const
@@ -209,6 +226,9 @@ export class PartialDrawShapeUtil extends DrawShapeUtil {
   }
 
   override component(shape: TLDrawShape) {
+    // Canvas 模式接管受支持的 draw 形状:不渲染 DOM/SVG 笔迹与 mask,避免双层绘制
+    const canvasMode = useCanvasMode()
+    if (canvasMode && isCanvasShapeHidden(shape)) return null
     const base = super.component(shape) as ReactElement<{ children?: ReactNode }>
     const masks = getMasks(shape)
     if (!masks.length) return base

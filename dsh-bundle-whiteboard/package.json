@@ -1,9 +1,9 @@
 {
   "name": "@local/offline-whiteboard-mcp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Offline Whiteboard canvas MCP (stdio): read the current canvas and write notes, shapes, arrows and ink; requires the app's AI collaboration toggle.",
+  "description": "Offline Whiteboard canvas MCP (stdio): single tool whiteboard_canvas (read/summary/outline + write), 4 Chinese workflow prompts with trimmed canvas context, and read-only resources (current summary/json/image, boards index, board/{id}); requires the app's AI collaboration toggle.",
   "exports": {
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",

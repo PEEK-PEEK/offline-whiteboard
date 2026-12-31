@@ -28,7 +28,7 @@
 1. 点左上「▦ 我的白板」打开白板面板。
 2. 拉到底部，点 `AI 协作：关` → 变成 `AI 协作：开`。
 3. 等约 1.5~2 秒：软件开始每 2 秒写 `app-heartbeat.json`，画布静默 1.5 秒后导出 `current.json` / `current.png` / `current.svg`。
-4. **新开一个 DSH 会话**，让 MCP 工具 `mcp__whiteboard__whiteboard_canvas` 挂载到当前会话（老会话可能看不到新加的 MCP 工具）。
+4. **新开一个 DSH 会话**，让 MCP 工具 `mcp__whiteboard__whiteboard_canvas` 挂载到当前会话（老会话可能看不到新加的 MCP 工具）。升级到 v1.2.0（新增 prompts / resources / `mode:"outline"`）后，若当前会话的 MCP 子进程仍是旧版，**需重启 DSH 或新开会话**才会重新加载 `whiteboard-mcp.mjs`。
 
 ### 1.4 验证成功
 
@@ -44,7 +44,7 @@ Agent 使用手册在 `agent/dsh-skill/SKILL.md`，已同步安装到 `$DSH_HOME
 
 | 参数 | 默认 | 作用 |
 |---|---|---|
-| `mode` | `"full"` | `"full"` 完整结构；`"summary"` 仅白板名、文字清单、区域聚类、视口、选中与 `_mcp` |
+| `mode` | `"full"` | `"full"` 完整结构；`"summary"` 仅白板名、文字清单、区域聚类、视口、选中与 `_mcp`；`"outline"` 只读确定性 Markdown 大纲（按 y 行分组、行内 x 排序，返回 `{outline, shapeCount, textCount}`） |
 | `include_ink` | `true` | `false` 去掉笔迹简化路径，减小输出 |
 | `include_connections` | `true` | `false` 去掉连线绑定 |
 | `include_image` | `false` | `true` 附当前画布 PNG（视觉模型用） |
@@ -71,6 +71,41 @@ Agent 使用手册在 `agent/dsh-skill/SKILL.md`，已同步安装到 `$DSH_HOME
 - 坐标是页面坐标（x 向右、y 向下，单位像素）；`bounds` 是 `{x,y,w,h}`。
 - 每次 `action:"write"` 合并为**一步 Ctrl+Z 撤销**；用户正在落笔时自动顺延到落笔间隙。
 - 写回只作用于**当前活跃白板**；命令走 `commands/*.json` → 渲染层执行 → `results/*.json` 回执，默认最多等 15 秒（`timeout_ms` 2s~60s）。
+
+### 2.1 收尾大纲模式 `mode:"outline"`（只读）
+
+```json
+{ "action": "read", "mode": "outline" }
+```
+
+从 `current.json` 提取所有带文字的形状（便签/文字/图形标签/箭头标签），按空间位置分组（y 行分组、行内 x 排序）生成确定性 Markdown 大纲，返回 `{ outline, shapeCount, textCount, inkCount, rowCount, board, revision, _mcp }`。条目带形状 `id` 与页面坐标，便于后续 `update` 引用；`textCount:0` 时明确提示没有带文字的形状，建议改用 `include_image:true` 读图，不要编造手绘内容。
+
+### 2.2 MCP prompts 与 resources（v1.2.0 起）
+
+MCP `initialize` 声明 `tools` / `prompts` / `resources` 能力；`tools/list` **仍只暴露 `whiteboard_canvas` 一个工具**。
+
+**4 个中文工作流 prompts**（自动附当前画布精简上下文：文字/便签、选中 id、区域数、视口、`_mcp` 数据年龄；不携带大体积 `ink` 路径。可选参数 `focus`、`max_items`）：
+
+| prompt | 用途 |
+|---|---|
+| `whiteboard_review` | 「帮我检查/挑毛病」：指出遗漏、风险、矛盾与下一步；默认只读 |
+| `whiteboard_organize` | 「整理成结构」：便签/文字聚类，给出分组标题、关系与建议新布局；说明先读后写、只新增/`update`、不删用户内容 |
+| `whiteboard_outline` | 「收尾成大纲」：优先 `mode:"outline"`，整理成 Markdown 大纲 / 待办 / 决策清单 |
+| `whiteboard_continue` | 「接着想」：提出 3 个新方向/待验证问题，建议用少量便签/箭头一次批次写回 |
+
+每个 prompt 的 `messages` 含可执行步骤与工具调用建议，并提醒保持精简、一次批次、可撤销、不删除用户内容；软件未运行或 AI 协作未开时会明确注明上下文不可用并提示开启开关，不会伪造内容。
+
+**只读 resources**（DSH 中可通过 @ 提及或作为上下文；每次读取最新导出文件，带 `_mcp` 数据年龄/来源/错误提示，**不会推进 `_mcp.revision`**）：
+
+| URI | 内容 |
+|---|---|
+| `whiteboard://current/summary` | 当前画布精简摘要（文字清单/区域/视口/选中/`_mcp`） |
+| `whiteboard://current/json` | 当前画布结构化 JSON（过大时裁剪笔迹采样点与部分数组，标注 `trimmed`） |
+| `whiteboard://current/image` | 当前 PNG 渲染图（≤4MB 时返回 `image/png` base64 + `_mcp` 数据年龄文本；缺失/过大明确报错） |
+| `whiteboard://boards/index` | 白板列表 `boards-index.json` |
+| `whiteboard://board/{id}` | 资源模板：读取 `boards/<id>.json` 只读副本（id 来自白板列表，防路径穿越；写回仍只作用于当前活跃白板） |
+
+软件未运行、AI 协作关闭、文件缺失或 id 非法时，resources/read 返回明确中文 JSON-RPC 错误。`_mcp.dataAgeMs > 30000` 视为可能过时，先重读。
 
 ---
 
@@ -108,7 +143,7 @@ Agent 使用手册在 `agent/dsh-skill/SKILL.md`，已同步安装到 `$DSH_HOME
 
 | 现象 | 原因与处理 |
 |---|---|
-| DSH 里没有 `whiteboard_canvas` 工具 | 确认插件「离线白板画布」已启用，然后**新开会话**；MCP 进程可能需要重启（重启 DSH 即可，无需重装） |
+| DSH 里没有 `whiteboard_canvas` 工具 / prompts / resources | 确认插件「离线白板画布」(`@local/offline-whiteboard-mcp` v1.2.0) 已启用，然后**新开会话**；MCP 子进程在 DSH 启动时加载，升级后需**重启 DSH**（无需重装） |
 | `未找到画布导出文件` | 软件没开，或刚打开/刚开开关还没导出；打开软件并开启「AI 协作」后等 2 秒 |
 | `无法写入：...「AI 协作」开关未开启` | 到「▦ 我的白板」底部把 `AI 协作：关` 点成 `开`；关闭时无心跳、无轮询 |
 | 心跳过期 / 软件未响应 | `app-heartbeat.json` 超过 15 秒未更新（软件卡住/最小化无响应/开关被关）；恢复软件与开关后再试 |
@@ -123,5 +158,6 @@ Agent 使用手册在 `agent/dsh-skill/SKILL.md`，已同步安装到 `$DSH_HOME
 
 - 默认关闭，开关持久化在 `localStorage['dsh-agent-enabled-v1']`（`'1'`=开，`'0'`=关）。
 - AI 写入的是普通形状（带 `meta.dshAgent`），用户可任意编辑、移动、删除；`update` 不会把用户形状改标成 AI 形状。
-- 不写其他白板、不访问网络、不自动删除用户内容；涉及 `delete` / `clear_agent` 时应先向用户确认。
-- 自动化回归测试脚本见 `verify-ai-plugin.mjs`（运行前提与隔离方式写在脚本头部，测试只使用临时白板/临时目录，不触碰用户真实画布）。
+- 不写其他白板、不访问网络、不自动删除用户内容；涉及 `delete` / `clear_agent` 时应先向用户确认。`clear_agent` 会清掉**所有** `meta.dshAgent` 形状（含之前轮次），用前先确认。
+- prompts / resources / `mode:"outline"` 均为本机只读，不把画布内容上传网络；读取 `whiteboard://board/{id}` 副本只作参考，不能写回非活跃白板。
+- 自动化回归测试脚本见 `verify-ai-plugin.mjs`：默认隔离协议级模式输出 84/84（不依赖活实例、不触碰用户画布）；`--live` 为活体临时白板端到端模式，需先确认 9223 未与其他代理冲突，测试后自动恢复 AI 关与白板列表、清理临时白板。

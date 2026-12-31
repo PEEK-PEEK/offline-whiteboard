@@ -1,6 +1,6 @@
 ---
 name: offline-whiteboard
-description: "读取或写入本机「离线白板」桌面软件的当前画布。当用户提到白板/画布/我画的图/草图/我做的游戏 UI/界面布局/便签/白板内容，或要求基于白板内容分析、总结、复述、加标注、贴便签、画箭头、写书法/文字、清理 AI 标注时使用。通过单工具 whiteboard_canvas 读写画布（结构化形状/文本/坐标/连线 + 渲染图；写回支持便签/文字/图形/箭头/真实画笔笔迹/删除）。"
+description: "读取或写入本机「离线白板」桌面软件的当前画布。当用户提到白板/画布/我画的图/草图/我做的游戏 UI/界面布局/便签/白板内容，或要求基于白板内容分析、总结、复述、加标注、贴便签、画箭头、写书法/文字、清理 AI 标注、挑毛病/整理成结构/收尾成大纲/接着想时使用。通过单工具 whiteboard_canvas 读写画布（结构化形状/文本/坐标/连线 + 渲染图 + 只读 outline 大纲；写回支持便签/文字/图形/箭头/真实画笔笔迹/删除），并提供 4 个中文工作流 prompts 与只读 resources。"
 ---
 
 # 离线白板（offline-whiteboard）· Agent 使用手册
@@ -26,10 +26,18 @@ MCP server：`whiteboard`；工具名：`whiteboard_canvas`。所有读取与写
 
 | 参数 | 默认 | 作用 |
 |---|---|---|
-| `mode` | `"full"` | `"full"` 完整结构化画布；`"summary"` 只返回白板名、形状计数、文字清单、区域聚类、视口、选中 id |
+| `mode` | `"full"` | `"full"` 完整结构化画布；`"summary"` 只返回白板名、形状计数、文字清单、区域聚类、视口、选中 id；`"outline"` 只读生成确定性 Markdown 大纲（按 y 行分组、行内 x 排序，返回 `{outline, shapeCount, textCount, inkCount, rowCount}`） |
 | `include_ink` | `true` | full 模式下是否包含每条手绘笔迹的简化路径 `sampledPoints`；设 `false` 可减小输出体积 |
 | `include_connections` | `true` | 是否包含箭头/连线绑定关系 |
 | `include_image` | `false` | 设 `true` 时同一结果里附带当前画布 PNG 渲染图（image 内容块 + 本地路径） |
+
+`mode:"outline"` 示例：
+
+```json
+{ "action": "read", "mode": "outline" }
+```
+
+返回的 `outline` 是 Markdown 文本，条目带形状 `id` 与页面坐标，便于后续 `update` 引用；`textCount:0` 时明确提示没有带文字的形状，此时改用 `include_image:true` 读图、不要编造手绘内容。
 
 **变更感知字段（`mode:"full"` 与 `"summary"` 都有）**
 
@@ -79,6 +87,35 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 - `action:"write"` 返回 JSON：`ok`、`createdShapeIds`、`updatedShapeIds`、`deletedShapeIds`、`errors?`、`message`、`_note`。
 - 写入失败（软件未运行 / AI 协作未开启 / 心跳过期 / 超时 / 非法操作）会返回 `isError:true` 和中文错误信息。心跳文件是 `app-heartbeat.json`，只有开关开启时主进程每 2 秒写一次，超过 15 秒即拒绝写入。
 - **超时后不要立即重试**：先 `action:"read"` 看画布上是否已出现你要写的内容；确认没有再用新的写入重试，避免重复。
+
+### 1.4 MCP prompts 与 resources（v1.2.0 起）
+
+除工具外，MCP 还暴露中文工作流 prompts 与只读 resources；它们都从本机当前导出读取，**不联网、不改动用户内容、也不会推进 `_mcp.revision`**。当前 DSH 会话若仍加载旧版 MCP 进程，需**重启 DSH 或新开会话**才能看到 prompts/resources 与 `mode:"outline"`。
+
+**Prompts（4 个，自动附精简画布上下文：文字/便签、选中 id、区域数、视口与 `_mcp` 数据年龄；不携带大体积 `ink` 路径）**
+
+| prompt | 适用场景 | 可选参数 |
+|---|---|---|
+| `whiteboard_review` | 帮我检查/挑毛病：指出遗漏、风险、矛盾与下一步 | `focus`, `max_items` |
+| `whiteboard_organize` | 把便签/文字聚类，给出分组标题、关系与新布局建议 | `focus`, `max_items` |
+| `whiteboard_outline` | 收尾成 Markdown 大纲 / 待办 / 决策清单（优先 `mode:"outline"`） | `focus`, `max_items` |
+| `whiteboard_continue` | 接着想：提出 3 个新方向与待验证问题，建议少量便签/箭头写回 | `focus`, `max_items` |
+
+- `focus`：按关键词过滤附带的文字条目；`max_items`：最多带多少条带文字形状（默认 24，上限 80）。
+- 软件未运行或 AI 协作未开时，prompt 仍返回工作流步骤，但上下文会注明「未找到画布导出文件」并提醒开启开关；不会伪造画布内容。
+
+**Resources（只读，DSH 中可作为 @ 上下文引用）**
+
+| URI | 内容 |
+|---|---|
+| `whiteboard://current/summary` | 当前画布精简摘要（文字清单/区域/视口/选中/`_mcp`） |
+| `whiteboard://current/json` | 当前画布结构化 JSON（过大时裁剪笔迹采样点并标注 trimmed） |
+| `whiteboard://current/image` | 当前 PNG 渲染图（≤4MB，base64；附 `_mcp` 数据年龄文本；过大或缺失时明确报错） |
+| `whiteboard://boards/index` | 白板列表 `boards-index.json` |
+| `whiteboard://board/{id}` | 模板：读取 `boards/<id>.json` 只读副本（id 来自白板列表，防路径穿越） |
+
+- 每个 resource 结果带 `_mcp`（`source`、`dataAgeMs`、`appAgentDir`、`revision`）；`dataAgeMs > 30000` 视为可能过时，先重读。
+- 资源只反映**当前活跃白板**；要操作其他白板需请用户在软件中切换，写入绝不落到副本上。
 
 ---
 
@@ -237,6 +274,13 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 4. **补图例与标题**：读 `ink`/`shapes` 的颜色与区域 → 在角落补一个图例（颜色小方块 `shape` + `text` 说明）和整体标题，让草图可读、可分享。
 5. **把乱标注整理成结构**：先 `read` 拿所有标注 id 与 `bounds` → 用 `update` 把散落便签排成列/网格、对齐基线，合并重复说明时用 `delete` 只删确认过的 AI 便签；一次 `items` 完成，用户一次 Ctrl+Z 即可回退。
 
+### 3.10 用 prompts / resources 组织一次协作
+
+1. 用户说「帮我挑挑这块白板的毛病」：先取 prompt `whiteboard_review`（必要时带 `focus:"UI 布局"`、`max_items:24`），它已附精简画布上下文；再按其中步骤调用 `whiteboard_canvas` `mode:"summary"`（必要时 `include_image:true`），核对 `_mcp.revision` / `_mcp.changesSinceLastRead`。
+2. 用户说「把便签整理成结构 / 收尾成大纲 / 接着想」：分别取 `whiteboard_organize` / `whiteboard_outline` / `whiteboard_continue`；收尾大纲优先调用 `{ "action": "read", "mode": "outline" }` 得到确定性 Markdown，再按空间/主题整理成大纲 + 待办 + 决策清单。
+3. 需要只读上下文又不想带大体积 JSON：在 DSH 中 @ 引用 `whiteboard://current/summary` 或 `whiteboard://boards/index`；要看指定白板副本用 `whiteboard://board/<id>`（只作参考，写回仍需用户切换到该活跃白板）。
+4. 写回纪律不变：**先读后写、不删用户内容、只新增/`update`、一次 `items` 批次、保持精简、告知 Ctrl+Z 撤销方式**；`clear_agent` 会清掉所有 AI 形状，慎用。
+
 ## 4. 兜底与故障处理
 
 ### 4.1 MCP 工具不可用时的兜底
@@ -261,8 +305,9 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 | 写入返回心跳过期/软件未响应 | `app-heartbeat.json` 超过 15 秒（软件没开/卡住/开关关了）；请用户打开或恢复软件、确认开关为开后重试 |
 | 写入超时（15000ms） | 可能命令已执行但回执丢失；**先 `read` 确认画布上是否已有目标内容**（并看 `_mcp.revision` 是否递增），不要盲目重试；确认没有再决定是否重试 |
 | 返回 `ok:false` + `errors` | 查看 `errors` 里的 `index`/`error`；检查 op 字段与必填项（如 note/text 需要 text 与 x,y） |
-| 没有 `whiteboard_canvas` 工具 | 新开 DSH 会话；确认插件「离线白板画布」(`@local/offline-whiteboard-mcp`) 已启用；MCP 进程可能需重启 |
+| 没有 `whiteboard_canvas` 工具 / prompts / resources | 新开 DSH 会话；确认插件「离线白板画布」(`@local/offline-whiteboard-mcp` v1.2.0) 已启用；MCP 子进程在 DSH 启动时加载，升级后需**重启 DSH**（或新开会话若进程已更新） |
 | 图片看不到 | 当前模型可能不支持图像输入；使用 JSON 的结构化信息并说明限制，不要编造草图内容 |
+| resource 读取报错（未找到/过大/非法 id） | 以中文错误信息为准：先确认软件与「AI 协作」开关；PNG >4MB 时改用 `whiteboard_canvas` 的 `include_image` 或本地路径；`board/{id}` 只允许白板列表里的 id |
 
 ### 4.3 数据新鲜度
 
@@ -284,7 +329,9 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 - **`brush_text` 局限**：已加入按字形粗细的压感，但仍是骨架化+有限栅格精度，不是原字体逐笔轮廓级还原；不要过度承诺书法级复刻。`art_text` 是图片形状，不是画笔笔迹。
 - **当前写回支持**：新建形状、`update` 修改/移动已有形状、`stroke` 自由笔迹（压感）、`brush_text` 书法笔迹、`delete`、`clear_agent`。
 - **当前写回不支持**：写回其他非活跃白板、自动绑定箭头到形状、直接插入本地图片文件（可用 `art_text` 图片字）；大画布/上千对象性能有限。
-- **变更感知是相对“上次 MCP read”**：若同一 agent 目录被多个会话共用，差异基线是共享的；`_mcp.changesSinceLastRead` 反映自任何一次读取以来的累计变更，而非严格“本会话上次读取”。
+- **变更感知是相对“上次 MCP read”**：若同一 agent 目录被多个会话共用，差异基线是共享的；`_mcp.changesSinceLastRead` 反映自任何一次读取以来的累计变更，而非严格“本会话上次读取”。prompts / resources 为只读，**不会**推进 `_mcp.revision`。
+- **先读后写 / 不删用户内容 / 超时不盲目重试**：每次协作前先读，写入只新增或 `update`；超时先 `read` 核对画布是否已经出现目标内容再决定是否重试；`clear_agent` 会清掉所有 AI 形状（含之前轮次），用前先确认。
+- **默认关闭 / 其他白板需用户切换**：AI 协作默认关；prompt/resource/工具都只针对当前活跃白板，读取 `boards/<id>.json` 副本仅作参考，要写回请先请用户在软件中切换白板。
 
 ---
 
@@ -294,7 +341,15 @@ AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshA
 # 读（默认 full 结构化 + 可选图）
 whiteboard_canvas { action:"read", include_image:true }
 whiteboard_canvas { action:"read", mode:"summary" }
+whiteboard_canvas { action:"read", mode:"outline" }
 whiteboard_canvas { action:"read", include_ink:false, include_connections:false }
+
+# MCP prompts（带精简画布上下文，可选 focus / max_items）
+prompts/get: whiteboard_review | whiteboard_organize | whiteboard_outline | whiteboard_continue
+
+# MCP resources（只读，带 _mcp 数据年龄）
+whiteboard://current/summary | whiteboard://current/json | whiteboard://current/image
+whiteboard://boards/index | whiteboard://board/{id}
 
 # 写（一次调用 = 一次可撤销操作）
 whiteboard_canvas { action:"write", items:[

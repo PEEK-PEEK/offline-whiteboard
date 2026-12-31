@@ -5,6 +5,7 @@ const fs = require('fs')
 
 const BACKUP_DIR = () => path.join(app.getPath('userData'), 'backups')
 const AGENT_DIR = () => path.join(app.getPath('userData'), 'agent')
+const PLUGINS_DIR = () => path.join(app.getPath('userData'), 'plugins')
 const SAFE_ID = (id) => String(id || 'board').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
 
 function ensureBackupDir() {
@@ -18,6 +19,12 @@ function ensureAgentDir() {
   fs.mkdirSync(path.join(dir, 'boards'), { recursive: true })
   fs.mkdirSync(path.join(dir, 'commands'), { recursive: true })
   fs.mkdirSync(path.join(dir, 'results'), { recursive: true })
+  return dir
+}
+
+function ensurePluginsDir() {
+  const dir = PLUGINS_DIR()
+  fs.mkdirSync(dir, { recursive: true })
   return dir
 }
 
@@ -197,6 +204,38 @@ ipcMain.handle('dsh:list-backups', async () => {
 ipcMain.handle('dsh:open-backups', async () => {
   try {
     const dir = ensureBackupDir()
+    await shell.openPath(dir)
+    return { ok: true, dir }
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+})
+
+// 本地插件目录:%APPDATA%\离线白板\plugins\*.js(目录不存在自动建)
+// 返回 { id, file, source },由渲染层在信任前提下执行
+ipcMain.handle('dsh:list-plugins', async () => {
+  try {
+    const dir = ensurePluginsDir()
+    const files = fs.readdirSync(dir)
+      .filter((f) => f.toLowerCase().endsWith('.js') && fs.statSync(path.join(dir, f)).isFile())
+      .sort((a, b) => a.localeCompare(b))
+    const plugins = []
+    for (const file of files) {
+      try {
+        const source = fs.readFileSync(path.join(dir, file), 'utf8')
+        if (source.length > 2 * 1024 * 1024) continue
+        plugins.push({ id: 'local:' + file, file, source })
+      } catch {}
+    }
+    return { ok: true, dir, plugins }
+  } catch (err) {
+    return { ok: false, error: String(err), plugins: [] }
+  }
+})
+
+ipcMain.handle('dsh:open-plugins', async () => {
+  try {
+    const dir = ensurePluginsDir()
     await shell.openPath(dir)
     return { ok: true, dir }
   } catch (err) {

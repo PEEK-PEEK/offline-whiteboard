@@ -11,4 +11,6 @@ contextBridge.exposeInMainWorld('dshDesktop', {
   pollAgentCommands: () => ipcRenderer.invoke('dsh:poll-agent-commands'),
   finishAgentCommand: (id, result) => ipcRenderer.invoke('dsh:finish-agent-command', id, result),
   setAgentEnabled: (enabled) => ipcRenderer.invoke('dsh:set-agent-enabled', enabled),
+  listPlugins: () => ipcRenderer.invoke('dsh:list-plugins'),
+  openPlugins: () => ipcRenderer.invoke('dsh:open-plugins'),
 })

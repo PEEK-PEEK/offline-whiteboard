@@ -7,7 +7,12 @@ import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
 
+const SERVER_VERSION = '1.2.0'
 const APP_NAME = '离线白板'
+const MAX_PROMPT_ITEMS = 80
+const MAX_TEXT_CHARS = 180
+const MAX_RESOURCE_JSON_CHARS = 512 * 1024
+const MAX_IMAGE_RESOURCE_BYTES = 4 * 1024 * 1024
 function defaultAgentDir() {
   if (process.platform === 'win32') {
     const base = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
@@ -30,6 +35,7 @@ let agentDir = defaultAgentDir()
 const currentJson = () => path.join(agentDir, 'current.json')
 const currentPng = () => path.join(agentDir, 'current.png')
 const currentSvg = () => path.join(agentDir, 'current.svg')
+const boardsIndexFile = () => path.join(agentDir, 'boards-index.json')
 const revisionStateFile = () => path.join(agentDir, 'mcp-revision.json')
 
 function stableHash(value) {
@@ -151,15 +157,170 @@ function readCurrent() {
   }
 }
 
+// ---------- 只读文本提取 / 大纲 / 上下文裁剪 ----------
+function extractText(raw) {
+  if (typeof raw === 'string') return raw.trim().replace(/\s*\r?\n\s*/g, ' / ')
+  if (raw && typeof raw === 'object') {
+    // 兼容富文本 doc 形态
+    const parts = []
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return
+      if (typeof node.text === 'string') parts.push(node.text)
+      if (Array.isArray(node.content)) node.content.forEach(walk)
+    }
+    walk(raw.richText || raw)
+    return parts.join(' ').trim().replace(/\s*\r?\n\s*/g, ' / ')
+  }
+  return ''
+}
+
+function cmpStr(a, b) {
+  const x = String(a || ''), y = String(b || '')
+  return x < y ? -1 : x > y ? 1 : 0
+}
+
+// 按 y 行分组(容差 64px)、行内按 x 排序,生成确定性 Markdown 大纲
+function buildOutline(data) {
+  const shapes = Array.isArray(data.shapes) ? data.shapes : []
+  const inkCount = Array.isArray(data.ink) ? data.ink.length : 0
+  const items = []
+  for (const s of shapes) {
+    if (!s || typeof s !== 'object') continue
+    const text = extractText(s.text)
+    if (!text) continue
+    const b = s.bounds || {}
+    items.push({
+      id: String(s.id || ''),
+      type: String(s.type || 'shape'),
+      text: text.length > 300 ? text.slice(0, 300) + '…' : text,
+      x: Math.round(Number(b.x) || 0),
+      y: Math.round(Number(b.y) || 0),
+    })
+  }
+  items.sort((a, b) => a.y - b.y || a.x - b.x || cmpStr(a.id, b.id))
+  const rows = []
+  const ROW_TOLERANCE = 64
+  for (const it of items) {
+    let row = rows.length ? rows[rows.length - 1] : null
+    if (!row || it.y - row.startY > ROW_TOLERANCE) {
+      row = { startY: it.y, items: [] }
+      rows.push(row)
+    }
+    row.items.push(it)
+  }
+  for (const row of rows) row.items.sort((a, b) => a.x - b.x || cmpStr(a.id, b.id))
+  const boardName = data.board?.name || '未命名白板'
+  const lines = [`# ${boardName} · 画布大纲`, '']
+  if (!items.length) {
+    lines.push(
+      `当前画布没有带文字的形状（共 ${shapes.length} 个形状、${inkCount} 条手绘笔迹），无法生成文字大纲。`,
+      '',
+      '建议调用 whiteboard_canvas { action:"read", include_image:true } 用视觉看图，或先给用户内容补上便签/文字标注。',
+    )
+  } else {
+    lines.push(`> 共 ${shapes.length} 个形状、${inkCount} 条手绘笔迹、${items.length} 条带文字内容（按 y 行分组、行内 x 排序）。`, '')
+    rows.forEach((row, i) => {
+      lines.push(`## 第 ${i + 1} 行（y≈${Math.round(row.startY)}）`)
+      for (const it of row.items) {
+        lines.push(`- ${it.text}（${it.type} · ${it.id} · ${it.x},${it.y}）`)
+      }
+      lines.push('')
+    })
+  }
+  return {
+    outline: lines.join('\n').trim(),
+    shapeCount: shapes.length,
+    textCount: items.length,
+    inkCount,
+    rowCount: rows.length,
+  }
+}
+
+// prompts 使用的精简画布上下文:只带文字/便签/选中/区域,绝不携带大体积 ink 路径
+function buildPromptContext(cur, opts = {}) {
+  const focus = String(opts.focus || '').trim().slice(0, 100)
+  const rawLimit = Number(opts.maxItems)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(MAX_PROMPT_ITEMS, Math.floor(rawLimit)) : 24
+  if (!cur.ok) {
+    return { contextAvailable: false, notice: cur.error, focus: focus || null, items: [] }
+  }
+  const data = cur.data
+  const prev = loadRevisionState()
+  const shapes = Array.isArray(data.shapes) ? data.shapes : []
+  const texts = []
+  for (const s of shapes) {
+    if (!s || typeof s !== 'object') continue
+    const text = extractText(s.text)
+    if (!text) continue
+    const b = s.bounds || {}
+    texts.push({
+      id: String(s.id || ''),
+      type: String(s.type || 'shape'),
+      text: text.length > MAX_TEXT_CHARS ? text.slice(0, MAX_TEXT_CHARS) + '…' : text,
+      x: Math.round(Number(b.x) || 0),
+      y: Math.round(Number(b.y) || 0),
+    })
+  }
+  texts.sort((a, b) => a.y - b.y || a.x - b.x || cmpStr(a.id, b.id))
+  const needle = focus.toLowerCase()
+  const filtered = needle
+    ? texts.filter((t) => (t.text + ' ' + t.type + ' ' + t.id).toLowerCase().includes(needle))
+    : texts
+  const items = filtered.slice(0, limit)
+  return {
+    contextAvailable: true,
+    source: '本机导出文件（只读，不联网）',
+    board: data.board || null,
+    revision: typeof data.revision === 'string' ? data.revision : null,
+    mcpRevision: prev?.revision || 0,
+    dataAgeMs: cur.dataAgeMs,
+    exportedAt: data.exportedAt || null,
+    totalShapes: shapes.length,
+    inkCount: Array.isArray(data.ink) ? data.ink.length : 0,
+    textCount: texts.length,
+    shownItems: items.length,
+    truncatedItems: Math.max(0, filtered.length - items.length),
+    selectedShapeIds: Array.isArray(data.selectedShapeIds) ? data.selectedShapeIds.slice(0, 40) : [],
+    regionCount: Array.isArray(data.summary?.regions) ? data.summary.regions.length : 0,
+    visiblePageBounds: data.viewport?.visiblePageBounds || null,
+    focus: needle || null,
+    items,
+    freshnessHint: cur.dataAgeMs > 30000 ? '数据年龄超过 30s，请先重新读取确认画布最新状态' : null,
+  }
+}
+
+function mcpMeta(cur, extra = {}) {
+  const prev = loadRevisionState()
+  return {
+    source: cur.file,
+    dataAgeMs: cur.dataAgeMs,
+    appAgentDir: agentDir,
+    revision: prev?.revision || 0,
+    note: '只读资源，读取不会推进 _mcp.revision',
+    ...extra,
+  }
+}
+
+function readBoardIndex() {
+  const file = boardsIndexFile()
+  if (!fs.existsSync(file)) return { ok: false, error: `未找到白板列表文件: ${file}\n请先打开「离线白板」软件并开启「AI 协作」开关。` }
+  try {
+    const stat = fs.statSync(file)
+    return { ok: true, file, data: JSON.parse(fs.readFileSync(file, 'utf8')), dataAgeMs: Date.now() - stat.mtimeMs }
+  } catch (err) {
+    return { ok: false, error: `读取白板列表失败: ${String(err)}` }
+  }
+}
+
 const TOOLS = [
   {
     name: 'whiteboard_canvas',
-    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；include_image:true 同时返回渲染图（视觉模型用）。\n变更感知：顶层 revision 是画布内容指纹（内容与视口变化才变）；_mcp.revision 是相对上次 read 递增的整数版本；_mcp.changesSinceLastRead 给出 {previousRevision, deletedShapeIds, changedShapeIds, addedShapeIds, unchanged?} —— 即用户在上次读之后删了/改了/新增了哪些形状（首次读标记 bootstrap:true）。同一份导出重复读不会递增 revision。\n当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销；需先在白板面板底部开启「AI 协作」开关，默认关闭）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "stroke": 任意自由笔迹/矢量绘制 {points: [[x,y]|[x,y,pressure]|{x,y,p?}], color?, size?("s"|"m"|"l"|"xl"), strokeScale?(默认1.5)} —— points 为页面坐标，含压力时开启真实压感变粗细；适合高质量手绘/插画/曲线\n- "update": 修改已有形状 {id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?}；不改变归属标记，不删除\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 字体骨架化 + 粗细压感 → 多条 freehand draw 笔迹（不是图片）\n- "art_text": 艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（一般用 brush_text 更自然）\n- "delete": 删除形状 {ids:[...]}\n- "clear_agent": 删除所有之前由 AI 写入的形状（所有 meta.dshAgent 形状，用户自己的笔迹/形状不受影响；谨慎使用）\n坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头、画图或整理版式时调用。',
+    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；mode:"outline" 只按空间位置（y 行分组、行内 x 排序）生成确定性 Markdown 大纲并返回 {outline, shapeCount, textCount}；include_image:true 同时返回渲染图（视觉模型用）。\n变更感知：顶层 revision 是画布内容指纹（内容与视口变化才变）；_mcp.revision 是相对上次 read 递增的整数版本；_mcp.changesSinceLastRead 给出 {previousRevision, deletedShapeIds, changedShapeIds, addedShapeIds, unchanged?} —— 即用户在上次读之后删了/改了/新增了哪些形状（首次读标记 bootstrap:true）。同一份导出重复读不会递增 revision。\n当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销；需先在白板面板底部开启「AI 协作」开关，默认关闭）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "stroke": 任意自由笔迹/矢量绘制 {points: [[x,y]|[x,y,pressure]|{x,y,p?}], color?, size?("s"|"m"|"l"|"xl"), strokeScale?(默认1.5)} —— points 为页面坐标，含压力时开启真实压感变粗细；适合高质量手绘/插画/曲线\n- "update": 修改已有形状 {id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?}；不改变归属标记，不删除\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 字体骨架化 + 粗细压感 → 多条 freehand draw 笔迹（不是图片）\n- "art_text": 艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（一般用 brush_text 更自然）\n- "delete": 删除形状 {ids:[...]}\n- "clear_agent": 删除所有之前由 AI 写入的形状（所有 meta.dshAgent 形状，用户自己的笔迹/形状不受影响；谨慎使用）\n坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头、画图或整理版式时调用。\n另见 MCP prompts（whiteboard_review / whiteboard_organize / whiteboard_outline / whiteboard_continue）与 resources（whiteboard://current/summary 等），可在 DSH 中作为工作流模板与只读上下文使用。',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['read', 'write'], description: 'read(默认):读取画布; write:向画布写入(items 必填)。' },
-        mode: { type: 'string', enum: ['full', 'summary'], description: 'full(默认):完整结构与笔迹; summary:仅白板名/文字清单/区域聚类/视口/选中。' },
+        mode: { type: 'string', enum: ['full', 'summary', 'outline'], description: 'full(默认):完整结构与笔迹; summary:仅白板名/文字清单/区域聚类/视口/选中; outline:确定性 Markdown 大纲，返回 {outline, shapeCount, textCount}。' },
         include_ink: { type: 'boolean', description: 'full 模式下是否包含笔迹简化路径(默认 true)；设 false 可减少输出体积。' },
         include_connections: { type: 'boolean', description: 'full 模式下是否包含箭头连线绑定关系(默认 true)。' },
         include_image: { type: 'boolean', description: '是否同时返回当前画布 PNG 渲染图(默认 false)。需要看图(手绘草图/UI 布局)时设 true。' },
@@ -199,6 +360,237 @@ const TOOLS = [
     },
   },
 ]
+
+// ---------- MCP prompts:中文工作流模板(自动附精简画布上下文) ----------
+const PROMPTS = [
+  {
+    name: 'whiteboard_review',
+    title: '白板挑毛病 / 检查',
+    description: '帮我检查/挑毛病：读当前画布，指出遗漏、风险、矛盾与下一步。默认只读，批注需先读后写、只新增、不删用户内容。',
+    arguments: [
+      { name: 'focus', description: '可选：聚焦的主题或关键词（如「登录流程」「UI 布局」）', required: false },
+      { name: 'max_items', description: '可选：上下文最多带多少条带文字形状（默认 24，上限 80）', required: false },
+    ],
+    steps: [
+      '1. 先调用 mcp__whiteboard__whiteboard_canvas：{ "action": "read", "mode": "summary" }；纯手绘草图需要理解画面时再调用 { "action": "read", "include_image": true }。核对 _mcp.revision 与 _mcp.changesSinceLastRead，避免基于旧快照点评。',
+      '2. 指出：遗漏（缺失环节/要素）、风险（易错/冲突/不可行）、自相矛盾或重复、以及最值得先做的 2~3 个下一步。引用具体文字与大致位置；读不懂的手绘笔迹如实说明，不要编造。',
+      '3. 默认只读。仅当用户明确要求写回批注时，一次 action:"write" 批次只新增 note / text / arrow（不 delete、不 clear_agent，不覆盖用户内容），放留白处，并告知位置与 Ctrl+Z 撤销方式。',
+      '4. 全部数据在本机，不联网、不上传。',
+    ],
+    goal: '帮我检查/挑毛病：读当前画布，指出遗漏、风险、矛盾与下一步。',
+  },
+  {
+    name: 'whiteboard_organize',
+    title: '把画布整理成结构',
+    description: '把便签/文字聚类，给出分组标题、关系和建议的新布局；先读后写、只新增/ update、不删用户内容。',
+    arguments: [
+      { name: 'focus', description: '可选：只整理含该关键词的便签/文字', required: false },
+      { name: 'max_items', description: '可选：上下文最多带多少条带文字形状（默认 24，上限 80）', required: false },
+    ],
+    steps: [
+      '1. 先调用 mcp__whiteboard__whiteboard_canvas：{ "action": "read", "mode": "summary" }（必要时 { "action": "read", "include_image": true, "include_ink": false }），核对 _mcp.revision 与 _mcp.changesSinceLastRead。',
+      '2. 把便签/文字按主题聚类，给出每组标题、组内形状 id 与文字、组间关系，以及建议的新布局（页面坐标）；遵守「先读后写、只新增/update、不删用户内容」。',
+      '3. 用户同意写回后，一次 action:"write" 批次新增 shape(rectangle, fill:"none") 分组框与 text 组标题，必要时用 update 移动/改色；不 delete、不 clear_agent；写完说明改了什么与 Ctrl+Z 撤销。',
+      '4. 全部数据在本机，不联网、不上传。',
+    ],
+    goal: '把便签/文字聚类，给出分组标题、关系和建议的新布局。',
+  },
+  {
+    name: 'whiteboard_outline',
+    title: '收尾成大纲',
+    description: '按空间/主题把画布整理成 Markdown 大纲 / 待办 / 决策清单；优先使用只读 outline 模式。',
+    arguments: [
+      { name: 'focus', description: '可选：聚焦的主题或关键词（仅过滤附加上下文，不影响 outline 全量结果）', required: false },
+      { name: 'max_items', description: '可选：上下文最多带多少条带文字形状（默认 24，上限 80）', required: false },
+    ],
+    steps: [
+      '1. 先调用 mcp__whiteboard__whiteboard_canvas：{ "action": "read", "mode": "outline" }，得到按 y 行分组、行内 x 排序的确定性 Markdown 大纲（outline / shapeCount / textCount）；必要时补 { "action": "read", "mode": "summary" } 看区域与选中项。',
+      '2. 若 textCount 为 0，改用 { "action": "read", "include_image": true } 读图并如实说明手绘内容无法确定性转文字，不要编造。',
+      '3. 按空间/主题整理成 Markdown 大纲 + 待办清单（- [ ]）+ 决策清单，保留可追溯的形状 id，标出含糊或冲突处。',
+      '4. 仅当用户要求写回画布时，一次 action:"write" 批次在留白处新增 text / note；不删用户内容，并告知 Ctrl+Z 撤销方式。',
+    ],
+    goal: '按空间/主题把画布收尾成 Markdown 大纲 / 待办 / 决策清单。',
+  },
+  {
+    name: 'whiteboard_continue',
+    title: '接着想 / 发散下一步',
+    description: '基于当前草稿提出 3 个新方向/待验证问题，建议用少量便签/箭头写回，保持精简、一次批次、可撤销。',
+    arguments: [
+      { name: 'focus', description: '可选：围绕某个主题继续发散', required: false },
+      { name: 'max_items', description: '可选：上下文最多带多少条带文字形状（默认 24，上限 80）', required: false },
+    ],
+    steps: [
+      '1. 先调用 mcp__whiteboard__whiteboard_canvas：{ "action": "read", "mode": "summary" } 或 { "action": "read", "mode": "outline" }，核对 _mcp.revision 与 _mcp.changesSinceLastRead，确认草稿现状。',
+      '2. 提出 3 个新方向（各说明依据与预期收益）和 3 个待验证问题，避免与画布已有条目重复。',
+      '3. 若用户同意写回，只建议 2~5 项少量便签/箭头（note / arrow），一次 action:"write" 批次放在留白处，不删用户内容；告知位置、Ctrl+Z 撤销与 clear_agent（会清所有 AI 形状，慎用）。',
+      '4. 全部数据在本机，不联网、不上传。',
+    ],
+    goal: '基于当前草稿提出 3 个新方向/待验证问题，并建议少量写回。',
+  },
+]
+
+function getPrompt(name, args = {}) {
+  const spec = PROMPTS.find((p) => p.name === name)
+  if (!spec) return null
+  const cur = readCurrent()
+  const ctx = buildPromptContext(cur, args)
+  const focusLine = ctx.focus ? `\n本次聚焦：${ctx.focus}\n` : '\n'
+  const contextNote = ctx.contextAvailable
+    ? `【当前画布上下文（本机只读摘要，已裁剪，未改动）】\n${JSON.stringify(ctx)}`
+    : `【当前画布上下文暂不可用】\n${ctx.notice}\n请提醒用户打开「离线白板」软件并开启「AI 协作」开关（默认关闭），然后先调用 whiteboard_canvas 读取画布。`
+  const text = [
+    `工作流：${spec.title}（${spec.name}）`,
+    `目标：${spec.goal}`,
+    focusLine.trimEnd(),
+    '执行步骤（保持精简、一次批次写回、可撤销、不删除用户内容）：',
+    ...spec.steps,
+    '',
+    contextNote,
+  ].join('\n')
+  return {
+    description: spec.description,
+    messages: [{ role: 'user', content: { type: 'text', text } }],
+  }
+}
+
+// ---------- MCP resources ----------
+const RESOURCES = [
+  { uri: 'whiteboard://current/summary', name: '当前画布摘要', description: '当前活跃白板的精简摘要（白板名、文字清单、区域、视口、选中 id 与 _mcp 数据年龄）；不携带大体积笔迹路径。', mimeType: 'application/json' },
+  { uri: 'whiteboard://current/json', name: '当前画布结构化 JSON', description: '当前活跃白板的完整结构化导出（过大时裁剪笔迹采样点并标注 trimmed）；带 _mcp 数据年龄。', mimeType: 'application/json' },
+  { uri: 'whiteboard://current/image', name: '当前画布 PNG 渲染图', description: '当前活跃白板的 PNG 渲染图（≤4MB，base64 blob；附 _mcp 数据年龄文本）。', mimeType: 'image/png' },
+  { uri: 'whiteboard://boards/index', name: '白板列表', description: '本机白板索引 boards-index.json（id 与名称），带 _mcp 数据年龄。', mimeType: 'application/json' },
+]
+const RESOURCE_TEMPLATES = [
+  { uriTemplate: 'whiteboard://board/{id}', name: '指定白板副本 JSON', description: '读取 boards/<id>.json 只读副本（id 来自白板列表；写回仅作用于当前活跃白板）。', mimeType: 'application/json' },
+]
+
+function listResources() {
+  const resources = [...RESOURCES]
+  const idx = readBoardIndex()
+  if (idx.ok && Array.isArray(idx.data?.boards)) {
+    for (const b of idx.data.boards) {
+      if (!b || !/^[A-Za-z0-9_-]{1,80}$/.test(String(b.id || ''))) continue
+      resources.push({
+        uri: `whiteboard://board/${b.id}`,
+        name: `白板副本：${b.name || b.id}`,
+        description: `只读副本 boards/${b.id}.json（来自白板列表）；若需在白板上写回，请先在软件中切换到该白板。`,
+        mimeType: 'application/json',
+      })
+    }
+  }
+  return resources
+}
+
+// 返回 { ok, contents } 或 { ok:false, code, error }
+function readResource(uri) {
+  try {
+    if (uri === 'whiteboard://current/summary' || uri === 'whiteboard://current/json') {
+      const cur = readCurrent()
+      if (!cur.ok) return { ok: false, code: -32002, error: cur.error }
+      const data = cur.data
+      const meta = mcpMeta(cur)
+      if (uri.endsWith('/summary')) {
+        const texts = Array.isArray(data.summary?.texts) ? data.summary.texts : []
+        const summary = data.summary ? { ...data.summary } : { totalShapes: Array.isArray(data.shapes) ? data.shapes.length : 0 }
+        if (texts.length > 60) {
+          summary.texts = texts.slice(0, 60)
+          summary.truncatedTexts = texts.length - 60
+        }
+        const payload = {
+          format: data.format,
+          revision: data.revision || null,
+          exportedAt: data.exportedAt,
+          board: data.board,
+          viewport: data.viewport,
+          selectedShapeIds: data.selectedShapeIds,
+          summary,
+          artifacts: data.artifacts,
+          _mcp: meta,
+        }
+        return { ok: true, contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(payload, null, 1) }] }
+      }
+      const payload = { ...data, _mcp: meta }
+      let text = JSON.stringify(payload, null, 1)
+      if (text.length > MAX_RESOURCE_JSON_CHARS) {
+        payload.ink = Array.isArray(payload.ink) ? payload.ink.map((s) => ({ ...s, sampledPoints: undefined })) : []
+        text = JSON.stringify(payload, null, 1)
+      }
+      if (text.length > MAX_RESOURCE_JSON_CHARS) {
+        payload.shapes = Array.isArray(payload.shapes) ? payload.shapes.slice(0, 600) : []
+        payload.ink = Array.isArray(payload.ink) ? payload.ink.slice(0, 200) : []
+        payload.connections = Array.isArray(payload.connections) ? payload.connections.slice(0, 600) : []
+        payload._mcp = mcpMeta(cur, { trimmed: true, note: '资源体积过大，已裁剪笔迹路径与部分数组；完整内容请用 whiteboard_canvas 读取' })
+        text = JSON.stringify(payload, null, 1)
+      }
+      return { ok: true, contents: [{ uri, mimeType: 'application/json', text }] }
+    }
+    if (uri === 'whiteboard://current/image') {
+      const cur = readCurrent()
+      if (!cur.ok) return { ok: false, code: -32002, error: cur.error }
+      if (!cur.imagePath) {
+        return { ok: false, code: -32002, error: `当前画布还没有 PNG 渲染图（可能画布为空或尚未导出完成）。请先打开「离线白板」并开启「AI 协作」等待约 2 秒。数据文件: ${cur.file}` }
+      }
+      let buf
+      try { buf = fs.readFileSync(cur.imagePath) } catch (err) { return { ok: false, code: -32000, error: `读取 PNG 渲染图失败: ${String(err)}` } }
+      if (buf.length > MAX_IMAGE_RESOURCE_BYTES) {
+        return { ok: false, code: -32000, error: `PNG 渲染图过大（${buf.length} 字节 > ${MAX_IMAGE_RESOURCE_BYTES}），已跳过以节省上下文；请用 whiteboard_canvas 的 include_image 或直接读取本地路径 ${cur.imagePath}` }
+      }
+      return {
+        ok: true,
+        contents: [
+          { uri, mimeType: 'image/png', blob: buf.toString('base64') },
+          { uri, mimeType: 'application/json', text: JSON.stringify(mcpMeta(cur, { imagePath: cur.imagePath, bytes: buf.length }), null, 1) },
+        ],
+      }
+    }
+    if (uri === 'whiteboard://boards/index') {
+      const idx = readBoardIndex()
+      if (!idx.ok) return { ok: false, code: -32002, error: idx.error }
+      const payload = {
+        ...idx.data,
+        _mcp: {
+          source: idx.file,
+          dataAgeMs: idx.dataAgeMs,
+          appAgentDir: agentDir,
+          revision: loadRevisionState()?.revision || 0,
+          note: '只读资源，读取不会推进 _mcp.revision',
+        },
+      }
+      return { ok: true, contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(payload, null, 1) }] }
+    }
+    if (uri.startsWith('whiteboard://board/')) {
+      let id
+      try { id = decodeURIComponent(uri.slice('whiteboard://board/'.length)) } catch { id = '' }
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+        return { ok: false, code: -32002, error: `非法的白板 id: ${id}（只允许字母、数字、_、-）` }
+      }
+      const file = path.join(agentDir, 'boards', id + '.json')
+      if (!fs.existsSync(file)) {
+        return { ok: false, code: -32002, error: `未找到白板副本: ${file}\n请先打开「离线白板」软件并开启「AI 协作」等待导出。` }
+      }
+      try {
+        const stat = fs.statSync(file)
+        const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+        const payload = {
+          ...data,
+          _mcp: {
+            source: file,
+            dataAgeMs: Date.now() - stat.mtimeMs,
+            appAgentDir: agentDir,
+            revision: loadRevisionState()?.revision || 0,
+            note: '只读副本，读取不会推进 _mcp.revision；写回仅作用于当前活跃白板',
+          },
+        }
+        return { ok: true, contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(payload, null, 1) }] }
+      } catch (err) {
+        return { ok: false, code: -32000, error: `读取白板副本失败: ${String(err)}` }
+      }
+    }
+    return { ok: false, code: -32002, error: `未知资源 URI: ${uri}` }
+  } catch (err) {
+    return { ok: false, code: -32000, error: `读取资源失败: ${String(err)}` }
+  }
+}
 
 function textResult(text, isError = false) {
   return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) }
@@ -256,7 +648,7 @@ async function callTool(name, args = {}) {
   const data = cur.data
   const change = computeChanges(data)
   if (typeof data.revision !== 'string') data.revision = 'rev-' + change.hash
-  const mode = args.mode === 'summary' ? 'summary' : 'full'
+  const mode = args.mode === 'summary' ? 'summary' : args.mode === 'outline' ? 'outline' : 'full'
   if (mode === 'full' && args.include_ink === false) {
     const ink = Array.isArray(data.ink) ? data.ink.map((s) => ({ ...s, sampledPoints: undefined })) : []
     data.ink = ink
@@ -272,7 +664,22 @@ async function callTool(name, args = {}) {
     changesSinceLastRead: change.changesSinceLastRead,
   }
   let payload
-  if (mode === 'summary') {
+  if (mode === 'outline') {
+    const o = buildOutline(data)
+    payload = {
+      format: 'whiteboard-outline-v1',
+      board: data.board,
+      revision: data.revision,
+      exportedAt: data.exportedAt,
+      selectedShapeIds: data.selectedShapeIds,
+      outline: o.outline,
+      shapeCount: o.shapeCount,
+      textCount: o.textCount,
+      inkCount: o.inkCount,
+      rowCount: o.rowCount,
+      _mcp: data._mcp,
+    }
+  } else if (mode === 'summary') {
     payload = {
       format: data.format,
       revision: data.revision,
@@ -322,9 +729,9 @@ rl.on('line', (line) => {
   if (msg.method === 'initialize') {
     reply(msg.id, {
       protocolVersion: msg.params?.protocolVersion || '2024-11-05',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'offline-whiteboard', version: '1.1.0' },
-      instructions: '离线白板画布读写服务：用户正在使用「离线白板」桌面软件时，用单工具 whiteboard_canvas 读取结构化画布/渲染图或写回便签、文字、图形、箭头与笔迹。写入需先在白板面板底部开启「AI 协作」开关（默认关）。_mcp.revision 与 changesSinceLastRead 反映上次读之后的增删改。数据由软件自动导出到本机 agent 目录，纯本地、不联网。',
+      capabilities: { tools: {}, prompts: {}, resources: {} },
+      serverInfo: { name: 'offline-whiteboard', version: SERVER_VERSION },
+      instructions: '离线白板画布读写服务：用户正在使用「离线白板」桌面软件时，用单工具 whiteboard_canvas 读取结构化画布/渲染图/Markdown 大纲(mode:"outline")或写回便签、文字、图形、箭头与笔迹；另提供 4 个中文工作流 prompts（whiteboard_review / whiteboard_organize / whiteboard_outline / whiteboard_continue，自动附精简画布上下文）与只读 resources（whiteboard://current/summary、whiteboard://current/json、whiteboard://current/image、whiteboard://boards/index、whiteboard://board/{id}）。写入需先在白板面板底部开启「AI 协作」开关（默认关）。_mcp.revision 与 changesSinceLastRead 反映上次读之后的增删改。数据由软件自动导出到本机 agent 目录，纯本地、不联网。',
     })
     return
   }
@@ -337,8 +744,23 @@ rl.on('line', (line) => {
       .catch((err) => reply(msg.id, textResult(`工具执行失败: ${String(err)}`, true)))
     return
   }
-  if (msg.method === 'resources/list') { reply(msg.id, { resources: [] }); return }
-  if (msg.method === 'prompts/list') { reply(msg.id, { prompts: [] }); return }
+  if (msg.method === 'prompts/list') { reply(msg.id, { prompts: PROMPTS.map(({ name, title, description, arguments: args }) => ({ name, title, description, arguments: args })) }); return }
+  if (msg.method === 'prompts/get') {
+    const name = msg.params?.name
+    const prompt = typeof name === 'string' ? getPrompt(name, msg.params?.arguments || {}) : null
+    if (!prompt) { replyError(msg.id, -32602, `Unknown prompt: ${name}`); return }
+    reply(msg.id, prompt)
+    return
+  }
+  if (msg.method === 'resources/list') { reply(msg.id, { resources: listResources() }); return }
+  if (msg.method === 'resources/templates/list') { reply(msg.id, { resourceTemplates: RESOURCE_TEMPLATES }); return }
+  if (msg.method === 'resources/read') {
+    const uri = msg.params?.uri
+    const res = typeof uri === 'string' ? readResource(uri) : { ok: false, code: -32602, error: `Invalid resource URI: ${uri}` }
+    if (!res.ok) { replyError(msg.id, res.code || -32002, res.error); return }
+    reply(msg.id, { contents: res.contents })
+    return
+  }
   replyError(msg.id, -32601, `Method not found: ${msg.method}`)
 })
 rl.on('close', () => process.exit(0))

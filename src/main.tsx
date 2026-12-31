@@ -4,6 +4,11 @@ import { Tldraw, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
+import { isInkCanvasEnabled, mountInkCanvas } from './inkCanvas'
+import { pluginRuntime, type AppBridge, type PluginAPI } from './plugins/runtime'
+import { registerBuiltinPlugins } from './plugins/builtins'
+import { applyTemplate } from './plugins/builtins/templates'
+import { CommandPalette, PluginPanelHost, useRuntimeVersion } from './commands'
 import {
   ERASER_BASE_RADII,
   PartialDrawShapeUtil,
@@ -61,12 +66,19 @@ type DesktopBridge = {
   }>
   finishAgentCommand: (id: string, result: unknown) => Promise<{ ok: boolean; error?: string }>
   setAgentEnabled?: (enabled: boolean) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>
+  listPlugins?: () => Promise<{ ok: boolean; dir?: string; plugins?: Array<{ id: string; file: string; source: string }>; error?: string }>
+  openPlugins?: () => Promise<{ ok: boolean; dir?: string; error?: string }>
 }
 declare global {
   interface Window {
     dshDesktop?: DesktopBridge
+    dshPlugins?: PluginAPI
   }
 }
+
+// 注册内置插件（与本地插件共用同一 setup(api) 管线）并暴露调试 API
+registerBuiltinPlugins()
+try { window.dshPlugins = pluginRuntime.publicAPI } catch {}
 
 function loadBoards(): Board[] {
   try {
@@ -493,12 +505,24 @@ function App() {
   const [eraserMode, setEraserModeState] = useState<EraserMode>(() => getEraserMode())
   const [eraserSize, setEraserSizeState] = useState<EraserSize>(() => getEraserSize())
   const [toolId, setToolId] = useState<string>('select')
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [paletteQuery, setPaletteQuery] = useState('')
+  const [focusOn, setFocusOn] = useState<boolean>(() => pluginRuntime.isFocusMode())
+  const [inkCanvasOn, setInkCanvasOn] = useState<boolean>(() => isInkCanvasEnabled())
+  useRuntimeVersion() // 订阅插件注册表变化（命令/按钮/模板/插件列表）
   const bgRef = useRef<BgMode>(bg)
   bgRef.current = bg
+  const boardsRef = useRef<Board[]>(boards)
+  boardsRef.current = boards
+  const currentIdRef = useRef<string>(currentId)
+  currentIdRef.current = currentId
+  const pendingTemplateRef = useRef<{ boardId: string; templateId: string } | null>(null)
+  const cycleBgRef = useRef<(() => void) | null>(null)
 
   const current = boards.find((b) => b.id === currentId) ?? boards[0]
 
   const persistBoards = (next: Board[]) => {
+    boardsRef.current = next
     setBoards(next)
     try { localStorage.setItem(BOARDS_KEY, JSON.stringify(next)) } catch {}
   }
@@ -526,14 +550,53 @@ function App() {
     try { localStorage.setItem(BG_KEY, next) } catch {}
     if (editorRef.current) applyBg(editorRef.current, next)
   }
+  cycleBgRef.current = cycleBg
 
-  const createBoard = () => {
+  const createBoard = (name?: string, templateId?: string) => {
     const id = 'b' + Date.now().toString(36)
-    const name = `白板 ${boards.length + 1}`
-    persistBoards([...boards, { id, name }])
+    const finalName = name && name.trim() ? name.trim() : `白板 ${boardsRef.current.length + 1}`
+    persistBoards([...boardsRef.current, { id, name: finalName }])
     setCurrentId(id)
+    currentIdRef.current = id
+    setPanelOpen(false)
+    pendingTemplateRef.current = templateId && templateId !== 'template.blank'
+      ? { boardId: id, templateId }
+      : null
+  }
+
+  const switchBoard = (id: string) => {
+    if (!boardsRef.current.some((b) => b.id === id)) return
+    setCurrentId(id)
+    currentIdRef.current = id
     setPanelOpen(false)
   }
+
+  // 把 App 能力桥接给插件运行时（所有内置/本地插件共享同一 AppBridge）
+  useEffect(() => {
+    const bridge: AppBridge & Record<string, unknown> = {
+      getEditor: () => editorRef.current,
+      getBoard: () => boardsRef.current.find((b) => b.id === currentIdRef.current) ?? boardsRef.current[0],
+      getBoards: () => boardsRef.current,
+      createBoard,
+      switchBoard,
+      openCommandPalette: (q?: string) => {
+        setPaletteQuery(q || '')
+        setPaletteOpen(true)
+        setPanelOpen(false)
+      },
+      setFocusMode: (on: boolean) => setFocusOn(on),
+      isFocusMode: () => pluginRuntime.isFocusMode(),
+      openPluginsFolder: () => { window.dshDesktop?.openPlugins?.().catch(() => {}) },
+      cycleBg: () => cycleBgRef.current?.(),
+      openHelp: () => setHelpOpen(true),
+      reloadLocalPlugins: () => pluginRuntime.reloadLocalPlugins(),
+    }
+    pluginRuntime.setBridge(bridge)
+    // 启动后异步读取本地插件，单个脚本出错仅 toast，不影响主程序
+    pluginRuntime.reloadLocalPlugins()
+    return () => pluginRuntime.clearBridge()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const deleteBoard = (id: string) => {
     if (boards.length <= 1) return
@@ -596,11 +659,89 @@ function App() {
       setupDots(editor),
       setupEraserCursor(editor),
       setupPenModeRelease(editor),
+      mountInkCanvas(editor),
       () => { clearTimeout(compactTimer1); clearTimeout(compactTimer2) },
       () => clearInterval(maskCleanupTimer),
     ]
+    // 插件事件：形状变化（事件驱动，无常驻轮询）
+    try {
+      const unsub = editor.store.listen(
+        () => pluginRuntime.emit('shapesChange', { editor }),
+        { source: 'user', scope: 'document' },
+      )
+      cleanups.push(() => unsub())
+    } catch {}
+    // 新建带模板白板：等待新 editor 的 IndexedDB 空窗结束后一次性铺结构
+    const pending = pendingTemplateRef.current
+    if (pending && pending.boardId === currentIdRef.current && editor.getCurrentPageShapes().length === 0) {
+      pendingTemplateRef.current = null
+      const t = setTimeout(() => {
+        try {
+          if (
+            currentIdRef.current === pending.boardId &&
+            editorRef.current === editor &&
+            editor.getCurrentPageShapes().length === 0
+          ) {
+            applyTemplate(editor, pending.templateId)
+          }
+        } catch (err) { console.warn('[plugins] template failed', err) }
+      }, 350)
+      cleanups.push(() => clearTimeout(t))
+    }
     return () => cleanups.forEach((c) => c())
   }
+
+  // 白板切换/列表变化 → 插件事件
+  useEffect(() => {
+    pluginRuntime.emit('boardChange', { board: current, boards })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentId, boards])
+
+  // 墨迹渲染开关同步（尊重 inkCanvas 的 getter 默认值，不硬设）
+  useEffect(() => {
+    const sync = () => setInkCanvasOn(isInkCanvasEnabled())
+    window.addEventListener('dsh-ink-canvas-change', sync)
+    return () => window.removeEventListener('dsh-ink-canvas-change', sync)
+  }, [])
+
+  // 专注模式、插件注册表订阅
+  useEffect(() => pluginRuntime.subscribe(() => setFocusOn(pluginRuntime.isFocusMode())), [])
+
+  // 全局快捷键：Ctrl/Cmd+K 命令面板；命令声明的 Ctrl+Shift+F 专注模式
+  // 在用户编辑文字/输入框时不拦截（命令面板自身的输入框除外）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const inInput = !!(
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable || target.closest?.('[contenteditable="true"]'))
+      )
+      let editingShape = false
+      try { editingShape = !!editorRef.current?.getEditingShapeId() } catch {}
+      const mod = e.ctrlKey || e.metaKey
+      const key = e.key.toLowerCase()
+      if (mod && !e.altKey && key === 'k' && !editingShape) {
+        const inPalette = !!target?.closest?.('[data-testid="dsh-command-palette"]')
+        if (!inInput || inPalette) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setPaletteQuery('')
+          setPaletteOpen((v) => !v)
+          setPanelOpen(false)
+          pluginRuntime.closePanel()
+        }
+        return
+      }
+      if (inInput || editingShape || paletteOpen || !mod || !e.shiftKey) return
+      if (key === 'f') {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        pluginRuntime.runCommand('focus.toggle')
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [paletteOpen])
 
   // 背景模式 / 白板切换后应用
   useEffect(() => {
@@ -977,6 +1118,29 @@ function App() {
         >
           FPS
         </button>
+        <button
+          className="dsh-tb-btn"
+          data-testid="dsh-command-palette-btn"
+          onClick={() => { setPaletteQuery(''); setPaletteOpen(true); setPanelOpen(false); pluginRuntime.closePanel() }}
+          title="命令面板 (Ctrl+K)：搜索命令、模板与插件"
+          aria-label="打开命令面板"
+        >
+          ⌘
+        </button>
+        {pluginRuntime.listToolbarButtons().map((btn) => (
+          <button
+            key={btn.id}
+            className="dsh-tb-btn dsh-tb-plugin"
+            data-testid={`dsh-plugin-btn-${btn.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`}
+            title={btn.title}
+            aria-label={btn.title}
+            onClick={() => {
+              try { btn.onClick(pluginRuntime.getContext()) } catch (err) { pluginRuntime.toast('执行失败：' + String(err)) }
+            }}
+          >
+            {btn.icon}
+          </button>
+        ))}
       </div>
 
       {fpsOn && <div className="dsh-fps" data-testid="dsh-fps" ref={fpsRef} />}
@@ -1023,7 +1187,7 @@ function App() {
                 />
               ) : (
                 <>
-                  <span className="dsh-board-name" onClick={() => { setCurrentId(b.id); setPanelOpen(false) }}>
+                  <span className="dsh-board-name" onClick={() => switchBoard(b.id)}>
                     {b.name}
                   </span>
                   <span className="dsh-board-ops">
@@ -1036,9 +1200,48 @@ function App() {
               )}
             </div>
           ))}
-          <button className="dsh-new-board" data-testid="dsh-new-board" onClick={createBoard}>
+          <button className="dsh-new-board" data-testid="dsh-new-board" onClick={() => createBoard()}>
             + 新建白板
           </button>
+          {pluginRuntime.listTemplates().length > 0 && (
+            <>
+              <div className="dsh-panel-sep" />
+              <div className="dsh-section-label">从模板新建</div>
+              <div className="dsh-tpl-grid">
+                {pluginRuntime.listTemplates().filter((t) => t.id !== 'template.blank').map((t) => (
+                  <button
+                    key={t.id}
+                    className="dsh-tpl-btn"
+                    data-testid={`dsh-template-${t.id}`}
+                    title={t.description || t.name}
+                    onClick={() => pluginRuntime.runCommand(t.id)}
+                  >
+                    <span className="dsh-tpl-ico" aria-hidden="true">{t.icon}</span>{t.name}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          <div className="dsh-panel-sep" />
+          <div className="dsh-section-label">实用工具 / 插件</div>
+          <div className="dsh-panel-row">
+            <button
+              className="dsh-panel-mini"
+              data-testid="dsh-ink-canvas-toggle"
+              title={inkCanvasOn ? '当前 Canvas 墨迹渲染，点击切换为 SVG' : '当前 SVG 墨迹渲染，点击切换为 Canvas'}
+              onClick={() => pluginRuntime.runCommand('core.ink-canvas-toggle')}
+            >
+              墨迹：{inkCanvasOn ? 'Canvas' : 'SVG'}
+            </button>
+            <button
+              className="dsh-panel-mini"
+              data-testid="dsh-plugins-manager-btn"
+              title="打开插件管理器（启用/禁用、重新加载、打开插件文件夹）"
+              onClick={() => pluginRuntime.runCommand('plugins.manager')}
+            >
+              ⊞ 插件
+            </button>
+          </div>
           {typeof window !== 'undefined' && window.dshDesktop && (
             <div className="dsh-backup-box">
               <div className="dsh-backup-row">
@@ -1109,6 +1312,8 @@ function App() {
             <div>画布用久了：新白板记一个新草稿，旧板留在列表里不占运行性能；单板超过 800 个形状会在画布体检里提示分板。启动时会自动压缩旧遮罩数据、清理“整条已擦光”的残留形状</div>
             <div className="dsh-help-sec">通用快捷键</div>
             <div>Ctrl+Z / Ctrl+Shift+Z = 撤销 / 重做 · Del = 删除选中 · Ctrl+D = 复制 · Esc = 取消选择</div>
+            <div className="dsh-help-sec">命令面板 / 插件 (v1.3.0)</div>
+            <div>Ctrl+K 或左上「⌘」= 命令面板（模板新建、收尾整理、专注模式、墨迹 Canvas/SVG 切换、插件管理器）；「≡」= 一键收尾整理；「◎」= 专注模式（Ctrl+Shift+F）。在「▦ 我的白板」中可从模板新建、切换墨迹渲染或管理插件</div>
             <div className="dsh-help-sec">Agent / DSH</div>
             <div>AI 协作默认关闭（零后台）。在「▦ 我的白板」底部打开「AI 协作：开」后，软件会导出当前画布 current.json/png/svg 并心跳，DSH 通过 MCP 工具 whiteboard_canvas 读写同一块白板：读结构/图片，写便签、文字、图形、箭头、自由笔迹，update 改已有便签，delete/clear_agent 清理 AI 自己写的内容；写入可 Ctrl+Z 撤销</div>
             <div className="dsh-help-sec">其他</div>
@@ -1116,6 +1321,19 @@ function App() {
           </div>
         </div>
       )}
+      {focusOn && (
+        <button
+          className="dsh-focus-exit"
+          data-testid="dsh-focus-exit"
+          title="退出专注模式（Ctrl+K 打开命令面板）"
+          aria-label="退出专注模式"
+          onClick={() => pluginRuntime.setFocusMode(false)}
+        >
+          ◎ 退出专注模式
+        </button>
+      )}
+      <CommandPalette open={paletteOpen} initialQuery={paletteQuery} onClose={() => setPaletteOpen(false)} />
+      <PluginPanelHost />
     </div>
   )
 }

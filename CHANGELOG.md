@@ -1,5 +1,31 @@
 # 更新记录
 
+## v1.3.0（深度工程版，2026-01-01）
+
+### 插件系统（v1.3.0，万物接插件）
+- **插件运行时**（`src/plugins/runtime.ts`、`src/plugins/types.ts`、`src/commands.tsx`）：内置能力与本地插件走完全相同的 `registerPlugin` / `setup(api)` 管线；API 版本 `1.3.0`，页面暴露 `window.dshPlugins`、`definePlugin` / `registerPlugin`，提供命令、工具条按钮、模态面板、模板与事件（`shapesChange` / `boardChange` / `dispose` / `focusChange` / `inkCanvasChange` / `runtimeRefresh`）。
+- **命令面板**：`Ctrl+K`（Mac `Cmd+K`）或左上工具条 `⌘` 按钮，检索并执行所有内置与插件命令、模板；支持 `↑↓` 选择、`Enter` 执行、`Esc` 关闭；在输入框/编辑形状时不拦截。
+- **5 个内置模板**：空白草稿纸、头脑风暴（中心主题 + 6 张彩色便签）、对比决策（选项 A / 权衡 / 选项 B）、周计划（周一至周五五列）、复盘（做得好的 / 待改进 / 下一步）。新建的是独立白板，旧板不受影响；白板面板「从模板新建」与命令面板均可调用。
+- **收尾整理**（工具条 `≡` / 命令 `outline.export`）：按空间位置（y 行分组、行内 x 排序、跨度大时另起「区域 N」）从当前页便签/文字/图形标签/箭头标签提取文本，生成确定性 Markdown 大纲；可编辑、复制 Markdown 或下载 `<白板名>-大纲.md`，**不修改画布**。
+- **专注模式**（工具条 `◎` / `Ctrl+Shift+F` / 命令 `focus.toggle`）：隐藏 tldraw 与自定义界面只留画布；通过悬浮「◎ 退出专注模式」按钮、`Ctrl+Shift+F` 或 `Ctrl+K` 命令面板退出，`Esc` 关闭命令面板/大纲窗口。
+- **插件管理器**（白板面板「⊞ 插件」/ 命令 `plugins.manager`）：查看内置与本地插件、启用/禁用（持久化在 `localStorage['dsh-plugins-disabled-v1']`）、打开 `%APPDATA%\离线白板\plugins\`、重新加载本地插件；Electron 主进程 `dsh:list-plugins` / `dsh:open-plugins` 读取目录内 `.js`（单文件 ≤2MB）。
+- **本地 JS 插件**：示例 `plugins-examples/stamp-time.js`（视口中心贴当前时间便签）；开发文档 `docs/插件开发.md`。本地脚本由用户信任后在渲染进程内执行，加载失败仅 toast 提示、不影响主程序。
+- **墨迹渲染 Canvas/SVG 开关**（白板面板「墨迹：SVG/Canvas」/ 命令 `core.ink-canvas-toggle`）：默认 SVG；Canvas 为实验路径（`src/inkCanvas.ts`，复用 tldraw freehand/path 算法与 `path2d` 缓存、带遮罩笔迹离屏缓存），状态持久化在 `localStorage['dsh-ink-canvas-v1']`。实测 800 条笔迹 / 144Hz 下 SVG 已达 138–144fps，Canvas 无净收益，保留供未来超大规模实验；导出/撤销/备份行为不变。
+
+### 擦除命中与性能
+- **整笔擦除所见即所得**：命中判定 margin 加入该笔迹墨迹半宽（覆盖 dash draw 压感笔、solid、不同 size/scale），圆环压住墨迹边缘即变灰提示，松手删除、一步撤销不变；`verify-whole-eraser.mjs` **26/26**。
+- **橡皮手势级缓存**：手势开始一次缓存 shapes、页面 AABB、锁定状态与 transform，pointermove 不再逐形状重查；60 条临时笔迹 × 60 次 pointermove 的 `applySegment` 平均耗时 **0.447ms → 0.183ms**，整笔模式 **0.410ms → 0.203ms**；`verify-eraser.mjs` 仍 **41/41**。
+- 画布体检、整条擦光删除形状不留遮罩、局部橡皮速度放大、启动压缩旧遮罩、鼠标 pen mode 自动退出等 v1.2.0 行为保持不变。
+
+### AI / DSH 集成
+- **MCP server 1.2.0 / bundle 1.2.0**：`tools/list` 仍只暴露 `whiteboard_canvas` 一个工具；新增只读 `mode:"outline"`（确定性 Markdown 大纲）、4 个中文工作流 prompts（`whiteboard_review` / `whiteboard_organize` / `whiteboard_outline` / `whiteboard_continue`，自动附精简画布上下文）与只读 resources（`whiteboard://current/summary|json|image`、`whiteboard://boards/index`、`whiteboard://board/{id}`）。
+- 内容指纹 `revision`、递增 `_mcp.revision` 与 `_mcp.changesSinceLastRead`（added/changed/deletedShapeIds）持续保留；AI 协作仍**默认关闭**，关闭时零后台。
+- 升级到 MCP 1.2.0 / bundle 1.2.0 后，**当前 DSH 会话需重启或新开会话**才会重新加载 MCP 子进程；`verify-ai-plugin.mjs` 协议级 **84/84**、`--live` 活体临时白板 **30/30**。
+
+### 文档与验证
+- README 重塑（v1.3.0 功能、快速开始、插件开发入口、AI 集成入口）；`docs/使用说明书.md` 对齐 v1.3.0 并新增插件/模板/收尾整理/专注模式/Canvas 开关章节；`docs/AI与DSH集成.md` 补齐 prompts/resources/outline 与重启说明；新增 `docs/插件开发.md`；`docs/发布清单.md` 升级为 v1.3.0 发布物料与 B 站文案。
+- 新增 `verify-plugins.mjs`（插件系统端到端）与 `bench-render.mjs`（SVG vs Canvas 渲染基准），均需软件带 `--remote-debugging-port=9223` 启动；测试结束自动清理临时白板/插件并还原设置。
+
 ## v1.2.0（2026-01-01）
 
 ### 发布前收尾（v1.2.0）

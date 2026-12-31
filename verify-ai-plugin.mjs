@@ -3,7 +3,8 @@
 // 默认模式(无需启动软件、不碰用户画布):
 //   node verify-ai-plugin.mjs
 //   在 %TEMP%\wb-ai-plugin-verify-* 建隔离 agent 目录,以 --dir 启动 MCP server,
-//   验证 initialize/tools/list/read(summary/full)/revision 变更感知/写回命令队列/心跳与超时/AI 关闭报错。
+//   验证 initialize(capabilities)/tools/list/read(summary/full/outline)/revision 变更感知/
+//   prompts(list/get)/resources(list/templates/read)/写回命令队列/心跳与超时/AI 关闭报错。
 //
 // 活体模式(会新建并删除一块临时白板,不触碰用户真实白板;须先确认 9223 已释放):
 //   $env:ELECTRON_RUN_AS_NODE=""; $env:CHROME_CRASHPAD_PIPE_NAME=""
@@ -82,14 +83,35 @@ async function runOffline() {
   const { server, rpc, call } = startMcp(dir)
   try {
     const init = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'verify-ai-plugin', version: '1.1' } })
-    expect('initialize serverInfo.version', init.serverInfo?.version, '1.1.0')
+    expect('initialize serverInfo.version', init.serverInfo?.version, '1.2.0')
     expect('initialize instructions 指向 whiteboard_canvas', init.instructions?.includes('whiteboard_canvas'), true)
     expect('initialize instructions 不含旧工具名', /whiteboard_get_canvas|whiteboard_get_image/.test(init.instructions || ''), false)
+    expect('initialize capabilities 含 tools/prompts/resources', !!init.capabilities?.tools && !!init.capabilities?.prompts && !!init.capabilities?.resources, true)
+    expect('initialize instructions 提及 prompts 与 outline', init.instructions?.includes('whiteboard_review') && init.instructions?.includes('mode:"outline"'), true)
     const tl = await rpc('tools/list', {})
     expect('tools/list 单工具', tl.tools?.length, 1)
     expect('工具名', tl.tools?.[0]?.name, 'whiteboard_canvas')
     expect('工具描述含变更感知说明', tl.tools?.[0]?.description?.includes('changesSinceLastRead'), true)
+    expect('工具描述含 outline 与 prompts 说明', tl.tools?.[0]?.description?.includes('mode:"outline"') && tl.tools?.[0]?.description?.includes('whiteboard_review'), true)
     expect('工具参数向后兼容', Object.keys(tl.tools?.[0]?.inputSchema?.properties || {}).sort().join(','), 'action,include_connections,include_image,include_ink,items,mode,timeout_ms')
+    expect('mode 枚举含 outline', tl.tools?.[0]?.inputSchema?.properties?.mode?.enum?.join(','), 'full,summary,outline')
+
+    // 0) prompts/resources 在导出文件缺失时的明确中文处理
+    const pl0 = await rpc('prompts/list', {})
+    expect('prompts/list 4 个模板', pl0.prompts?.length, 4)
+    expect('prompts 名称齐全', (pl0.prompts || []).map((p) => p.name).sort().join(','), 'whiteboard_continue,whiteboard_organize,whiteboard_outline,whiteboard_review')
+    expect('prompts 参数含 focus/max_items', (pl0.prompts || []).every((p) => (p.arguments || []).some((a) => a.name === 'focus') && (p.arguments || []).some((a) => a.name === 'max_items')), true)
+    const pg0 = await rpc('prompts/get', { name: 'whiteboard_review' })
+    const pg0Text = pg0.messages?.[0]?.content?.text || ''
+    expect('无导出时 prompts/get 仍返回消息', pg0.messages?.length, 1)
+    expect('无导出时 prompt 提示开启软件与开关', pg0Text.includes('未找到画布导出文件') && pg0Text.includes('AI 协作'), true)
+    const res0 = await rpc('resources/list', {})
+    expect('resources/list 含 4 个固定 URI', ['whiteboard://current/summary', 'whiteboard://current/json', 'whiteboard://current/image', 'whiteboard://boards/index'].every((u) => (res0.resources || []).some((r) => r.uri === u)), true)
+    const tpl0 = await rpc('resources/templates/list', {})
+    expect('resources/templates/list 含 board/{id}', tpl0.resourceTemplates?.some((t) => t.uriTemplate === 'whiteboard://board/{id}'), true)
+    let missingResErr = ''
+    try { await rpc('resources/read', { uri: 'whiteboard://current/summary' }) } catch (e) { missingResErr = e.message }
+    expect('无导出时 resource 读取返回中文错误', missingResErr.includes('未找到画布导出文件'), true)
 
     const mk = (shapes, rev) => ({
       format: 'dsh-whiteboard-canvas-v1',
@@ -193,6 +215,81 @@ async function runOffline() {
     const timeout = await call({ action: 'write', timeout_ms: 2000, items: [{ op: 'note', text: 'timeout', x: 0, y: 0 }] })
     expect('超时报错', timeout.isError && timeout.text.includes('等待离线白板响应超时'), true)
     expect('超时后命令队列已撤回', fs.readdirSync(path.join(dir, 'commands')).filter((f) => f.endsWith('.json')).length, 0)
+
+    // 9) prompts/get:带精简画布上下文,不携带大体积 ink
+    for (const name of ['whiteboard_review', 'whiteboard_organize', 'whiteboard_outline', 'whiteboard_continue']) {
+      const pg = await rpc('prompts/get', { name })
+      const text = pg.messages?.[0]?.content?.text || ''
+      expect(`prompt ${name} messages 非空且角色 user`, pg.messages?.length === 1 && pg.messages[0].role === 'user' && text.length > 200, true)
+      expect(`prompt ${name} 含画布上下文`, text.includes('另一块白板') && text.includes('"contextAvailable":true') && text.includes('whiteboard_canvas'), true)
+      expect(`prompt ${name} 不含大体积 ink 数据`, !text.includes('sampledPoints'), true)
+    }
+    const pgFocus = await rpc('prompts/get', { name: 'whiteboard_review', arguments: { focus: 'X', max_items: '1' } })
+    const focusText = pgFocus.messages?.[0]?.content?.text || ''
+    expect('prompt focus/max_items 参数生效', focusText.includes('"focus":"x"') && focusText.includes('"shownItems":1'), true)
+    let unknownPromptErr = ''
+    try { await rpc('prompts/get', { name: 'whiteboard_nonexistent' }) } catch (e) { unknownPromptErr = e.message }
+    expect('未知 prompt 报错', unknownPromptErr.includes('Unknown prompt'), true)
+
+    // 10) resources/read:summary/json/boards index/board/{id}/image + 错误处理
+    const rSum = await rpc('resources/read', { uri: 'whiteboard://current/summary' })
+    const sumText = rSum.contents?.[0]?.text || ''
+    expect('resource summary 含 board 与 _mcp.dataAgeMs', sumText.includes('另一块白板') && sumText.includes('"dataAgeMs"'), true)
+    expect('resource summary 不含 shapes/ink', !sumText.includes('"shapes"') && !sumText.includes('"sampledPoints"'), true)
+    const rJson = await rpc('resources/read', { uri: 'whiteboard://current/json' })
+    const jsonText = rJson.contents?.[0]?.text || ''
+    expect('resource json 含完整 shapes 与 _mcp', jsonText.includes('"shapes"') && jsonText.includes('"dataAgeMs"') && jsonText.includes('"revision"'), true)
+    expect('resource json mimeType', rJson.contents?.[0]?.mimeType, 'application/json')
+    let imageErr = ''
+    try { await rpc('resources/read', { uri: 'whiteboard://current/image' }) } catch (e) { imageErr = e.message }
+    expect('无 PNG 时 image resource 明确报错', imageErr.includes('还没有 PNG 渲染图'), true)
+    fs.writeFileSync(path.join(dir, 'current.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64'))
+    const rImg = await rpc('resources/read', { uri: 'whiteboard://current/image' })
+    expect('image resource 返回 image/png base64', rImg.contents?.[0]?.mimeType === 'image/png' && typeof rImg.contents[0].blob === 'string' && rImg.contents[0].blob.length > 20, true)
+    expect('image resource 附 _mcp 数据年龄', (rImg.contents?.[1]?.text || '').includes('"dataAgeMs"'), true)
+
+    fs.writeFileSync(path.join(dir, 'boards-index.json'), JSON.stringify({ updatedAt: new Date().toISOString(), boards: [{ id: 'b-test', name: '测试白板' }, { id: 'b-other', name: '另一块白板' }] }))
+    fs.mkdirSync(path.join(dir, 'boards'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'boards', 'b-test.json'), JSON.stringify(mk([s('x1', '副本文字')], 'rev-copy')))
+    const rIdx = await rpc('resources/read', { uri: 'whiteboard://boards/index' })
+    expect('resource boards/index 含白板列表与 _mcp', (rIdx.contents?.[0]?.text || '').includes('b-other') && (rIdx.contents?.[0]?.text || '').includes('"dataAgeMs"'), true)
+    const resBoards = await rpc('resources/list', {})
+    expect('resources/list 动态列出白板副本', (resBoards.resources || []).some((r) => r.uri === 'whiteboard://board/b-test'), true)
+    const rBoard = await rpc('resources/read', { uri: 'whiteboard://board/b-test' })
+    expect('resource board/{id} 读取副本 JSON', (rBoard.contents?.[0]?.text || '').includes('副本文字') && (rBoard.contents?.[0]?.text || '').includes('"dataAgeMs"'), true)
+    let badBoardErr = ''
+    try { await rpc('resources/read', { uri: 'whiteboard://board/..%2Fevil' }) } catch (e) { badBoardErr = e.message }
+    expect('resource board/{id} 防路径穿越', badBoardErr.includes('非法的白板 id'), true)
+    let missingBoardErr = ''
+    try { await rpc('resources/read', { uri: 'whiteboard://board/b-missing' }) } catch (e) { missingBoardErr = e.message }
+    expect('resource 缺失副本明确报错', missingBoardErr.includes('未找到白板副本'), true)
+    let unknownResErr = ''
+    try { await rpc('resources/read', { uri: 'whiteboard://unknown' }) } catch (e) { unknownResErr = e.message }
+    expect('未知 resource URI 报错', unknownResErr.includes('未知资源 URI'), true)
+
+    // 11) outline 模式:按 y 行分组、行内 x 排序,确定性 Markdown
+    const sh = (id, text, x, y, type = 'note') => ({ id, type, bounds: { x, y, w: 120, h: 80 }, text })
+    const outlineData = mk([
+      sh('s2', '顶部右', 400, 100),
+      sh('s1', '顶部左', 100, 100, 'text'),
+      sh('s3', '底部要点', 50, 400, 'geo'),
+    ], 'rev-outline')
+    outlineData.board = { id: 'b-outline', name: '大纲白板' }
+    outlineData.ink = [{ id: 'ink1', bounds: { x: 0, y: 0, w: 10, h: 10 }, sampledPoints: [[0, 0], [1, 1]] }]
+    fs.writeFileSync(path.join(dir, 'current.json'), JSON.stringify(outlineData))
+    const ol = await call({ mode: 'outline' })
+    expect('outline 读成功', ol.isError, false)
+    expect('outline shapeCount', ol.data?.shapeCount, 3)
+    expect('outline textCount', ol.data?.textCount, 3)
+    expect('outline 为 Markdown 标题', (ol.data?.outline || '').startsWith('# 大纲白板 · 画布大纲'), true)
+    expect('outline 行内按 x 排序', (ol.data?.outline || '').indexOf('顶部左') < (ol.data?.outline || '').indexOf('顶部右'), true)
+    expect('outline 按 y 分行', (ol.data?.outline || '').indexOf('顶部左') < (ol.data?.outline || '').indexOf('底部要点') && (ol.data?.outline || '').includes('## 第 2 行'), true)
+    expect('outline 含形状 id 便于后续 update', (ol.data?.outline || '').includes('s1') && (ol.data?.outline || '').includes('s3'), true)
+    expect('outline 附 _mcp.revision', Number.isInteger(ol.data?._mcp?.revision), true)
+    const emptyOutline = mk([s('a', '')], 'rev-empty')
+    fs.writeFileSync(path.join(dir, 'current.json'), JSON.stringify(emptyOutline))
+    const olEmpty = await call({ mode: 'outline' })
+    expect('无文字时 outline 明确提示', olEmpty.data?.textCount === 0 && olEmpty.data?.outline?.includes('没有带文字的形状'), true)
   } finally {
     server.kill()
     try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
@@ -259,7 +356,15 @@ async function runLive() {
     expect('开关持久化', await evalJs(`localStorage.getItem('dsh-agent-enabled-v1')`), '1')
 
     const init = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'verify-ai-plugin', version: '1.1' } })
-    expect('initialize serverInfo.version', init.serverInfo?.version, '1.1.0')
+    expect('initialize serverInfo.version', init.serverInfo?.version, '1.2.0')
+    const pl = await rpc('prompts/list', {})
+    expect('活体 prompts/list 4 个模板', pl.prompts?.length, 4)
+    const pg = await rpc('prompts/get', { name: 'whiteboard_outline' })
+    expect('活体 prompts/get 含画布上下文', (pg.messages?.[0]?.content?.text || '').includes('"contextAvailable":true'), true)
+    const resList = await rpc('resources/list', {})
+    expect('活体 resources/list 含 summary/json', ['whiteboard://current/summary', 'whiteboard://current/json'].every((u) => (resList.resources || []).some((r) => r.uri === u)), true)
+    const resSum = await rpc('resources/read', { uri: 'whiteboard://current/summary' })
+    expect('活体 resource summary 含 _mcp', (resSum.contents?.[0]?.text || '').includes('"dataAgeMs"'), true)
     const r1 = await call({ mode: 'summary' })
     expect('summary 读临时白板', r1.data?.board?.name, tmpBoard.name)
     expect('顶层 revision 指纹', r1.data?.revision, /^rev-[0-9a-f]{16}$/)
@@ -322,6 +427,8 @@ async function runLive() {
     await sleep(3200)
     const r6 = await call({})
     expect('Ctrl+Z 一步撤销', !(r6.data?.shapes || []).some((s) => s.text?.includes('UNDO-ME')), true)
+    const ol = await call({ mode: 'outline' })
+    expect('活体 outline 含 USER-KEEP', (ol.data?.outline || '').includes('USER-KEEP'), true)
 
     // 关闭 AI 开关并验证心跳删除、写回报错
     await evalJs(`(() => { if (!document.querySelector('[data-testid="dsh-board-panel"]')) document.querySelector('[data-testid="dsh-board-btn"]').click(); return 'ok' })()`)
