@@ -1,71 +1,246 @@
 ---
 name: offline-whiteboard
-description: "读取或写入本机「离线白板」桌面软件的当前画布：当用户提到白板/画布/我画的图/草图/我做的游戏 UI/界面布局/便签内容，或要基于白板上画的东西分析、总结、复述、添加标注/便签/说明时使用。通过单工具 whiteboard_canvas 读写画布（结构化形状/文本/坐标/连线 + 渲染图；写回支持便签/文字/图形/箭头/删除）。"
+description: "读取或写入本机「离线白板」桌面软件的当前画布。当用户提到白板/画布/我画的图/草图/我做的游戏 UI/界面布局/便签/白板内容，或要求基于白板内容分析、总结、复述、加标注、贴便签、画箭头、写书法/文字、清理 AI 标注时使用。通过单工具 whiteboard_canvas 读写画布（结构化形状/文本/坐标/连线 + 渲染图；写回支持便签/文字/图形/箭头/真实画笔笔迹/删除）。"
 ---
 
-# 离线白板画布（offline-whiteboard）
+# 离线白板（offline-whiteboard）· Agent 使用手册
 
-用户有一个本机的「离线白板」桌面软件（Electron，独立窗口），画布内容会自动导出给 agent；agent 也可以通过该软件写回画布，与用户一起编辑同一块白板。
+「离线白板」是用户本机运行的桌面白板软件（Electron）。软件会把当前白板自动导出成结构化 JSON + 渲染图；agent 通过 **一个 MCP 工具 `whiteboard_canvas`** 读取画布，也可以把便签、文字、图形、箭头、手绘笔迹写回用户当前画布，与用户一起编辑同一块白板。
 
-## 一个工具搞定：`whiteboard_canvas`
+> 核心原则：
+> 1. **先读后写**：写入前先调用一次 `whiteboard_canvas`（`action:"read"`）了解画布现状与可见区域。
+> 2. **看图才能懂草图**：纯手绘内容没有语义标签，要理解“画的是什么”，读的时候加 `include_image:true`（视觉模型）。
+> 3. **不要擅自写**：只有用户明确要求往白板添加/修改/清理时才写；纯提问/分析只读。
+> 4. **以工具返回为准**：写入成功以返回的 `ok:true` 与 `createdShapeIds` 为准；超时不要盲目重试（先读画布确认是否已写入，避免重复贴）。
 
-MCP server `whiteboard` 只暴露一个工具 `whiteboard_canvas`，分为**读**和**写**：
+---
 
-### 读：`action` 省略或 `"read"`
+## 1. 工具入口：`whiteboard_canvas`（唯一工具）
+
+MCP server：`whiteboard`；工具名：`whiteboard_canvas`。所有读取与写入都通过它完成。
+
+### 1.1 读：`action` 省略或 `"read"`
 
 | 参数 | 默认 | 作用 |
 |---|---|---|
 | `mode` | `"full"` | `"full"` 完整结构化画布；`"summary"` 只返回白板名、形状计数、文字清单、区域聚类、视口、选中 id |
-| `include_ink` | `true` | full 模式下是否包含每笔的简化路径 `sampledPoints`；设 `false` 减小体积 |
-| `include_connections` | `true` | 是否包含箭头连线绑定关系 |
-| `include_image` | `false` | 设 `true` 时同结果附带当前画布 PNG 渲染图 + 文件路径 |
+| `include_ink` | `true` | full 模式下是否包含每条手绘笔迹的简化路径 `sampledPoints`；设 `false` 可减小输出体积 |
+| `include_connections` | `true` | 是否包含箭头/连线绑定关系 |
+| `include_image` | `false` | 设 `true` 时同一结果里附带当前画布 PNG 渲染图（image 内容块 + 本地路径） |
 
-推荐：
-- “看看我白板上画了什么 / 游戏 UI 怎么样” → `{action:"read", include_image:true}`（视觉模型看图；文本模型看同结果的 JSON）
-- 只要文字概览 → `{mode:"summary"}`
-- 详细几何/笔迹/连线 → `{}` 或 `{include_ink:false}`
+**调用建议**
 
-### 写：`action:"write"` + `items` 数组
+- 用户说“看看我白板上画了什么 / 我这个游戏 UI 怎么样 / 这个界面布局帮我看看”：
+  `{ "action": "read", "include_image": true }`
+- 只想快速看文字/结构（省 token）：`{ "action": "read", "mode": "summary" }`
+- 只要坐标/形状/连线、不要笔迹路径：`{ "action": "read", "include_ink": false }`
+- 需要看用户在画什么但又不想带图：`{}`（默认 full JSON）
 
-AI 写入是画布上的**普通 tldraw 形状**（默认黄色便签 / 蓝色文字图形，`meta.dshAgent` 标记），用户可随时继续画、移动、编辑、删除；AI 一次写入会在用户落笔间隙执行，不打断笔画；用户可按 **Ctrl+Z** 撤销本次 AI 写入。
+### 1.2 写：`action:"write"` + `items` 数组
+
+AI 写入的是用户当前画布上的**普通 tldraw 形状**（带 `meta.dshAgent` 标记），和用户自己的笔迹/形状在同一块画布里：用户可以继续画、选中、移动、改文字、删除；每次 AI 写入可被用户 **Ctrl+Z 一步撤销**。
 
 | `op` | 字段 | 说明 |
 |---|---|---|
-| `note` | `text, x, y, color?, size?` | 便签（text 必填） |
-| `text` | `text, x, y, color?, size?` | 纯文字（text 必填） |
-| `shape` | `shape, x, y, w, h, text?, color?, fill?, size?` | 图形：rectangle / ellipse / triangle / diamond / cloud / star / heart / pentagon / hexagon / octagon / oval / rhombus / trapezoid / check-box / x-box |
-| `arrow` | `x1, y1, x2, y2` 或 `from:[x,y], to:[x,y]`，`text?, color?` | 箭头（可选标签） |
-| `brush_text` | `text, x, y, fontSize?, fontFamily?, color?, size?, strokeScale?` | **真实画笔手写**：字体栅格化→骨架细化→生成多条 freehand draw 笔迹（不是图片）；默认华文行楷 fontSize 260，可写书法/标题 |
-| `art_text` | `text, x, y, fontSize?, fontFamily?, color?` | 艺术字图片（一般用 brush_text 更自然） |
-| `delete` | `ids: string[]` | 删除指定形状（通常是之前的 AI 形状或用户点名要删的） |
-| `clear_agent` | 无 | 删除**所有由 AI 写入**的形状，用户自己的笔迹/形状不受影响 |
+| `note` | `text, x, y, color?, size?` | 便签（默认黄色） |
+| `text` | `text, x, y, color?, size?` | 文字（默认蓝色） |
+| `shape` | `shape, x, y, w, h, text?, color?, fill?, size?` | 图形；shape 支持 rectangle / ellipse / triangle / diamond / cloud / star / heart / pentagon / hexagon / octagon / oval / rhombus / trapezoid / check-box / x-box |
+| `arrow` | `x1,y1,x2,y2` 或 `from:[x,y],to:[x,y]`，`text?, color?` | 箭头（可带标签；不自动绑定到形状） |
+| `brush_text` | `text, x, y, fontSize?, fontFamily?, color?, size?, strokeScale?` | **真实画笔笔迹写文字/书法**：字体轮廓栅格化→骨架细化→生成多条 freehand `draw` 形状（不是图片）；默认华文行楷、fontSize 260、xl 笔宽、strokeScale 1.5 |
+| `art_text` | `text, x, y, fontSize?, fontFamily?, color?` | 把文字渲染成透明 PNG 作为图片形状插入（装饰字/高保真字形用；一般笔迹请用 `brush_text`） |
+| `delete` | `ids: string[]` | 删除指定形状（只删你创建过的，或用户明确点名要删的） |
+| `clear_agent` | 无 | 删除所有 `meta.dshAgent` 标记的 AI 写入形状；**不会动用户自己的笔迹/形状** |
 
-- 坐标用**页面坐标**（x 向右、y 向下，单位像素）。写入前先读一次 `whiteboard_canvas`，选在没有遮挡的位置放标注；可用 `viewport.visiblePageBounds` 保证写的内容在当前屏幕内可见。
-- 单次最多 100 个操作；`timeout_ms` 默认 15000ms；软件未运行时写入会明确报错。
-- 用户说“帮我标一下/给这个草图加说明/加个便签/把要点贴到白板上”时，先读画布，再用 `{action:"write", items:[...]}`；写完后简短说明写了哪些东西及位置，并告知可 Ctrl+Z 撤销。
-- 只是想让 AI 分析时**不要擅自写入**；写入应服务用户明确意图。
+其他参数：
 
-## 兜底：直接读导出文件
+- `timeout_ms`：写回等待软件执行的最长时间，默认 15000ms（2s~60s）。
+- 单次 `items` 最多 100 项；写入按顺序执行。
+- 坐标是**页面坐标**：x 向右、y 向下，单位像素；`bounds` 为 `{x,y,w,h}`（左上角 x,y）。
+- 颜色可用 tldraw 调色板：`black, grey, blue, light-blue, yellow, orange, green, light-green, red, light-red, violet, light-violet, white`；`size` 为 `s|m|l|xl`。
 
-- 目录：`%APPDATA%\离线白板\agent`（本机 `C:\Users\55056\AppData\Roaming\离线白板\agent`）
-- `current.json` — 结构化画布，`format: "dsh-whiteboard-canvas-v1"`：`board`、`viewport`、`summary`、`shapes`、`ink`、`connections`、`artifacts`、`selectedShapeIds`
-- `current.png` / `current.svg` — 当前画布渲染图（PNG 最长边最多 1600px）
-- `boards-index.json` 与 `boards/<id>.json|png|svg` — 多白板索引与副本
-- 有视觉时可用 read_image 读 `current.png`
+### 1.3 返回值与错误
 
-## 读懂画布的建议
+- `action:"read"` 返回文本 JSON；`include_image:true` 时会多一个 `image` 内容块（PNG）和一个路径文本块。
+- `action:"write"` 返回 JSON：`ok`、`createdShapeIds`、`deletedShapeIds`、`errors?`、`message`、`_note`。
+- 写入失败（软件未运行 / 心跳过期 / 超时 / 非法操作）会返回 `isError:true` 和中文错误信息。
+- **超时后不要立即重试**：先 `action:"read"` 看画布上是否已出现你要写的内容；确认没有再用新的写入重试，避免重复。
 
-- **先看渲染图再看 JSON**：手绘草图 / 游戏 UI 用 PNG 理解整体布局；JSON 拿准确的文字、坐标、分组与关系。
-- 坐标：页面坐标，x 向右、y 向下；`bounds` 是 `{x,y,w,h}`（x,y 左上角）。`viewport.visiblePageBounds` 是当前屏幕可见区域。
-- 文字：`summary.texts` / `shapes[].text` 是便签、文本、图形标签、箭头标签的文字。
-- 连线：`connections[].fromId → toId` 是箭头/绑定关系，对应 `shapes` 的 id。
-- 手绘笔迹：`ink[]` 每项 `bounds` 是包围盒，`sampledPoints` 是简化折线（最多 16 点），`pointCount` 是原始点数；`summary.regions` 按邻近关系把笔迹/形状聚成区域。
-- 选中：`selectedShapeIds` 是用户当前选中的形状；用户说“这个/选中的”优先看它。
+---
 
-## 数据新鲜度与边界
+## 2. 读懂的画布数据：字段速查
 
-- 软件自动导出：内容/视口/选中变化后静默约 1.5 秒写盘（PNG 渲染稍慢）。返回的 `_mcp.dataAgeMs` 是文件年龄。
-- 文件不存在或 `dataAgeMs` 很大（>30s）：先提醒用户打开「离线白板」软件、确认画面，再等 1~2 秒重试；不要直接断定画布为空。
-- 导出的是**当前白板**（用户正在看的那块）；多白板索引在 `boards-index.json`，单板副本在 `agent/boards/`。
-- 写入命令走 `agent/commands` → 渲染层执行 → `agent/results`；软件未运行（心跳 `app-heartbeat.json` 过期）时写入工具会直接报错，不会凭空成功。
-- `clear_agent` 只删 `meta.dshAgent` 标记的形状；`delete` 按 id 删除，谨慎使用。
+`action:"read"` 的 full JSON（`format: "dsh-whiteboard-canvas-v1"`）：
+
+| 字段 | 内容 |
+|---|---|
+| `board` | `{ id, name }` 当前白板 |
+| `exportedAt` | 导出时间 ISO；`_mcp.dataAgeMs` 是文件年龄（ms） |
+| `units` | 坐标说明：页面坐标，原点在页面原点，x→右、y→下 |
+| `viewport` | `camera {x,y,z}`、`screen {x,y,w,h}`、`visiblePageBounds {x,y,w,h}`（用户现在屏幕里能看到的区域） |
+| `selectedShapeIds` | 用户当前选中的形状 id（用户说“这个/选中的”时优先看它） |
+| `summary.totalShapes` / `counts` | 总数与按类型计数（draw / note / text / geo / arrow / image 等） |
+| `summary.inkCount` / `textCount` | 手绘笔迹数 / 带文字形状数 |
+| `summary.totalBounds` | 所有内容的总包围盒 |
+| `summary.texts` | 所有有文字的形状及文字（便签、文本、图形标签、箭头标签） |
+| `summary.regions` | 按邻近关系（包围盒扩展 16px 重叠）聚类的区域：`id, bounds, shapeIds, shapeCount, textCount` |
+| `shapes[]` | 非笔迹形状：`id,type,order,bounds,rotation,color,opacity,locked,parentId,frame?,text?`；geo 另有 `geo,w,h,fill,dash,size`；arrow/line 有 `start/end` 页面坐标；image 有 `assetId, asset`；frame 有 `name,w,h` |
+| `ink[]` | 每条手绘笔迹（draw）：`id, bounds, color, size, pointCount, sampledPoints`（最多 16 点简化折线，页面坐标） |
+| `connections[]` | 箭头/绑定：`id, type, fromId, toId, props`（`toId` 对应 `shapes[].id`） |
+| `artifacts` | `image: {format,width,height,file}`、`svg: {format,file}` |
+
+`action:"read", mode:"summary"` 只返回精简版：`format/exportedAt/board/viewport/selectedShapeIds/summary/artifacts/_mcp`（没有 `shapes/ink/connections`）。
+
+**读图与读 JSON 的分工**
+
+- 看整体布局、手绘草图、UI 草图长什么样 → 一定要 `include_image:true`，用视觉理解 PNG。
+- 拿准确文字、坐标、尺寸、分组、绑定关系 → 用 JSON 的 `shapes` / `summary.texts` / `connections` / `regions`。
+- 只有 `ink` 手绘笔迹、没有 text 时：不要假装读懂了笔迹含义。文本模型可以如实说“画布上有 N 条手绘笔迹，分布在 M 个区域（列出各区域包围盒），但我无法从纯笔迹判断具体画的是什么”；建议用户用便签/文字标注或换用视觉模型。
+- 判断空间位置：用 `viewport.visiblePageBounds` 找屏幕可见区域；用 `summary.totalBounds` 找内容整体范围；用 `regions` 找内容块。
+
+---
+
+## 3. 典型任务工作流
+
+### 3.1 “看看我白板上画了什么 / 分析我的游戏 UI 布局”
+
+1. 调 `whiteboard_canvas`：`{ "action": "read", "include_image": true }`（或先用 `mode:"summary"` 省 token）。
+2. 若有 `include_image`：
+   - 视觉模型：结合 PNG 描述整体布局，再用 `summary.texts` / `shapes` / `regions` 引用具体文字和坐标。
+   - 文本模型/无图像输入：使用 `summary` / `shapes` / `regions` 做结构化描述，并说明看不到手绘细节。
+3. 回答时引用具体元素：文字内容、类型、大致位置（如左上/右下，用页面坐标说明）、区域聚类、连线关系；不要把 `ink.sampledPoints` 的原始坐标直接背给用户，转化成自然语言布局描述。
+4. 数据年龄 `_mcp.dataAgeMs` 过大（>30s）或文件缺失时：提醒用户先打开「离线白板」软件并确认画面，等 1~2 秒再重试；**不要直接断言白板为空**。
+
+### 3.2 “帮我在白板上加便签 / 标注 / 说明 / 箭头”
+
+1. 先读画布（至少 `mode:"summary"` 或默认 full），拿到：
+   - 可见区域 `viewport.visiblePageBounds`（用户能立刻看到）；
+   - 各形状 id、文字、`bounds`、`summary.totalBounds`；
+   - 避免遮挡已有内容。
+2. 选位置：在内容旁边/下方留白，或放在可见区域中心附近；x,y 用页面坐标。
+3. 一次 `action:"write"` 写入所有 `items`（一个批次 = 用户一次 Ctrl+Z 撤销）。
+   - 给某个形状加说明：便签/文字放它右边或下方，必要时加 `arrow` 指向它（箭头不绑定，靠坐标对齐）。
+   - 位置不确定时先读回确认。
+4. 告诉用户你写了什么、大概位置，以及可按 Ctrl+Z 撤销；如需清理可调用 `clear_agent`。
+
+示例：
+
+```json
+{
+  "action": "write",
+  "items": [
+    { "op": "note", "text": "这里是血条", "x": 300, "y": 500 },
+    { "op": "note", "text": "这是设置按钮", "x": 760, "y": 640 },
+    { "op": "arrow", "x1": 520, "y1": 540, "x2": 620, "y2": 600, "text": "点击区域" }
+  ]
+}
+```
+
+### 3.3 “在我下面写点书法 / 用笔写几个字”
+
+1. 先读画布，取 `summary.totalBounds` 底边 `bottom = bounds.y + bounds.h`；取可见区域中心 x：
+   `cx = viewport.visiblePageBounds.x + viewport.visiblePageBounds.w / 2`。
+2. 估算宽高：`fontSize` 默认 260（每字约一个 fontSize 宽）；N 字约宽 `N * fontSize`，每行高约 `fontSize * 1.3`。
+   放在内容下方：`x = cx - (N * fontSize) / 2`，`y = bottom + 120`；确保在 `visiblePageBounds` 内。
+3. 调 `action:"write"`，`op:"brush_text"`：
+   ```json
+   { "op": "brush_text", "text": "江山如画", "x": -3000, "y": 2250, "fontSize": 260, "color": "black", "size": "xl", "strokeScale": 1.5 }
+   ```
+   多行用 `\n`（每行独立骨架化）。
+4. 字体：默认 `"STXingkai"`（华文行楷）；可用 `fontFamily` 指定本机字体如 `"STKaiti"`（楷体）、`"STLiti"`（隶书）、`"FZShuTi"`（舒体）、`"STSong"`（宋体）。本机没有专门的瘦金体/宋金体字体。
+5. `brush_text` 是真实 freehand 笔迹（draw 形状），不是图片；笔画数可能很多（8 字约 160 条笔迹）。它用骨架中心线 + 统一笔宽，**会丢失字体粗细/顿挫**，不要向用户宣称书法级还原。
+6. 若用户要的是“图片字”/保真字形，可用 `art_text`（透明 PNG 图片形状）；但这**不是用笔写**，若用户强调“用画笔写”就不要用 `art_text`。
+7. 写完后简要告知写了什么、位置、用了什么字体；用户可 Ctrl+Z 撤销或让 AI `clear_agent`。
+
+### 3.4 “把便签整理一下 / 归类 / 加分组标题”
+
+- 读 full JSON，看 `summary.texts`、`shapes`（note/text/geo 的 `bounds`）、`summary.regions`。
+- 可新增 `text`/`geo` 标题或框（`shape` 用 rectangle + `fill:"none"`）标注分组；可写 `note` 汇总；不要擅自删除用户原有便签。
+- 如需移动已有形状：当前写回工具没有 move/update op，只能新增；如需修改请告诉用户手动调整。
+
+### 3.5 “把 AI 写的东西清掉 / 撤销”
+
+- 清理所有 AI 写入：`{ "action": "write", "items": [ { "op": "clear_agent" } ] }`（只删 `meta.dshAgent`，不动用户笔迹）。
+- 只删指定内容：`delete` + `ids`（ids 取自之前写入返回的 `createdShapeIds`，或读画布确认）。
+- 如果用户只是想撤销最近一次操作：提示用户按 **Ctrl+Z**（每次 AI 写入已合并为一步撤销），或由用户确认后再调用 `clear_agent`。
+
+### 3.6 多白板场景
+
+- 读工具/导出只针对**当前活跃白板**（用户正在看的那块）。
+- `%APPDATA%\离线白板\agent\boards-index.json` 有白板列表，`agent\boards\<id>.json|png|svg` 有各白板副本；但 MCP 写回只作用于当前活跃白板。
+- 如果用户要求对其他白板操作：请用户先在白板面板切换到那块白板，再调用工具。
+
+---
+
+## 4. 兜底与故障处理
+
+### 4.1 MCP 工具不可用时的兜底
+
+若当前会话没有 `whiteboard_canvas` 工具（MCP 未挂载/新安装未新开会话）：
+
+- 直接读取本机导出文件（路径：`%APPDATA%\离线白板\agent\`）：
+  - `current.json`（结构化画布，字段同上）
+  - `current.png` / `current.svg`（渲染图；有视觉能力时用 read_image）
+  - `boards-index.json` / `boards\<id>.*`
+- 路径在本机为 `C:\Users\55056\AppData\Roaming\离线白板\agent\`；其他用户用 `$env:APPDATA\离线白板\agent\`。
+- 兜底路径只能读，不能写；写入需 MCP 工具与软件运行。
+- 新开会话后工具应出现（MCP server 名称 `whiteboard`）。
+
+### 4.2 常见错误与处理
+
+| 现象 | 原因/处理 |
+|---|---|
+| `未找到画布导出文件` | 软件未启动，或刚启动还没导出；请用户打开「离线白板」并等待 2 秒重试 |
+| `dataAgeMs` 很大（>30s） | 用户可能刚改动画布还没导出（约 1.5s 防抖）；等待/重读；或确认软件窗口未最小化到后台无响应 |
+| 写入返回 `无法写入：离线白板软件未运行或未响应` | `app-heartbeat.json` 过期（软件没开/卡住）；请用户打开或恢复软件后重试 |
+| 写入超时（15000ms） | 命令已撤回；先读画布确认是否已经写入（避免重复），再决定是否重试或请用户检查软件 |
+| 返回 `ok:false` + `errors` | 查看 `errors` 里的 `index`/`error`；检查 op 字段与必填项（如 note/text 需要 text 与 x,y） |
+| 没有 `whiteboard_canvas` 工具 | 新开 DSH 会话；确认 `@local/offline-whiteboard-mcp` 已启用；MCP 进程可能需重启 |
+| 图片看不到 | 当前模型可能不支持图像输入；使用 JSON 的结构化信息并说明限制，不要编造草图内容 |
+
+### 4.3 数据新鲜度
+
+- 软件在画布内容/视口/选中变化静默约 **1.5 秒**后导出 `current.json/png/svg`；PNG 渲染稍慢。
+- 每次读取返回 `_mcp.dataAgeMs`（文件年龄）；超过 30 秒视为可能过时，先重读或提醒用户。
+- 写入成功后画布会立即更新，但导出文件要等约 1.5 秒后刷新；需要确认可稍等再 `read`。
+
+---
+
+## 5. 安全与边界
+
+- **只读优先**：分析类请求不要写入；写入必须服务用户明确意图（“帮我加/标/写/整理”）。
+- **不覆盖用户内容**：新增形状放在空白处/可见区域内，避免压住用户笔迹或覆盖已有便签；优先读 `viewport.visiblePageBounds` 和 `summary.totalBounds`。
+- **`delete` 慎用**：仅删除自己确认由 AI 创建的形状（用 `createdShapeIds` 或先读画布确认 id）；不要删用户的笔迹/形状。
+- **`clear_agent`**：只删 `meta.dshAgent` 的 AI 形状，用户内容不受影响；执行前最好确认用户意图。
+- **不要虚报结果**：写回成功以工具返回为准；不要声称“已写入”但没调用工具或工具报错。
+- **隐私**：所有数据在本机 `%APPDATA%\离线白板\`；MCP 服务不联网；不要把白板内容发送到外部服务（除非用户明确要求且平台允许）。
+- **`brush_text` 局限**：骨架化+统一笔宽，效果可读但非书法级；不要过度承诺。`art_text` 是图片形状，不是画笔笔迹。
+- **当前写回不支持**：移动/修改已有形状、写回其他非活跃白板、自动绑定箭头到形状；需要时提醒用户手动操作或说明限制。
+
+---
+
+## 6. 快速参考卡
+
+```
+# 读（默认 full 结构化 + 可选图）
+whiteboard_canvas { action:"read", include_image:true }
+whiteboard_canvas { action:"read", mode:"summary" }
+whiteboard_canvas { action:"read", include_ink:false, include_connections:false }
+
+# 写（一次调用 = 一次可撤销操作）
+whiteboard_canvas { action:"write", items:[
+  { op:"note", text:"说明", x:100, y:100 },
+  { op:"text", text:"标题", x:100, y:260 },
+  { op:"shape", shape:"rectangle", x:100, y:320, w:180, h:80, text:"按钮" },
+  { op:"arrow", x1:280, y1:360, x2:380, y2:360, text:"指向" },
+  { op:"brush_text", text:"江山如画", x:-3000, y:2250, fontSize:260 },
+  { op:"delete", ids:["shape:..."] },
+  { op:"clear_agent" }
+] }
+```
+
+**判断坐标的小贴士**
+
+- `viewport.visiblePageBounds`：用户当前屏幕能看到的区域 → 优先把新内容放在这里面。
+- `summary.totalBounds`：所有内容的总范围 → 放在 `y = totalBounds.y + totalBounds.h + 120` 就是“在内容下方”。
+- 每个形状的 `bounds` 是页面坐标 `{x,y,w,h}`；`note` 默认约 200×200，`geo` 由你给 `w,h` 决定。
+- 多个元素用同一基线/列对齐；留出 20~40px 间距；批量写用多个 `items` 一次完成。
