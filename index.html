@@ -46,6 +46,21 @@
         -webkit-user-select: none;
       }
 
+      /* ---- 局部擦除光标圈 ---- */
+      .dsh-eraser-cursor {
+        position: fixed;
+        border-radius: 50%;
+        border: 2px solid rgba(37, 99, 235, 0.65);
+        background: rgba(37, 99, 235, 0.08);
+        pointer-events: none;
+        z-index: 400;
+        transition: opacity 0.1s;
+      }
+      .tl-theme__dark .dsh-eraser-cursor {
+        border-color: rgba(122, 167, 255, 0.7);
+        background: rgba(122, 167, 255, 0.08);
+      }
+
       /* ---- 自定义工具条(白板列表 / 背景 / 帮助) ---- */
       .dsh-app { position: fixed; inset: 0; }
       .dsh-toolbar {
