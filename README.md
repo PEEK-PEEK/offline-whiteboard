@@ -80,6 +80,8 @@
 | `text` | `text, x, y, color?, size?` |
 | `shape` | `shape, x, y, w, h, text?, color?, fill?, size?` |
 | `arrow` | `x1,y1,x2,y2`(或 `from`/`to`),`text?, color?` |
+| `brush_text` | `text, x, y, fontSize?, fontFamily?, color?, size?, strokeScale?` — 用真实 freehand 画笔笔迹写书法/文字（字体骨架化为多笔 draw，不是图片） |
+| `art_text` | `text, x, y, fontSize?, fontFamily?, color?` — 渲染为透明 PNG 图片形状（一般用 `brush_text` 更自然） |
 | `delete` | `ids:[...]` |
 | `clear_agent` | 删除所有 AI 写入的形状(不动用户自己的笔迹) |
 

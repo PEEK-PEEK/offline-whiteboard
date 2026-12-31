@@ -35,6 +35,8 @@ AI 写入是画布上的**普通 tldraw 形状**（默认黄色便签 / 蓝色�
 | `text` | `text, x, y, color?, size?` | 纯文字（text 必填） |
 | `shape` | `shape, x, y, w, h, text?, color?, fill?, size?` | 图形：rectangle / ellipse / triangle / diamond / cloud / star / heart / pentagon / hexagon / octagon / oval / rhombus / trapezoid / check-box / x-box |
 | `arrow` | `x1, y1, x2, y2` 或 `from:[x,y], to:[x,y]`，`text?, color?` | 箭头（可选标签） |
+| `brush_text` | `text, x, y, fontSize?, fontFamily?, color?, size?, strokeScale?` | **真实画笔手写**：字体栅格化→骨架细化→生成多条 freehand draw 笔迹（不是图片）；默认华文行楷 fontSize 260，可写书法/标题 |
+| `art_text` | `text, x, y, fontSize?, fontFamily?, color?` | 艺术字图片（一般用 brush_text 更自然） |
 | `delete` | `ids: string[]` | 删除指定形状（通常是之前的 AI 形状或用户点名要删的） |
 | `clear_agent` | 无 | 删除**所有由 AI 写入**的形状，用户自己的笔迹/形状不受影响 |
 
