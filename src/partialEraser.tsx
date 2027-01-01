@@ -19,7 +19,7 @@ import {
   type TLShape,
   type TLShapeId,
 } from 'tldraw'
-import { isCanvasShapeHidden, isInkCanvasEnabled, liveEraseBegin, liveEraseSegment, liveEraseEnd } from './inkCanvas'
+import { isCanvasShapeHidden, isInkCanvasActive, isInkCanvasEnabled, liveEraseBegin, liveEraseSegment, liveEraseEnd } from './inkCanvas'
 import {
   applicableEraseShapesForDraw,
   eraseMasksForDrawShape,
@@ -50,7 +50,10 @@ function useCanvasMode(): boolean {
       window.addEventListener(INK_CANVAS_CHANGE, onChange)
       return () => window.removeEventListener(INK_CANVAS_CHANGE, onChange)
     },
-    () => isInkCanvasEnabled(),
+    // 必须同时反映「引擎已挂载」和「当前启用 Canvas 模式」：
+    // 重载恢复的笔迹会在 mountInkCanvas 之前渲染一次；若快照只读 isInkCanvasEnabled()，
+    // 挂载时广播事件后的快照值不变，React 会 bail out 不重渲染，导致 SVG DOM 永久残留在瓦片上重复渲染大板极卡。
+    () => isInkCanvasActive() && isInkCanvasEnabled(),
     () => false,
   )
 }

@@ -213,7 +213,8 @@ export function isInkCanvasActive(): boolean { return mounted }
 /* ================= 瓦片引擎 ================= */
 
 const TILE_PX = 768
-const MAX_TILE_BYTES = 96 * 1024 * 1024
+const MAX_TILE_BYTES = 128 * 1024 * 1024
+const GRID_CELL = 512
 const BUCKETS = [0.125, 0.177, 0.25, 0.354, 0.5, 0.707, 1, 1.414, 2, 2.5, 3, 4]
 const TILE_PAD = 12
 
@@ -240,6 +241,7 @@ type Tile = {
 
 type Bounds = Aabb
 type BandGroup = { key: string; shapes: TLShape[]; afterId: TLShapeId | null; beforeId: TLShapeId | null }
+type BandGrid = { cells: Map<string, TLShape[]>; oversized: TLShape[]; sourceRefs: TLShape[] }
 
 type Stats = {
   enabled: boolean
@@ -305,6 +307,9 @@ class InkEngine {
   private liveStrokes: EraseStroke[] = []
   private liveBounds: Bounds | null = null
   private visibleKeys = new Set<string>()
+  private bandGrids = new Map<string, BandGrid>()
+  private zCache = new Map<string, number>()
+  private zDirty = true
 
   private hotVecIds: string[] = []
   private hotSet = new Set<string>()
@@ -384,18 +389,94 @@ class InkEngine {
   }
 
   private evictIfNeeded() {
-    const targetBytes = this.tileBytes > MAX_TILE_BYTES * 1.5 ? 0 : MAX_TILE_BYTES
-    while (this.tileBytes > MAX_TILE_BYTES && this.tiles.size > 1) {
+    if (this.tileBytes <= MAX_TILE_BYTES) return
+    // 只淘汰当前帧不可见的旧瓦片；若可见瓦片总量本身就超过上限，宁可短暂超出也绝不在帧内把
+    // 刚画好的可见瓦片丢掉再重建（那会形成每帧全量重建 + 疯狂分配 canvas 的 4fps 死循环）。
+    while (this.tileBytes > MAX_TILE_BYTES && this.tiles.size > 0) {
       let victimKey: string | null = null
       let victim: Tile | null = null
       for (const [key, t] of this.tiles) {
-        if (targetBytes > 0 && this.visibleKeys.has(key)) continue
+        if (this.visibleKeys.has(key)) continue
         if (!victim || t.lastUsed < victim.lastUsed) { victim = t; victimKey = key }
       }
       if (!victim || !victimKey) break
       this.tileBytes -= victim.bytes
       this.tiles.delete(victimKey)
     }
+  }
+
+  /** 该笔迹在本帧是否只由矢量层绘制（未完成 / hot 热层） */
+  private isVectorOnlyShape(shape: TLShape, vectorOnly: Set<string>): boolean {
+    if (vectorOnly.has(shape.id)) return true
+    const p = shape.props as unknown as { isComplete?: boolean } | undefined
+    return p?.isComplete === false
+  }
+
+  /**
+   * 构建/复用某 band 的空间网格。
+   * 正确性铁律：不能依赖异步 store.listen / handleDiff 的时序（长笔自动分段那一帧可能先于监听回调到达，
+   * 会让「刚完成的笔迹」既不在旧网格瓦片、又不在 hotSet 矢量层而整帧消失）。这里每帧同步比对
+   * band.shapes 中可烘焙笔迹的记录引用序列（TL 记录不可变，任何 props/位置/完成状态变化都是新对象），
+   * 一有变化当帧立即重建，既保住 O(1) 瓦片查询又绝不出现空窗帧。
+   */
+  private ensureBandGrid(band: BandGroup, vectorOnly: Set<string>): BandGrid {
+    const existing = this.bandGrids.get(band.key)
+    if (existing) {
+      let idx = 0
+      let same = true
+      for (const s of band.shapes) {
+        if (this.isVectorOnlyShape(s, vectorOnly)) continue
+        if (idx >= existing.sourceRefs.length || existing.sourceRefs[idx] !== s) { same = false; break }
+        idx++
+      }
+      if (same && idx === existing.sourceRefs.length) return existing
+    }
+    const cells = new Map<string, TLShape[]>()
+    const oversized: TLShape[] = []
+    const sourceRefs: TLShape[] = []
+    for (const shape of band.shapes) {
+      if (this.isVectorOnlyShape(shape, vectorOnly)) continue
+      const bd = this.getBounds(shape.id)
+      if (!bd) continue
+      sourceRefs.push(shape)
+      const x0 = bd.minX - TILE_PAD, y0 = bd.minY - TILE_PAD, x1 = bd.maxX + TILE_PAD, y1 = bd.maxY + TILE_PAD
+      const cx0 = Math.floor(x0 / GRID_CELL), cy0 = Math.floor(y0 / GRID_CELL)
+      const cx1 = Math.floor(x1 / GRID_CELL), cy1 = Math.floor(y1 / GRID_CELL)
+      if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 64) { oversized.push(shape); continue }
+      for (let cy = cy0; cy <= cy1; cy++) {
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const k = cx + ',' + cy
+          let arr = cells.get(k)
+          if (!arr) { arr = []; cells.set(k, arr) }
+          arr.push(shape)
+        }
+      }
+    }
+    const g: BandGrid = { cells, oversized, sourceRefs }
+    this.bandGrids.set(band.key, g)
+    return g
+  }
+
+  /** 只返回可能与该瓦片相交的烘焙笔迹候选（网格已排除本帧矢量层笔迹） */
+  private queryBandGrid(g: BandGrid, x0: number, y0: number, x1: number, y1: number): TLShape[] {
+    const out: TLShape[] = []
+    if (!g.cells.size && !g.oversized.length) return out
+    const seen = new Set<TLShape>()
+    const cx0 = Math.floor(x0 / GRID_CELL), cy0 = Math.floor(y0 / GRID_CELL)
+    const cx1 = Math.floor(x1 / GRID_CELL), cy1 = Math.floor(y1 / GRID_CELL)
+    for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const arr = g.cells.get(cx + ',' + cy)
+        if (!arr) continue
+        for (const sh of arr) {
+          if (!seen.has(sh)) { seen.add(sh); out.push(sh) }
+        }
+      }
+    }
+    for (const sh of g.oversized) {
+      if (!seen.has(sh)) { seen.add(sh); out.push(sh) }
+    }
+    return out
   }
 
   /** 绘制一条带擦除遮罩的笔迹到 scratch 再合成（只擦自身，不穿透其它笔迹）；无遮罩直接画到目标 ctx */
@@ -481,22 +562,23 @@ class InkEngine {
     ctx.restore()
   }
 
-  /**
-   * 构建（或校验复用）一张瓦片：瓦片里必须【恰好且仅】包含 tileShapes 且各以其当前 props 引用绘制。
-   * 只要有一张旧缓存瓦片是在笔迹未完成/在 hotSet 时建的（缺少它），size/引用比较就会判 miss 并重建这张瓦片——
-   * 从机制上保证同一 band 内不会出现「部分瓦片画 A、部分瓦片没画 A」而矢量层又跳过 A 的空窗帧。
-   */
-  private buildTile(band: BandGroup, tx: number, ty: number, bucket: number, tilePage: number, zoom: number, dark: boolean, vectorOnly: Set<string>): Tile {
+  private buildTile(band: BandGroup, grid: BandGrid, tx: number, ty: number, bucket: number, tilePage: number, zoom: number, dark: boolean, vectorOnly: Set<string>): Tile | null {
     const key = this.tileKey(band.key, tx, ty, bucket)
     const x0 = tx * tilePage, y0 = ty * tilePage, x1 = x0 + tilePage, y1 = y0 + tilePage
     const tileShapes: TLShape[] = []
-    for (const shape of band.shapes) {
+    const candidates = this.queryBandGrid(grid, x0, y0, x1, y1)
+    for (const shape of candidates) {
       if (vectorOnly.has(shape.id)) continue
       if (!shape.props || (shape.props as unknown as { isComplete?: boolean }).isComplete === false) continue
       const bd = this.getBounds(shape.id)
       if (!bd) continue
       if (bd.maxX + TILE_PAD < x0 || bd.minX - TILE_PAD > x1 || bd.maxY + TILE_PAD < y0 || bd.minY - TILE_PAD > y1) continue
       tileShapes.push(shape)
+    }
+    if (!tileShapes.length) {
+      const stale = this.tiles.get(key)
+      if (stale) { this.tileBytes -= stale.bytes; this.tiles.delete(key) }
+      return null
     }
 
     const now = performance.now()
@@ -568,6 +650,7 @@ class InkEngine {
     const handleAdded = (s: TLShape) => {
       if (!s || s.typeName !== 'shape') return
       this.boundsCache.delete(s.id)
+      this.zDirty = true
       if (isEraseShape(s)) {
         this.invalidateEraseBounds(s)
         return
@@ -576,7 +659,9 @@ class InkEngine {
         const p = s.props as unknown as { isComplete?: boolean }
         if (p.isComplete === false) return
         this.addHotVec(String(s.id))
-      }
+      } else {
+        // 新增非笔迹对象会拆分 band（band.key 变化），其 z 顺序也可能改变
+        }
       // 非笔迹新增由 drawFrame 实时 computeBands 自动换 band 锚点键，瓦片零清理
     }
 
@@ -585,21 +670,23 @@ class InkEngine {
       this.removeHotVec(String(s.id))
       const oldB = this.boundsCache.get(s.id)
       this.boundsCache.delete(s.id)
+      this.zDirty = true
       if (isEraseShape(s)) {
         this.invalidateEraseBounds(s)
         return
       }
       if (isCanvasInkSupported(s)) {
-        invalidateBounds.push(oldB === undefined ? this.boundsOfRawShape(s) : oldB)
+          invalidateBounds.push(oldB === undefined ? this.boundsOfRawShape(s) : oldB)
       } else {
         // Frame/Group 删除可能改变后代笔迹 parentId → 仅清 boundsCache 并失效其原范围（不清全库）
         this.boundsCache.clear()
-        if (oldB) invalidateBounds.push(oldB)
+          if (oldB) invalidateBounds.push(oldB)
       }
     }
 
     const handleUpdated = (from: TLShape, to: TLShape) => {
       if (!to || to.typeName !== 'shape') return
+      if (from && from.index !== to.index) this.zDirty = true
       if (isEraseShape(to)) {
         this.invalidateEraseBounds(to)
         return
@@ -627,7 +714,7 @@ class InkEngine {
             // 从 DOM 回退状态变为瓦片支持态：失效旧/新位置瓦片
             if (cachedOld) invalidateBounds.push(cachedOld)
           }
-          return
+        return
         }
         if (wasComplete && nowComplete && !this.hotSet.has(String(to.id))) {
           // 已烘焙笔迹的位置/属性/擦除相关更新：只失效旧+新范围瓦片
@@ -644,7 +731,7 @@ class InkEngine {
           // 若移动的是容器（Frame/Group 含子笔迹），只失效其移动前后覆盖范围；普通便签/文字无瓦片像素依赖
           const hasDrawChildren = this.hasInkDescendant(to.id)
           this.boundsCache.clear()
-          if (hasDrawChildren) {
+              if (hasDrawChildren) {
             const nb = this.editor.getShapePageBounds(to.id)
             if (nb) {
               const dx = (from.x as number) - (to.x as number)
@@ -706,6 +793,7 @@ class InkEngine {
     while (this.hotVecIds.length > this.HOT_VEC_CAP) {
       const oldId = this.hotVecIds.shift()!
       this.hotSet.delete(oldId)
+      // 热层笔迹交还瓦片烘焙时必须刷新空间网格，否则新笔迹不在网格里会漏画
       const b = this.getBounds(oldId)
       this.invalidateTilesInBounds(b || null)
     }
@@ -861,8 +949,8 @@ class InkEngine {
     return host
   }
 
-  private syncBandGridCanvas(
-    c: HTMLCanvasElement, bx0: number, by0: number, tilePage: number,
+  private syncBandTileCanvas(
+    c: HTMLCanvasElement, tx0: number, ty0: number, tilePage: number,
     txCount: number, tyCount: number, zIndex: number,
   ) {
     const pw = txCount * TILE_PX
@@ -870,12 +958,26 @@ class InkEngine {
     const bwPage = txCount * tilePage
     const bhPage = tyCount * tilePage
     if (c.width !== pw || c.height !== ph) { c.width = pw; c.height = ph }
-    const sl = bx0 + 'px', st = by0 + 'px', sw = bwPage + 'px', sh = bhPage + 'px', sz = String(zIndex)
+    const sl = (tx0 * tilePage) + 'px', st = (ty0 * tilePage) + 'px', sw = bwPage + 'px', sh = bhPage + 'px', sz = String(zIndex)
     if (c.style.left !== sl) c.style.left = sl
     if (c.style.top !== st) c.style.top = st
     if (c.style.width !== sw) c.style.width = sw
     if (c.style.height !== sh) c.style.height = sh
     if (c.style.zIndex !== sz) c.style.zIndex = sz
+  }
+
+  /** 按需查询并缓存形状 DOM 的 z-index（只为 band 边界对象查询，不再每帧扫全页 4000+ DOM 节点） */
+  private lookupShapeZ(host: HTMLElement, id: string): number | undefined {
+    if (this.zCache.has(id)) return this.zCache.get(id)
+    try {
+      const esc = id.replace(/["\\]/g, '\\$&')
+      const el = host.querySelector('[data-shape-id="' + esc + '"]') as HTMLElement | null
+      if (el) {
+        const z = Number.parseFloat(el.style.zIndex)
+        if (Number.isFinite(z)) { this.zCache.set(id, z); return z }
+      }
+    } catch {}
+    return undefined
   }
 
   drawFrame() {
@@ -890,6 +992,8 @@ class InkEngine {
       this.dark = dark
       this.tilePage = TILE_PX / bucket
     }
+    // 空间网格由 ensureBandGrid 每帧按记录引用序列同步校验，不依赖 handleDiff 的异步时序
+    if (this.zDirty) { this.zCache.clear(); this.zDirty = false }
     // 每次真正绘制帧同步读取 store 计算当前 bands（与 drawFrame 处于同一 store 时刻，增删笔迹/重排绝不落后一帧）
     const bands = this.computeBands()
     const vpB = ed.getViewportPageBounds()
@@ -897,25 +1001,32 @@ class InkEngine {
     const host = this.ensureBands(bands.length)
     if (!host) return
 
-    const zById = new Map<string, number>()
-    for (const el of host.querySelectorAll('[data-shape-id]')) {
-      const id = el.getAttribute('data-shape-id')
-      if (id && !zById.has(id)) {
-        const z = Number.parseFloat((el as HTMLElement).style.zIndex)
-        if (Number.isFinite(z)) zById.set(id, z)
+    // 只为 band 边界（非笔迹）对象按需读取并缓存 z-index
+    let minZ = Infinity, maxZ = -Infinity
+    for (const bg of bands) {
+      for (const anchor of [bg.afterId, bg.beforeId]) {
+        if (!anchor) continue
+        const z = this.lookupShapeZ(host, String(anchor))
+        if (z !== undefined) {
+          if (z < minZ) minZ = z
+          if (z > maxZ) maxZ = z
+        }
       }
     }
-    const allZ = [...zById.values()]
-    const minZ = allZ.length ? Math.min(...allZ) - 1 : 0
-    const maxZ = allZ.length ? Math.max(...allZ) + 1 : 1000
-    const zOf = (id: TLShapeId | null, fallback: number) => (id ? zById.get(id) : undefined) ?? fallback
+    if (Number.isFinite(minZ)) { minZ -= 1; maxZ += 1 } else { minZ = 0; maxZ = 1000 }
+    const zOf = (id: TLShapeId | null, fallback: number) => {
+      if (!id) return fallback
+      const z = this.zCache.get(String(id))
+      return z !== undefined ? z : fallback
+    }
 
     const erasing = new Set<string>(ed.getErasingShapeIds() as string[])
-    const tx0 = Math.floor(vpB.minX / tilePage) - 1
-    const ty0 = Math.floor(vpB.minY / tilePage) - 1
-    const txCount = Math.max(1, Math.min(20, (Math.floor(vpB.maxX / tilePage) + 2) - tx0))
-    const tyCount = Math.max(1, Math.min(20, (Math.floor(vpB.maxY / tilePage) + 2) - ty0))
-    const bx0 = tx0 * tilePage, by0 = ty0 * tilePage
+    const txGrid0 = Math.floor(vpB.minX / tilePage) - 1
+    const tyGrid0 = Math.floor(vpB.minY / tilePage) - 1
+    const txCountGrid = Math.max(1, Math.min(20, (Math.floor(vpB.maxX / tilePage) + 2) - txGrid0))
+    const tyCountGrid = Math.max(1, Math.min(20, (Math.floor(vpB.maxY / tilePage) + 2) - tyGrid0))
+    const txGrid1 = txGrid0 + txCountGrid - 1
+    const tyGrid1 = tyGrid0 + tyCountGrid - 1
     const padPage = tilePage
     const visB = { minX: vpB.minX - padPage, minY: vpB.minY - padPage, maxX: vpB.maxX + padPage, maxY: vpB.maxY + padPage }
     this.visibleKeys.clear()
@@ -924,8 +1035,47 @@ class InkEngine {
     for (let bi = 0; bi < bands.length; bi++) {
       const bg = bands[bi]
       const c = this.bandCanvases[bi]
+
+      // 本 band 本帧由矢量层直绘的笔段集合（未完成 + 热层）；瓦片严格不画它们，二者互补无交集
+      const vectorOnly = new Set<string>()
+      for (const s of bg.shapes) {
+        if (this.isVectorOnlyShape(s, vectorOnly)) vectorOnly.add(s.id)
+      }
+      // 同步校验/重建本 band 的空间网格（仅含本帧要烘焙进瓦片的完整非热笔迹）
+      const grid = this.ensureBandGrid(bg, vectorOnly)
+
+      // 计算该 band 在本帧视口内实际有墨迹的瓦片范围：画布只覆盖这些瓦片，不再每个 band 铺满整屏网格
+      let bMinTx = Infinity, bMinTy = Infinity, bMaxTx = -Infinity, bMaxTy = -Infinity
+      let hasNullBounds = false
+      for (const s of bg.shapes) {
+        const bd = this.getBounds(s.id)
+        if (!bd) { hasNullBounds = true; continue }
+        if (bd.maxX + TILE_PAD < visB.minX || bd.minX - TILE_PAD > visB.maxX || bd.maxY + TILE_PAD < visB.minY || bd.minY - TILE_PAD > visB.maxY) continue
+        const sx0 = Math.max(bd.minX - TILE_PAD, visB.minX)
+        const sy0 = Math.max(bd.minY - TILE_PAD, visB.minY)
+        const sx1 = Math.min(bd.maxX + TILE_PAD, visB.maxX)
+        const sy1 = Math.min(bd.maxY + TILE_PAD, visB.maxY)
+        const txA = Math.max(txGrid0, Math.floor(sx0 / tilePage))
+        const txB = Math.min(txGrid1, Math.floor(sx1 / tilePage))
+        const tyA = Math.max(tyGrid0, Math.floor(sy0 / tilePage))
+        const tyB = Math.min(tyGrid1, Math.floor(sy1 / tilePage))
+        if (txA > txB || tyA > tyB) continue
+        if (txA < bMinTx) bMinTx = txA
+        if (txB > bMaxTx) bMaxTx = txB
+        if (tyA < bMinTy) bMinTy = tyA
+        if (tyB > bMaxTy) bMaxTy = tyB
+      }
+      if (hasNullBounds) {
+        // 极少数无包围盒的形状兜底：退回整屏网格，保证不漏画
+        bMinTx = txGrid0; bMinTy = tyGrid0; bMaxTx = txGrid1; bMaxTy = tyGrid1
+      }
+      if (bMinTx === Infinity || bMinTx > bMaxTx || bMinTy > bMaxTy) {
+        c.style.display = 'none'
+        continue
+      }
+      const bx0 = bMinTx, by0 = bMinTy, bTxCount = bMaxTx - bMinTx + 1, bTyCount = bMaxTy - bMinTy + 1
       const zLo = zOf(bg.afterId, minZ), zHi = zOf(bg.beforeId, maxZ)
-      this.syncBandGridCanvas(c, bx0, by0, tilePage, txCount, tyCount, (zLo + zHi) / 2)
+      this.syncBandTileCanvas(c, bx0, by0, tilePage, bTxCount, bTyCount, (zLo + zHi) / 2)
       const ctx = c.getContext('2d')
       if (!ctx) continue
       ctx.setTransform(1, 0, 0, 1, 0, 0)
@@ -933,26 +1083,19 @@ class InkEngine {
       ctx.globalCompositeOperation = 'source-over'
       ctx.clearRect(0, 0, c.width, c.height)
 
-      // 本 band 本帧由矢量层直绘的笔段集合（未完成 + 热层）；瓦片严格不画它们，二者互补无交集
-      const vectorOnly = new Set<string>()
-      for (const s of bg.shapes) {
-        const p = s.props as unknown as { isComplete?: boolean }
-        if (p.isComplete === false || this.hotSet.has(s.id)) vectorOnly.add(s.id)
-      }
-
       // 1) 瓦片 1:1 原图像素直贴（无二次插值）；buildTile 会逐张校验缓存内容与本帧应烘焙集合完全一致
-      for (let iy = 0; iy < tyCount; iy++) {
-        for (let ix = 0; ix < txCount; ix++) {
-          const tx = tx0 + ix, ty = ty0 + iy
+      for (let iy = 0; iy < bTyCount; iy++) {
+        for (let ix = 0; ix < bTxCount; ix++) {
+          const tx = bx0 + ix, ty = by0 + iy
           const key = this.tileKey(bg.key, tx, ty, bucket)
           this.visibleKeys.add(key)
-          const tile = this.buildTile(bg, tx, ty, bucket, tilePage, zoom, dark, vectorOnly)
-          ctx.drawImage(tile.canvas, ix * TILE_PX, iy * TILE_PX)
+          const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly)
+          if (tile) ctx.drawImage(tile.canvas, ix * TILE_PX, iy * TILE_PX)
         }
       }
 
       // 2) 矢量层：只画 vectorOnly 中的笔段（它们在 buildTile 中已全部排除，故既不漏画也不会重复叠墨）
-      ctx.setTransform(bucket, 0, 0, bucket, -tx0 * TILE_PX, -ty0 * TILE_PX)
+      ctx.setTransform(bucket, 0, 0, bucket, -bx0 * TILE_PX, -by0 * TILE_PX)
       for (const s of bg.shapes) {
         const bd = this.getBounds(s.id)
         const outside = bd && (bd.maxX < visB.minX || bd.minX > visB.maxX || bd.maxY < visB.minY || bd.minY > visB.maxY)
@@ -970,6 +1113,11 @@ class InkEngine {
         }
       }
     }
+    // 清理已不存在的 band 网格缓存，避免增删便签后无限增长
+    if (this.bandGrids.size > bands.length * 2 + 8) {
+      const liveKeys = new Set(bands.map((b) => b.key))
+      for (const key of [...this.bandGrids.keys()]) if (!liveKeys.has(key)) this.bandGrids.delete(key)
+    }
     stats.bands = bands.length
     stats.drawnShapes = drawn
     stats.culledShapes = culled
@@ -980,6 +1128,8 @@ class InkEngine {
     if (this.rafId) cancelAnimationFrame(this.rafId)
     for (const c of this.bandCanvases) c.remove()
     this.bandCanvases.length = 0
+    this.bandGrids.clear()
+    this.zCache.clear()
     this.clearTiles()
   }
 }
