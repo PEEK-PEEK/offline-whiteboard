@@ -804,6 +804,7 @@ function App() {
   const editorRef = useRef<Editor | null>(null)
   const editorBoardIdRef = useRef<string | null>(null)
   const docVersionRef = useRef<number>(0)
+  const lastDocChangeAtRef = useRef(0)
   const lastBackupVerRef = useRef<number>(-1)
   const lastBackupBoardsRef = useRef<string>('')
   const [backupStatus, setBackupStatus] = useState<string>('')
@@ -1274,6 +1275,13 @@ function App() {
     if (!bridge) return
     let cancelled = false
     let writing = false
+    let seenVer = docVersionRef.current
+    const activityTimer = setInterval(() => {
+      if (docVersionRef.current !== seenVer) {
+        seenVer = docVersionRef.current
+        lastDocChangeAtRef.current = Date.now()
+      }
+    }, 500)
     const doBackup = async () => {
       if (cancelled || writing) return
       const ed = editorRef.current
@@ -1287,9 +1295,25 @@ function App() {
       const verAtStart = docVersionRef.current
       // AI 实时流式写入期间延后本轮全量备份，等收笔安静后再序列化（避免回答过程中 8s 周期性全量备份抖动）
       if (Date.now() - Number((window as unknown as { __dshAiLiveActiveAt?: number }).__dshAiLiveActiveAt || 0) < 2000) return
+      // 交互后仍在活跃变更（刚停笔/还在连续操作）：本轮先跳过，等真正安静下来再做全量快照，避免备份克隆卡住正在进行的交互
+      if (lastDocChangeAtRef.current && Date.now() - lastDocChangeAtRef.current < 1200) return
       writing = true
       try {
-        const snapshot = ed.store.getStoreSnapshot()
+        // 把整板快照（结构化克隆所有记录）放到浏览器空闲时段执行，避免抢用户输入/绘制帧
+        const snapshot = await new Promise<unknown>((resolve) => {
+          let done = false
+          const take = () => {
+            if (done) return
+            done = true
+            try { resolve(ed.store.getStoreSnapshot()) } catch { resolve(null) }
+          }
+          try {
+            const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number }).requestIdleCallback
+            if (typeof ric === 'function') ric(take, { timeout: 2000 })
+            else setTimeout(take, 32)
+          } catch { take() }
+        })
+        if (!snapshot) { writing = false; return }
         const res = await bridge.backup({
           format: 'dsh-whiteboard-backup-v1',
           savedAt: new Date().toISOString(),
@@ -1320,6 +1344,7 @@ function App() {
       cancelled = true
       clearTimeout(first)
       clearInterval(timer)
+      clearInterval(activityTimer)
     }
   }, [boards, currentId, current.name])
 

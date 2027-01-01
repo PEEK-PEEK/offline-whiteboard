@@ -43,6 +43,7 @@ const ALL_SUITES = [
   { file: 'verify-mcp-companion.mjs', label: 'MCP 一站式实时对话（companion_* 动作/无需视觉模型/自动选位/并发监听）' },
   { file: 'verify-import-data.mjs', label: '数据目录隔离与旧白板导入（多格式解析/串行去重/IndexedDB落盘）' },
   { file: 'verify-browser-migrate.mjs', label: '旧 HTML 浏览器数据提取辅助页（真实 IndexedDB 读取/中文名保留）' },
+  { file: 'verify-band-zorder.mjs', label: '墨迹与形状 z 序（band 空间过滤/重叠合并与整数 z-index）' },
 ]
 
 function parseOnly(args) {

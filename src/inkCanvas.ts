@@ -308,6 +308,12 @@ class InkEngine {
   private liveBounds: Bounds | null = null
   private visibleKeys = new Set<string>()
   private bandGrids = new Map<string, BandGrid>()
+  private bandInfoSource: TLShape[] | null = null
+  private bandInfoRefs: TLShape[] = []
+  private bandNonInkInfo = new Map<TLShape, { bounds: Bounds | null; overlap: boolean }>()
+  private lastBandsSource: TLShape[] | null = null
+  private lastBandsVp: Bounds | null = null
+  private lastBandsResult: BandGroup[] = []
   private zCache = new Map<string, number>()
   private zDirty = true
 
@@ -333,10 +339,18 @@ class InkEngine {
   tileByteCount() { return this.tileBytes }
 
   clearTiles() {
+    // 注意：boundsCache 是页面坐标几何（与缩放/深浅色/视口无关），切换 scale bucket 或 resize 时保留它，
+    // 否则 3000 笔大板每次跨档位缩放都要重算全部 shape 包围盒（实测是缩放峰值 ~200ms 的主要来源之一）。
     this.tiles.clear()
     this.tileBytes = 0
-    this.boundsCache.clear()
     stats.tileHits = 0; stats.tileBuilds = 0
+  }
+
+  /** 整批丢弃瓦片缓存（保留 boundsCache/stats）；用于大量形状同时变换后的批量失效 */
+  private dropAllTilesOnly() {
+    this.tiles.clear()
+    this.tileBytes = 0
+    this.visibleKeys.clear()
   }
 
   private getBounds(id: string): Bounds | null {
@@ -347,27 +361,139 @@ class InkEngine {
     return out
   }
 
-  private computeBands(): BandGroup[] {
-    // 使用不裁剪视口的完整顺序：视口边缘外的笔迹不会从 band 列表中消失，平移/缩放也不会引起 band 重组
+  /**
+   * 重建 band 边界判定所需的空间信息（仅在页内形状集合/记录变化时执行，纯平移/缩放不重建）：
+   * - 墨迹形状（瓦片可绘制的 draw）包围盒建粗网格；
+   * - 非墨迹形状（便签/文字/图片/图形等 DOM 形状）预先判断是否与任意墨迹空间重叠。
+   */
+  private rebuildBandBoundaryInfo(all: TLShape[]) {
+    this.bandInfoSource = all
+    this.bandNonInkInfo.clear()
+    this.bandInfoRefs = []
+    const cells = new Map<string, Bounds[]>()
+    const oversized: Bounds[] = []
+    const inkBounds: Bounds[] = []
+    const nonInk: TLShape[] = []
+    const refs: TLShape[] = []
+    const PAD = 8
+    for (const s of all) {
+      if (isEraseShape(s)) continue
+      const inkSupported = isCanvasInkSupported(s)
+      // 未完成笔画（正在书写、每帧 props 都变）不参与边界信息签名；其位置变化不需要重建非墨迹重叠判定。
+      // 完成后（isComplete 变 true / 不再是未完成）记录引用序列会变化，下一帧立即重建并参与边界判定与遮挡检查。
+      const incomplete = inkSupported && (s.props as { isComplete?: boolean } | undefined)?.isComplete === false
+      if (!incomplete) refs.push(s)
+      if (inkSupported) {
+        const bd = this.getBounds(s.id)
+        if (!bd) continue
+        const eb = { minX: bd.minX - PAD, minY: bd.minY - PAD, maxX: bd.maxX + PAD, maxY: bd.maxY + PAD }
+        inkBounds.push(eb)
+        const cx0 = Math.floor(eb.minX / GRID_CELL), cy0 = Math.floor(eb.minY / GRID_CELL)
+        const cx1 = Math.floor(eb.maxX / GRID_CELL), cy1 = Math.floor(eb.maxY / GRID_CELL)
+        if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 64) { oversized.push(eb); continue }
+        for (let cy = cy0; cy <= cy1; cy++) {
+          for (let cx = cx0; cx <= cx1; cx++) {
+            const k = cx + ',' + cy
+            let arr = cells.get(k)
+            if (!arr) { arr = []; cells.set(k, arr) }
+            arr.push(eb)
+          }
+        }
+      } else {
+        nonInk.push(s)
+      }
+    }
+    if (nonInk.length) {
+      const hit = (a: Bounds, b: Bounds) => !(a.maxX < b.minX || a.minX > b.maxX || a.maxY < b.minY || a.minY > b.maxY)
+      for (const s of nonInk) {
+        const bd = this.getBounds(s.id)
+        if (!bd) { this.bandNonInkInfo.set(s, { bounds: null, overlap: true }); continue }
+        const eb = { minX: bd.minX - PAD, minY: bd.minY - PAD, maxX: bd.maxX + PAD, maxY: bd.maxY + PAD }
+        let overlaps = false
+        if (inkBounds.length) {
+          const cx0 = Math.floor(eb.minX / GRID_CELL), cy0 = Math.floor(eb.minY / GRID_CELL)
+          const cx1 = Math.floor(eb.maxX / GRID_CELL), cy1 = Math.floor(eb.maxY / GRID_CELL)
+          if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 64) {
+            // 大对象（超长箭头等）：直接扫全部墨迹包围盒
+            for (const ib of inkBounds) { if (hit(ib, eb)) { overlaps = true; break } }
+          } else {
+            outer: for (let cy = cy0; cy <= cy1; cy++) {
+              for (let cx = cx0; cx <= cx1; cx++) {
+                const arr = cells.get(cx + ',' + cy)
+                if (!arr) continue
+                for (const ib of arr) { if (hit(ib, eb)) { overlaps = true; break outer } }
+              }
+            }
+            if (!overlaps) {
+              for (const ib of oversized) { if (hit(ib, eb)) { overlaps = true; break } }
+            }
+          }
+        }
+        this.bandNonInkInfo.set(s, { bounds: bd, overlap: overlaps })
+      }
+    }
+    this.bandInfoRefs = refs
+  }
+
+  /** 记录引用序列是否与上次重建边界信息时一致（未完成笔画被跳过，不触发重建） */
+  private bandInfoRefsMatch(all: TLShape[]): boolean {
+    const refs = this.bandInfoRefs
+    let idx = 0
+    for (let i = 0; i < all.length; i++) {
+      const s = all[i]
+      if (isEraseShape(s)) continue
+      if (isCanvasInkSupported(s) && (s.props as { isComplete?: boolean } | undefined)?.isComplete === false) continue
+      if (idx >= refs.length || refs[idx] !== s) return false
+      idx++
+    }
+    return idx === refs.length
+  }
+
+  /**
+   * 计算本帧的 z 顺序 band：
+   * 只有「当前视口附近且与墨迹空间重叠」的非墨迹形状才需要切分 band。
+   * 不与任何墨迹重叠的便签/文字/图片（视觉上与墨迹互不遮挡）以及视口外的 DOM 形状直接忽略，
+   * 避免几十上百个便签把墨迹切成一堆整屏 canvas（现实大板的头号卡顿源）。
+   * 一旦便签被拖到墨迹上方/下方产生重叠，形状记录变化 → 本函数立即重新切分，z 顺序依然精确。
+   */
+  private computeBands(vpB: Bounds): BandGroup[] {
     const all = this.editor.getCurrentPageShapesSorted()
+    if (all !== this.bandInfoSource) {
+      if (!this.bandInfoRefsMatch(all)) this.rebuildBandBoundaryInfo(all)
+      else this.bandInfoSource = all
+    }
+    const lv = this.lastBandsVp
+    if (all === this.lastBandsSource && lv &&
+      lv.minX === vpB.minX && lv.minY === vpB.minY && lv.maxX === vpB.maxX && lv.maxY === vpB.maxY) {
+      return this.lastBandsResult
+    }
+    const MARGIN = 64
+    const vx0 = vpB.minX - MARGIN, vy0 = vpB.minY - MARGIN, vx1 = vpB.maxX + MARGIN, vy1 = vpB.maxY + MARGIN
     const bands: BandGroup[] = []
     let cur: TLShape[] = []
-    let prevNon: TLShapeId | null = null
+    let prevKept: TLShapeId | null = null
     for (let i = 0; i < all.length; i++) {
       const s = all[i]
       if (isEraseShape(s)) continue // 擦痕不单独分层（按目标挖洞）
-      if (isCanvasInkSupported(s)) {
-        cur.push(s)
-      } else {
+      if (isCanvasInkSupported(s)) { cur.push(s); continue }
+      const info = this.bandNonInkInfo.get(s)
+      const bd = info ? info.bounds : undefined
+      const overlap = info ? info.overlap : true // 兜底：信息缺失时保守当作边界
+      const visibleNear = bd ? !(bd.maxX < vx0 || bd.minX > vx1 || bd.maxY < vy0 || bd.minY > vy1) : true
+      const keep = overlap && visibleNear
+      if (keep) {
         if (cur.length) {
-          const key = (prevNon || 'start') + '>' + s.id
-          bands.push({ key, shapes: cur, afterId: prevNon, beforeId: s.id })
+          const key = (prevKept || 'start') + '>' + s.id
+          bands.push({ key, shapes: cur, afterId: prevKept, beforeId: s.id })
           cur = []
         }
-        prevNon = s.id
+        prevKept = s.id
       }
     }
-    if (cur.length) bands.push({ key: (prevNon || 'start') + '>end', shapes: cur, afterId: prevNon, beforeId: null })
+    if (cur.length) bands.push({ key: (prevKept || 'start') + '>end', shapes: cur, afterId: prevKept, beforeId: null })
+    this.lastBandsSource = all
+    this.lastBandsVp = { minX: vpB.minX, minY: vpB.minY, maxX: vpB.maxX, maxY: vpB.maxY }
+    this.lastBandsResult = bands
     return bands
   }
 
@@ -646,6 +772,16 @@ class InkEngine {
     const changes = entry?.changes
     if (!changes) return
     const invalidateBounds: Array<Bounds | null> = []
+    const updatedEntries = changes.updated as Record<string, [TLShape, TLShape]> | undefined
+    // 大量对象同时变换（框选全选拖动、整组缩放等）：逐形状查新旧 bounds + 逐形状遍历瓦片代价极高，
+    // 且绝大多数可见瓦片本来就必须重建。超过阈值时整批丢弃瓦片缓存，下一帧按当前形状集合统一重建，
+    // 避免每帧几千次 getShapePageBounds 与 O(形状数 × 瓦片数) 的失效扫描。
+    let massUpdate = false
+    let massDirty = false
+    if (updatedEntries) {
+      let n = 0
+      for (const _k in updatedEntries) { n++; if (n > 128) { massUpdate = true; break } }
+    }
 
     const handleAdded = (s: TLShape) => {
       if (!s || s.typeName !== 'shape') return
@@ -659,9 +795,7 @@ class InkEngine {
         const p = s.props as unknown as { isComplete?: boolean }
         if (p.isComplete === false) return
         this.addHotVec(String(s.id))
-      } else {
-        // 新增非笔迹对象会拆分 band（band.key 变化），其 z 顺序也可能改变
-        }
+      }
       // 非笔迹新增由 drawFrame 实时 computeBands 自动换 band 锚点键，瓦片零清理
     }
 
@@ -676,11 +810,13 @@ class InkEngine {
         return
       }
       if (isCanvasInkSupported(s)) {
-          invalidateBounds.push(oldB === undefined ? this.boundsOfRawShape(s) : oldB)
+        if (!massUpdate) invalidateBounds.push(oldB === undefined ? this.boundsOfRawShape(s) : oldB)
+        else massDirty = true
       } else {
         // Frame/Group 删除可能改变后代笔迹 parentId → 仅清 boundsCache 并失效其原范围（不清全库）
         this.boundsCache.clear()
-          if (oldB) invalidateBounds.push(oldB)
+        if (oldB && !massUpdate) invalidateBounds.push(oldB)
+        else if (massUpdate) massDirty = true
       }
     }
 
@@ -688,7 +824,8 @@ class InkEngine {
       if (!to || to.typeName !== 'shape') return
       if (from && from.index !== to.index) this.zDirty = true
       if (isEraseShape(to)) {
-        this.invalidateEraseBounds(to)
+        if (!massUpdate) this.invalidateEraseBounds(to)
+        else massDirty = true
         return
       }
       const nowSupported = isCanvasInkSupported(to)
@@ -710,17 +847,21 @@ class InkEngine {
         if (!wasSupported || !wasComplete) {
           if (wasSupported && !wasComplete && nowComplete) {
             this.addHotVec(String(to.id))
-          } else {
-            // 从 DOM 回退状态变为瓦片支持态：失效旧/新位置瓦片
-            if (cachedOld) invalidateBounds.push(cachedOld)
+          } else if (cachedOld && !massUpdate) {
+            // 从 DOM 回退状态变为瓦片支持态：失效旧位置瓦片
+            invalidateBounds.push(cachedOld)
           }
-        return
+          return
         }
         if (wasComplete && nowComplete && !this.hotSet.has(String(to.id))) {
-          // 已烘焙笔迹的位置/属性/擦除相关更新：只失效旧+新范围瓦片
-          invalidateBounds.push(cachedOld === undefined ? this.boundsOfRawShape(from) : cachedOld)
-          const bp = this.editor.getShapePageBounds(to.id)
-          if (bp) invalidateBounds.push({ minX: bp.minX, minY: bp.minY, maxX: bp.maxX, maxY: bp.maxY })
+          // 已烘焙笔迹的位置/属性/擦除相关更新：只失效旧+新范围瓦片（大量并发更新时跳过，统一整批丢弃）
+          if (!massUpdate) {
+            invalidateBounds.push(cachedOld === undefined ? this.boundsOfRawShape(from) : cachedOld)
+            const bp = this.editor.getShapePageBounds(to.id)
+            if (bp) invalidateBounds.push({ minX: bp.minX, minY: bp.minY, maxX: bp.maxX, maxY: bp.maxY })
+          } else {
+            massDirty = true
+          }
         }
         return
       }
@@ -731,13 +872,17 @@ class InkEngine {
           // 若移动的是容器（Frame/Group 含子笔迹），只失效其移动前后覆盖范围；普通便签/文字无瓦片像素依赖
           const hasDrawChildren = this.hasInkDescendant(to.id)
           this.boundsCache.clear()
-              if (hasDrawChildren) {
-            const nb = this.editor.getShapePageBounds(to.id)
-            if (nb) {
-              const dx = (from.x as number) - (to.x as number)
-              const dy = (from.y as number) - (to.y as number)
-              const ob = { minX: nb.minX + dx, minY: nb.minY + dy, maxX: nb.maxX + dx, maxY: nb.maxY + dy }
-              invalidateBounds.push(unionBounds(ob, { minX: nb.minX, minY: nb.minY, maxX: nb.maxX, maxY: nb.maxY }))
+          if (hasDrawChildren) {
+            if (!massUpdate) {
+              const nb = this.editor.getShapePageBounds(to.id)
+              if (nb) {
+                const dx = (from.x as number) - (to.x as number)
+                const dy = (from.y as number) - (to.y as number)
+                const ob = { minX: nb.minX + dx, minY: nb.minY + dy, maxX: nb.maxX + dx, maxY: nb.maxY + dy }
+                invalidateBounds.push(unionBounds(ob, { minX: nb.minX, minY: nb.minY, maxX: nb.maxX, maxY: nb.maxY }))
+              }
+            } else {
+              massDirty = true
             }
           }
         }
@@ -750,9 +895,15 @@ class InkEngine {
       const pair = (changes.updated as Record<string, [TLShape, TLShape]>)[id]
       if (Array.isArray(pair)) handleUpdated(pair[0], pair[1])
     }
-    for (const b of invalidateBounds) {
-      if (!b) { this.clearTiles(); break }
-      this.invalidateTilesInBounds(b)
+    if (massUpdate) {
+      // 仅当本轮大量更新里确实有影响瓦片像素的几何/完成状态变更时才整批清瓦片；
+      // 纯 meta 更新（例如 ensureBoardSeq 分块补写 dshSeq）不应触发任何瓦片重建。
+      if (massDirty) this.dropAllTilesOnly()
+    } else {
+      for (const b of invalidateBounds) {
+        if (!b) { this.clearTiles(); break }
+        this.invalidateTilesInBounds(b)
+      }
     }
   }
 
@@ -904,6 +1055,7 @@ class InkEngine {
     try { this.drawFrame() } catch (err) {
       console.warn('[inkCanvas] draw error', err)
       this.clearTiles()
+      this.boundsCache.clear()
     }
     const ms = performance.now() - t0
     stats.lastRenderMs = ms
@@ -995,8 +1147,8 @@ class InkEngine {
     // 空间网格由 ensureBandGrid 每帧按记录引用序列同步校验，不依赖 handleDiff 的异步时序
     if (this.zDirty) { this.zCache.clear(); this.zDirty = false }
     // 每次真正绘制帧同步读取 store 计算当前 bands（与 drawFrame 处于同一 store 时刻，增删笔迹/重排绝不落后一帧）
-    const bands = this.computeBands()
     const vpB = ed.getViewportPageBounds()
+    const bands = this.computeBands(vpB)
     const tilePage = this.tilePage
     const host = this.ensureBands(bands.length)
     if (!host) return
@@ -1013,7 +1165,8 @@ class InkEngine {
         }
       }
     }
-    if (Number.isFinite(minZ)) { minZ -= 1; maxZ += 1 } else { minZ = 0; maxZ = 1000 }
+    // 形状 z-index 已由 patch-tldraw 乘以 4（相邻差 4），这里上下各让 4，确保任意 band 取中点后仍是整数
+    if (Number.isFinite(minZ)) { minZ -= 4; maxZ += 4 } else { minZ = 0; maxZ = 1000 }
     const zOf = (id: TLShapeId | null, fallback: number) => {
       if (!id) return fallback
       const z = this.zCache.get(String(id))
@@ -1075,7 +1228,8 @@ class InkEngine {
       }
       const bx0 = bMinTx, by0 = bMinTy, bTxCount = bMaxTx - bMinTx + 1, bTyCount = bMaxTy - bMinTy + 1
       const zLo = zOf(bg.afterId, minZ), zHi = zOf(bg.beforeId, maxZ)
-      this.syncBandTileCanvas(c, bx0, by0, tilePage, bTxCount, bTyCount, (zLo + zHi) / 2)
+      // CSS z-index 只接受整数：用向下取整保证 band 画布始终获得合法 z-index（在放大×4的间距内必落在两边界之间）
+      this.syncBandTileCanvas(c, bx0, by0, tilePage, bTxCount, bTyCount, Math.floor((zLo + zHi) / 2))
       const ctx = c.getContext('2d')
       if (!ctx) continue
       ctx.setTransform(1, 0, 0, 1, 0, 0)
@@ -1129,6 +1283,7 @@ class InkEngine {
     for (const c of this.bandCanvases) c.remove()
     this.bandCanvases.length = 0
     this.bandGrids.clear()
+    this.bandNonInkInfo.clear()
     this.zCache.clear()
     this.clearTiles()
   }

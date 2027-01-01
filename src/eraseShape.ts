@@ -202,7 +202,10 @@ export function ensureBoardSeq(editor: Editor): BoardSeqState {
     if (typeof v === 'number' && Number.isFinite(v) && v > maxSeq) maxSeq = v
   }
   let next = maxSeq + 1
-  const toPersist: Array<{ id: string; type: string; meta: Record<string, unknown> }> = []
+  // 只在内存里一次性分配序号（O(N) 纯计算，不做 store 写入），把 meta.dshSeq 的落盘拆成小块放到空闲时间执行；
+  // 否则大板首次使用橡皮时（ensureBoardSeq 首次触发）会在松手瞬间同步更新全部形状并触发整批瓦片重建，
+  // 实测 2400 笔大板会出现 ~300ms 的首次擦除卡顿尖峰。
+  const toPersist: Array<{ id: string; seq: number }> = []
   for (const s of sorted) {
     if (!pageIds.has(s.id)) continue
     let seq = (s.meta as EraseMeta | undefined)?.dshSeq
@@ -210,24 +213,42 @@ export function ensureBoardSeq(editor: Editor): BoardSeqState {
       seq = next++
       st.map.set(s.id, seq)
       if ((s.props as { isComplete?: boolean } | undefined)?.isComplete !== false) {
-        toPersist.push({ id: s.id, type: s.type, meta: { ...(s.meta as Record<string, unknown>), dshSeq: seq } })
+        toPersist.push({ id: s.id, seq })
       }
     } else {
       st.map.set(s.id, seq)
     }
   }
-  st.next = Math.max(next, ...st.map.values(), 0) + 1
+  let maxAssigned = next
+  for (const v of st.map.values()) if (v > maxAssigned) maxAssigned = v
+  st.next = maxAssigned + 1
 
   if (toPersist.length) {
-    try {
-      editor.run(() => {
-        for (const p of toPersist) {
-          const cur = editor.getShape(p.id as TLShapeId)
+    const persistChunk = () => {
+      if (!toPersist.length) return
+      const chunk = toPersist.splice(0, 150)
+      try {
+        const updates: TLShape[] = []
+        for (const item of chunk) {
+          const cur = editor.getShape(item.id as TLShapeId)
           if (!cur) continue
-          editor.updateShape({ id: cur.id, type: cur.type, meta: p.meta } as never)
+          if (typeof (cur.meta as EraseMeta | undefined)?.dshSeq === 'number') continue
+          updates.push({ ...cur, meta: { ...(cur.meta as Record<string, unknown>), dshSeq: item.seq } } as TLShape)
         }
-      }, { history: 'ignore', ignoreShapeLock: true })
-    } catch {}
+        if (updates.length) {
+          editor.run(() => { editor.store.put(updates as never) }, { history: 'ignore', ignoreShapeLock: true })
+        }
+      } catch {}
+      if (toPersist.length) schedulePersist()
+    }
+    const schedulePersist = () => {
+      try {
+        const ric = (globalThis as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number }).requestIdleCallback
+        if (typeof ric === 'function') ric(persistChunk, { timeout: 600 })
+        else setTimeout(persistChunk, 60)
+      } catch { setTimeout(persistChunk, 60) }
+    }
+    schedulePersist()
   }
 
   // 后续新增 draw 笔迹：立即分配比所有已有擦痕都大的序号，并落盘（跳过正在书写的未完成笔迹，等完成时再补）
@@ -318,27 +339,100 @@ function transformStrokes(strokes: EraseStroke[], m: Tf6): EraseStroke[] {
   })
 }
 
+/* ================= 擦痕查询索引缓存（性能：避免每条笔迹每次重绘都全页扫描找 dsh-erase） ================= */
+
+type EraseLookupIndex = {
+  version: number
+  /** 目标绑定擦痕：drawId -> 作用在该 draw 上的擦痕形状列表（只含 strokes 非空的） */
+  byTarget: Map<string, TLShape[]>
+  /** 旧式无目标绑定擦痕（按 dshSeq 比较先后） */
+  legacy: TLShape[]
+}
+
+const eraseLookupIndexes = new WeakMap<Editor, EraseLookupIndex>()
+
+/** 读取 tldraw store 的同步变更版本号（store.history 每次记录变更自增；用它保证缓存与 store 严格同步） */
+function readStoreHistoryVersion(editor: Editor): number {
+  try {
+    const h = (editor.store as unknown as { history?: { get?: () => number; __unsafe__getWithoutCapture?: () => number } }).history
+    if (!h) return -1
+    if (typeof h.__unsafe__getWithoutCapture === 'function') return h.__unsafe__getWithoutCapture()
+    if (typeof h.get === 'function') return h.get()
+  } catch {}
+  return -1
+}
+
+function buildEraseLookupIndex(editor: Editor, version: number): EraseLookupIndex {
+  const byTarget = new Map<string, TLShape[]>()
+  const legacy: TLShape[] = []
+  for (const s of editor.getCurrentPageShapes()) {
+    if (s.type !== 'dsh-erase') continue
+    const strokes = getEraseStrokes(s)
+    if (!strokes.length) continue
+    const meta = s.meta as EraseMeta | undefined
+    if (Array.isArray(meta?.dshTargets)) {
+      const seen = new Set<string>()
+      for (const id of meta.dshTargets) {
+        if (typeof id !== 'string' || seen.has(id)) continue
+        seen.add(id)
+        let arr = byTarget.get(id)
+        if (!arr) { arr = []; byTarget.set(id, arr) }
+        arr.push(s)
+      }
+    } else {
+      legacy.push(s)
+    }
+  }
+  return { version, byTarget, legacy }
+}
+
+function getEraseLookupIndex(editor: Editor): EraseLookupIndex {
+  const version = readStoreHistoryVersion(editor)
+  const cached = eraseLookupIndexes.get(editor)
+  if (cached && version >= 0 && cached.version === version) return cached
+  const idx = buildEraseLookupIndex(editor, version)
+  if (version >= 0) eraseLookupIndexes.set(editor, idx)
+  return idx
+}
+
+/** 笔迹局部点集包围盒缓存（按 props 引用；props 不可变，避免每次瓦片重绘重复遍历几十上百个点） */
+const drawLocalBoundsCache = new WeakMap<object, { minX: number; minY: number; maxX: number; maxY: number } | null>()
+function getDrawLocalBounds(shape: TLShape): { minX: number; minY: number; maxX: number; maxY: number } | null {
+  const props = shape.props as object
+  if (drawLocalBoundsCache.has(props)) return drawLocalBoundsCache.get(props) ?? null
+  const segments = (shape.props as { segments?: Array<{ points?: Array<{ x: number; y: number }> }> }).segments
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const seg of segments || []) for (const pt of seg.points || []) {
+    if (pt.x < minX) minX = pt.x
+    if (pt.y < minY) minY = pt.y
+    if (pt.x > maxX) maxX = pt.x
+    if (pt.y > maxY) maxY = pt.y
+  }
+  const out = Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null
+  drawLocalBoundsCache.set(props, out)
+  return out
+}
+
 /**
  * 返回作用在 drawShape 上的擦痕（已换算到当前页面坐标，且对目标绑定的擦痕做了随目标移动的相对变换）。
  * 不用 getCurrentPageRenderingShapesSorted（不剔除视口外/被裁剪形状），保证导出/清扫/小地图与屏幕一致。
  */
 export function applicableEraseShapesForDraw(editor: Editor, drawShape: TLShape): ApplicableErase[] {
   if (drawShape.type !== 'draw') return []
-  const all = editor.getCurrentPageShapes()
   const b = editor.getShapePageBounds(drawShape.id)
   if (!b) return []
   const pageB: Aabb = { minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY }
+  const idx = getEraseLookupIndex(editor)
 
   const out: ApplicableErase[] = []
-  for (const s of all) {
-    if (s.type !== 'dsh-erase') continue
-    const meta = s.meta as EraseMeta | undefined
-    const strokes = getEraseStrokes(s)
-    if (!strokes.length) continue
 
-    if (Array.isArray(meta?.dshTargets)) {
-      // 目标绑定：只作用于本手势明确擦到的目标笔迹；新写笔迹不受影响
-      if (!meta.dshTargets.includes(drawShape.id)) continue
+  // 目标绑定擦痕：只取明确作用于本 draw 的擦痕（O(1) 命中，不扫全页）
+  const targetErases = idx.byTarget.get(drawShape.id)
+  if (targetErases) {
+    for (const s of targetErases) {
+      const meta = s.meta as EraseMeta | undefined
+      const strokes = getEraseStrokes(s)
+      if (!strokes.length) continue
       let byTarget = perEraseTargetCache.get(s)
       if (!byTarget) { byTarget = new Map(); perEraseTargetCache.set(s, byTarget) }
       let cached = byTarget.get(drawShape.id)
@@ -346,7 +440,7 @@ export function applicableEraseShapesForDraw(editor: Editor, drawShape: TLShape)
       if (cached && cached.drawRef !== drawShape) cached = undefined
       let entry = cached
       if (entry === undefined) {
-        const rawTf = meta.dshTf?.[drawShape.id]
+        const rawTf = meta?.dshTf?.[drawShape.id]
         const curTf = editor.getShapePageTransform(drawShape.id)
         let pageStrokes = strokes
         if (Array.isArray(rawTf) && rawTf.length === 6 && curTf) {
@@ -359,22 +453,26 @@ export function applicableEraseShapesForDraw(editor: Editor, drawShape: TLShape)
       }
       if (!entry || !aabbHit(entry.bounds, pageB)) continue
       out.push(entry)
-    } else {
-      // 兼容旧擦痕（无目标列表）：按不裁剪视口的顺序 + 逻辑序号，只有晚于该笔迹创建的擦痕作用于它
-      let byDraw = legacyApplicableCache.get(s)
-      if (!byDraw) { byDraw = new Map(); legacyApplicableCache.set(s, byDraw) }
-      let cached = byDraw.get(drawShape.id)
-      if (cached === undefined) {
-        cached = null
-        const eb = boundsOfEraseStrokes(strokes)
-        if (eb) cached = { id: s.id, strokes, bounds: eb }
-        byDraw.set(drawShape.id, cached)
-      }
-      if (!cached || !aabbHit(cached.bounds, pageB)) continue
-      // 逻辑创建序号：不受置顶/置底或 Frame 嵌套展开影响，且与视口裁剪无关
-      if (getShapeSeq(editor, s.id) <= getShapeSeq(editor, drawShape.id)) continue
-      out.push(cached)
     }
+  }
+
+  // 兼容旧擦痕（无目标列表）：只遍历旧式擦痕；按逻辑序号，只有晚于该笔迹创建的擦痕作用于它
+  for (const s of idx.legacy) {
+    const strokes = getEraseStrokes(s)
+    if (!strokes.length) continue
+    let byDraw = legacyApplicableCache.get(s)
+    if (!byDraw) { byDraw = new Map(); legacyApplicableCache.set(s, byDraw) }
+    let cached = byDraw.get(drawShape.id)
+    if (cached === undefined) {
+      cached = null
+      const eb = boundsOfEraseStrokes(strokes)
+      if (eb) cached = { id: s.id, strokes, bounds: eb }
+      byDraw.set(drawShape.id, cached)
+    }
+    if (!cached || !aabbHit(cached.bounds, pageB)) continue
+    // 逻辑创建序号：不受置顶/置底或 Frame 嵌套展开影响，且与视口裁剪无关
+    if (getShapeSeq(editor, s.id) <= getShapeSeq(editor, drawShape.id)) continue
+    out.push(cached)
   }
   return out
 }
@@ -427,15 +525,10 @@ export function eraseMasksForDrawShape(editor: Editor, shape: TLShape, extraStro
     for (const item of ap) for (const st of item.strokes) strokes.push(st)
   }
   if (!strokes.length) return []
-  const props = shape.props as unknown as { segments?: { points?: { x: number; y: number }[] }[]; scale?: number }
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-  for (const seg of props.segments || []) for (const pt of seg.points || []) {
-    if (pt.x < minX) minX = pt.x
-    if (pt.y < minY) minY = pt.y
-    if (pt.x > maxX) maxX = pt.x
-    if (pt.y > maxY) maxY = pt.y
-  }
-  if (!Number.isFinite(minX)) return []
+  const props = shape.props as unknown as { scale?: number }
+  const lb = getDrawLocalBounds(shape)
+  if (!lb) return []
+  const { minX, minY, maxX, maxY } = lb
   const transform = editor.getShapePageTransform(shape.id)
   if (!transform) return []
   const inv = transform.clone().invert()
