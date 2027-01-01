@@ -1,6 +1,11 @@
 # 更新记录
 
 
+## 本地未发布 · 第七轮：整板全选拖动快速通道（7fps → ≈140fps）
+- **超大选区快速拖动**：全选/框选整板内容（页面所有 draw 均选中且选中数 ≥200）拖动时，tldraw MoveTool 原先每个 pointermove 都会逐条更新 2397 个形状记录（store 校验/历史/React/GC + 引擎每帧整批重建瓦片），实测 p50 104~124ms/帧 ≈ 7~10fps。新增 `setupFastMassDrag`：拖动期间拦截指针事件、完全不让 tldraw 改写形状，只用 CSS 变量平移 band 墨迹画布 + 选中 DOM 形状（line/arrow）+ 选区叠加层；松手时 `markHistoryStoppingPoint` + 一次批量 `updateShapes` 提交全部位移（Ctrl+Z 单步还原），引擎只重建一次瓦片。实测真实白板（2397 选中形状）拖动 195 帧：p50 **7.0ms**、p90 7.4ms、p95 7.6ms（≈143fps，原 p50 104~124ms），拖动期引擎平均 0.01ms；仅松手提交帧约 110ms（一次性）。不满足条件（部分选区、小选区、命中选区手柄、SVG 模式等）仍走 tldraw 正常移动。
+- **桌面端跳过跨标签 BroadcastChannel 广播**：补丁 `@tldraw/editor` `TLLocalSyncClient.mjs`，仅在无 `window.dshDesktop`（浏览器单文件版）时对 diff 执行 `BroadcastChannel.postMessage`；桌面单窗口没有接收方，而整板拖动时每帧结构化克隆 2397 个形状 diff 实测 ~615ms/3s + GC。保留 diffQueue 与 IndexedDB 持久化；仅这一项即使对部分大选区也有约 17% 拖动提速（p50 124→104ms）。
+- **回归**：新增 `tests/verify-mass-drag.mjs`（16 项：拖动期间 store 不更新、band 画布/DOM 图形/选区叠加层平移、松手一次性提交 +48/+24 全部命中、像素新位置有墨旧位置干净、Ctrl+Z 单步还原、小选区仍走 tldraw 正常路径）。全量回归扩至 18 套 348 项。
+
 ## 本地未发布 · 第六轮：背景叠层修复、惯性加大与缩放低帧深度优化
 - **修复重进白板后背景出现两份错位点阵**：grid/plain 模式下 `.dsh-dots` 在编辑器挂载时未被隐藏（`applyBg` 先于 `setupDots` 执行、查询不到节点，点阵层以默认 block 残留），与 tldraw 自带网格叠加成两层；手动切一次背景重新调用 `applyBg` 才恢复。现在 `setupDots` 创建时按 `loadBg()` 初始化显隐，且挂载顺序改为先 `setupDots` 后 `applyBg`；新增 `tests/verify-board-bg.mjs` 覆盖 grid/plain/dots 及切板重进后的层互斥（6 项）。
 - **惯性加大一丢丢**：`INERTIA_GAIN` 0.16→0.24、`INERTIA_TAU` 80→95ms，快速松手约多滑 40~50px，自动停稳与滚轮/按下取消逻辑不变。

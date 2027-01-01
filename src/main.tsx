@@ -10,7 +10,7 @@ import './ui/dsh-ui.css'
 import { setColorSchemePref, useEditorThemeSignals } from './ui/theme'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
-import { mountInkCanvas } from './inkCanvas'
+import { mountInkCanvas, getRenderMode } from './inkCanvas'
 import { mountAiLivePainter } from './aiLivePainter'
 import { EraseShapeUtil, maintainEraseDataOnLoad } from './eraseShape'
 import { pluginRuntime } from './plugins/runtime'
@@ -116,6 +116,190 @@ function loadBoards(): Board[] {
 function loadBg(): BgMode {
   const raw = localStorage.getItem(BG_KEY) as BgMode | null
   return raw === 'grid' || raw === 'plain' ? raw : 'dots'
+}
+
+/* ================= 超大选区快速拖动 ================= */
+// 全选/框选整板内容（所有 draw 均选中且数量很大）拖动时，tldraw MoveTool 每个 pointermove 都会逐条更新几千个形状记录，
+// 触发 store 校验/历史/React/GC 与引擎整批瓦片重建（实测 2397 形状 p50 ~104ms/帧 ≈ 10fps）。
+// 这里为这种极端选区提供快速通道：拖动期间完全不让 tldraw 更新形状，只用 CSS translate 平移
+// band 墨迹画布 + 选中非墨迹 DOM 形状 + 选区叠加层（每帧只改几个 CSS 变量）；松手时一次性提交全部位移（单步撤销）。
+function setupFastMassDrag(editor: Editor): () => void {
+  const container = editor.getContainer()
+  const MIN_SELECTED = 200
+  const MOVE_THRESHOLD = 3
+  type FastDrag = {
+    pointerId: number
+    startX: number
+    startY: number
+    lastX: number
+    lastY: number
+    zoom: number
+    selectedIds: string[]
+    hitId: string
+    moved: boolean
+    started: boolean
+    marked: HTMLElement[]
+  }
+  let drag: FastDrag | null = null
+  const cssVars = ['--dsh-fd-x', '--dsh-fd-y', '--dsh-fd-sx', '--dsh-fd-sy']
+
+  const clearVisual = (d: FastDrag | null) => {
+    try { container.classList.remove('dsh-fast-drag') } catch {}
+    try { document.body.classList.remove('dsh-fast-dragging') } catch {}
+    for (const n of cssVars) { try { container.style.removeProperty(n) } catch {} }
+    if (d) { for (const el of d.marked) { try { el.removeAttribute('data-dsh-fastsel') } catch {} } }
+    for (const el of Array.from(container.querySelectorAll('.tl-shape[data-dsh-fastsel]'))) { try { el.removeAttribute('data-dsh-fastsel') } catch {} }
+  }
+  const removeListeners = () => {
+    window.removeEventListener('pointermove', onMove, true)
+    window.removeEventListener('pointerup', onUp, true)
+    window.removeEventListener('pointercancel', onCancel, true)
+    window.removeEventListener('keydown', onKey, true)
+    window.removeEventListener('blur', onCancel)
+    window.removeEventListener('wheel', onWheel, true)
+  }
+  const finish = (commit: boolean) => {
+    const d = drag
+    if (!d) return
+    drag = null
+    removeListeners()
+    clearVisual(d)
+    if (!commit) return
+    if (!d.moved || !d.started) {
+      // 没有发生有效拖动：还原“点击已选中形状→只选中该形状”的默认语义
+      try { editor.select(d.hitId as never) } catch {}
+      return
+    }
+    const dxPage = (d.lastX - d.startX) / d.zoom
+    const dyPage = (d.lastY - d.startY) / d.zoom
+    const updates: Array<{ id: string; type: string; x: number; y: number }> = []
+    for (const id of d.selectedIds) {
+      const s = editor.getShape(id as never)
+      if (!s) continue
+      updates.push({ id: s.id, type: s.type, x: (s.x as number) + dxPage, y: (s.y as number) + dyPage })
+    }
+    if (!updates.length) return
+    try {
+      // 快速通道拦截了 pointerdown，tldraw MoveTool 不会自己打历史标记；必须先显式打点，
+      // 否则这批位移会被并入上一次操作的历史条目（例如 Ctrl+Z 会把之前新建的形状整个撤掉）。
+      // 一次 batch 提交全部位移：tldraw 历史只记一条（Ctrl+Z 一步还原），引擎走一次 massUpdate 统一重建瓦片。
+      try { (editor as unknown as { markHistoryStoppingPoint: (name?: string) => string }).markHistoryStoppingPoint('fast-drag-move') } catch {}
+      editor.run(() => { editor.updateShapes(updates as never) }, { history: 'record' })
+    } catch (err) {
+      console.warn('[fast-drag] commit failed', err)
+    }
+  }
+  const onMove = (e: PointerEvent) => {
+    const d = drag
+    if (!d || e.pointerId !== d.pointerId) return
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    d.lastX = e.clientX
+    d.lastY = e.clientY
+    const dxs = e.clientX - d.startX
+    const dys = e.clientY - d.startY
+    if (!d.moved && Math.hypot(dxs, dys) < MOVE_THRESHOLD) return
+    if (!d.started) {
+      d.started = true
+      d.moved = true
+      try { container.classList.add('dsh-fast-drag') } catch {}
+      try { document.body.classList.add('dsh-fast-dragging') } catch {}
+      // 有 DOM 包装的选中形状（line/arrow/未走 Canvas 的 draw 等）一起平移；Canvas 墨迹由 band 画布 translate 移动
+      for (const id of d.selectedIds) {
+        try {
+          const esc = String(id).replace(/["\\]/g, '\\$&')
+          const el = container.querySelector('.tl-shape[data-shape-id="' + esc + '"]') as HTMLElement | null
+          if (el) { el.setAttribute('data-dsh-fastsel', '1'); d.marked.push(el) }
+        } catch {}
+      }
+    } else {
+      d.moved = true
+    }
+    const dxp = dxs / d.zoom
+    const dyp = dys / d.zoom
+    container.style.setProperty('--dsh-fd-x', dxp.toFixed(2) + 'px')
+    container.style.setProperty('--dsh-fd-y', dyp.toFixed(2) + 'px')
+    container.style.setProperty('--dsh-fd-sx', dxs.toFixed(2) + 'px')
+    container.style.setProperty('--dsh-fd-sy', dys.toFixed(2) + 'px')
+  }
+  const onUp = (e: PointerEvent) => {
+    const d = drag
+    if (!d || e.pointerId !== d.pointerId) return
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    d.lastX = e.clientX
+    d.lastY = e.clientY
+    finish(true)
+  }
+  const onCancel = (e?: Event) => {
+    const d = drag
+    if (!d) return
+    if (e && 'pointerId' in e && (e as PointerEvent).pointerId !== d.pointerId) return
+    if (e && 'preventDefault' in e && e.type !== 'blur') { try { e.preventDefault(); e.stopImmediatePropagation() } catch {} }
+    finish(false)
+  }
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && drag) { e.preventDefault(); e.stopImmediatePropagation(); finish(false) }
+  }
+  const onWheel = () => { if (drag) finish(false) }
+  const onDown = (e: PointerEvent) => {
+    if (drag) return
+    if (e.button !== 0 || (e.pointerType !== 'mouse' && e.pointerType !== 'pen')) return
+    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+    if (getRenderMode() !== 'canvas') return
+    try {
+      if (editor.getCurrentToolId() !== 'select' || editor.getIsReadonly() || editor.getEditingShapeId()) return
+      const target = e.target as Element | null
+      if (!target || !container.contains(target) || !target.closest('.tl-canvas')) return
+      // 选区手柄交给 tldraw（缩放/旋转）
+      if (target.closest('[data-testid^="selection."], .tl-resize-handle, .tl-rotate-corner, .tl-corner-handle')) return
+      const selected = editor.getSelectedShapeIds() as unknown as string[]
+      if (selected.length < MIN_SELECTED) return
+      const pageId = editor.getCurrentPageId()
+      const shapes = editor.getCurrentPageShapes()
+      const selSet = new Set(selected)
+      let totalDraw = 0
+      let selDraw = 0
+      for (const sh of shapes) {
+        if (sh.type === 'draw') { totalDraw++; if (selSet.has(sh.id)) selDraw++ }
+      }
+      // 仅当页面所有 draw 都被选中（整板/全墨迹）才走快速平移；部分大选区仍交给 tldraw 正常逐条移动
+      if (!totalDraw || selDraw !== totalDraw) return
+      for (const id of selected) {
+        const sh = editor.getShape(id as never)
+        if (sh && sh.parentId !== pageId) return // 嵌套形状的 page 增量换算较复杂，交回 tldraw
+      }
+      const page = editor.screenToPage({ x: e.clientX, y: e.clientY })
+      const hitMargin = ((editor.options as unknown as { hitTestMargin?: number })?.hitTestMargin ?? 8) / editor.getZoomLevel()
+      const hit = editor.getShapeAtPoint(page, { hitInside: true, hitLabels: false, margin: hitMargin })
+      if (!hit || !selSet.has(hit.id)) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      drag = {
+        pointerId: e.pointerId,
+        startX: e.clientX, startY: e.clientY,
+        lastX: e.clientX, lastY: e.clientY,
+        zoom: editor.getZoomLevel(),
+        selectedIds: selected.slice(),
+        hitId: hit.id,
+        moved: false,
+        started: false,
+        marked: [],
+      }
+      window.addEventListener('pointermove', onMove, true)
+      window.addEventListener('pointerup', onUp, true)
+      window.addEventListener('pointercancel', onCancel, true)
+      window.addEventListener('keydown', onKey, true)
+      window.addEventListener('blur', onCancel)
+      window.addEventListener('wheel', onWheel, { capture: true, passive: true })
+    } catch {}
+  }
+  window.addEventListener('pointerdown', onDown, true)
+  return () => {
+    window.removeEventListener('pointerdown', onDown, true)
+    if (drag) finish(false)
+    removeListeners()
+  }
 }
 
 /* ================= 中键平移 ================= */
@@ -1241,6 +1425,7 @@ function App() {
     safeSetup('wheelZoom', () => setupWheelZoom(editor))
     safeSetup('middlePan', () => setupMiddlePan(editor))
     safeSetup('penButtons', () => setupPenButtons(editor))
+    safeSetup('fastMassDrag', () => setupFastMassDrag(editor))
     safeSetup('dots', () => setupDots(editor))
     // 注意顺序：必须在 setupDots 之后调用，applyBg 才能查询到 .dsh-dots 并按当前背景设置显隐（grid/plain 时隐藏自定义点阵）
     safeSetup('applyBg', () => { applyBg(editor, bgRef.current) })

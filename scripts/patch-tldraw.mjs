@@ -298,6 +298,58 @@ function verifyUpdateHoveredShape(file, src) {
   if (!src.includes('dshG.__dshMiddlePanning === true || dshG.__dshZooming === true')) fail(`${file}: 补丁后未找到平移/缩放跳过悬停命中检测（dshMiddlePanning/dshZooming）`)
 }
 
+/* ---------------- 5c) TLLocalSyncClient.mjs：桌面端跳过跨标签 BroadcastChannel 广播 ---------------- */
+function findTLLocalSyncCandidates() {
+  const rel = 'dist-esm/lib/utils/sync/TLLocalSyncClient.mjs'
+  const paths = ['node_modules/@tldraw/editor/' + rel]
+  for (const d of readPnpmEntries()) {
+    if (d.startsWith('@tldraw+editor@3.15.6')) paths.push(join(PNPM_DIR, d, 'node_modules/@tldraw/editor', rel))
+  }
+  return dedupeExisting(paths)
+}
+
+function patchTLLocalSync(file) {
+  const before = readFileSync(file, 'utf8')
+  let src = before
+  const anchor = [
+    '          this.diffQueue.push(changes);',
+    '          this.channel.postMessage(',
+    '            msg({',
+    '              type: "diff",',
+    '              storeId: this.store.id,',
+    '              changes,',
+    '              schema: this.serializedSchema',
+    '            })',
+    '          );',
+    '          this.schedulePersist();',
+  ].join('\n')
+  const inject = [
+    '          this.diffQueue.push(changes);',
+    '          // dsh: 桌面端（window.dshDesktop）是单窗口应用，没有第二个标签页在听同源 BroadcastChannel；',
+    '          // 整板拖动 2400+ 形状时每帧 postMessage 的结构化克隆会同步占用大量主线程并制造 GC（实测约 600ms/3s + GC 244ms）。',
+    '          // 仍保留 diffQueue 与 schedulePersist，IndexedDB 持久化不受影响；浏览器单文件版保留跨标签同步。',
+    '          if (!(typeof window !== "undefined" && window.dshDesktop)) {',
+    '            this.channel.postMessage(',
+    '              msg({',
+    '                type: "diff",',
+    '                storeId: this.store.id,',
+    '                changes,',
+    '                schema: this.serializedSchema',
+    '              })',
+    '            );',
+    '          }',
+    '          this.schedulePersist();',
+  ].join('\n')
+  if (src.includes(anchor) && !src.includes('window.dshDesktop')) src = src.replace(anchor, inject)
+  const changed = src !== before
+  if (changed) writeFileSync(file, src)
+  return { changed, src }
+}
+
+function verifyTLLocalSync(file, src) {
+  if (!src.includes('if (!(typeof window !== "undefined" && window.dshDesktop)) {')) fail(`${file}: 补丁后未找到桌面端跳过 BroadcastChannel 广播的分支（TLLocalSyncClient.mjs 结构可能已变化）`)
+}
+
 /* ---------------- 6) BackToContent.mjs：Canvas 模式停止全板可见性轮询 ---------------- */
 function findBackToContentCandidates() {
   const rel = 'dist-esm/lib/ui/components/HelperButtons/BackToContent.mjs'
@@ -493,6 +545,23 @@ if (hoveredCandidates.length === 0) {
   }
 }
 
+const tlSyncCandidates = findTLLocalSyncCandidates()
+if (tlSyncCandidates.length === 0) {
+  fail('未找到 @tldraw/editor TLLocalSyncClient.mjs 候选文件（请确认 pnpm install 已完成，且 tldraw 版本仍为 3.15.6）')
+} else {
+  for (const f of tlSyncCandidates) {
+    try {
+      const r = patchTLLocalSync(f)
+      if (r.changed) patchedFiles++
+      verifyTLLocalSync(f, r.src)
+      verifiedFiles++
+      console.log(`[patch-tldraw] TLLocalSyncClient.mjs ${r.changed ? '已补丁 桌面端跳过跨标签广播' : '已是跳过状态'} · 校验通过: ${f}`)
+    } catch (err) {
+      fail(`${f}: 处理异常 ${err?.message || err}`)
+    }
+  }
+}
+
 if (problems.length > 0) {
   logErr('[patch-tldraw] ✗✗✗ 补丁校验失败，终止构建（防止产出未打补丁的 tldraw 包）✗✗✗')
   for (const p of problems) console.error('  ✗ ' + p)
@@ -500,6 +569,6 @@ if (problems.length > 0) {
   console.error('请人工核对 tldraw 的 getPath.mjs / @tldraw/utils throttle.mjs 并同步修正 scripts/patch-tldraw.mjs。')
   process.exit(1)
 } else {
-  console.log(`[patch-tldraw] ✓ 全部生效: streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距；Canvas 模式跳过笔迹 DOM 渲染列表；notVisibleShapes 仅算非墨迹形状；BackToContent Canvas 模式短路；平移/缩放期跳过悬停检测；小地图 120ms 节流（落笔期间延后）`)
+  console.log(`[patch-tldraw] ✓ 全部生效: streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距；Canvas 模式跳过笔迹 DOM 渲染列表；notVisibleShapes 仅算非墨迹形状；BackToContent Canvas 模式短路；平移/缩放期跳过悬停检测；桌面端跳过跨标签广播；小地图 120ms 节流（落笔期间延后）`)
   console.log(`[patch-tldraw] ✓ 本次新补丁 ${patchedFiles} 个文件，校验通过 ${verifiedFiles} 个文件（幂等：重复执行安全）`)
 }

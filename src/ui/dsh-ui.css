@@ -472,3 +472,16 @@
 
 /* 中键平移期间统一显示抓取光标，松开后立即恢复当前工具光标 */
 body.dsh-middle-panning, body.dsh-middle-panning * { cursor: grabbing !important; }
+
+/* 超大选区快速拖动：拖动期间不逐帧更新形状，仅用 CSS translate 平移墨迹 band 画布 / 选中 DOM 形状 / 选区叠加层 */
+.dsh-fast-drag .dsh-ink-canvas,
+.dsh-fast-drag .tl-shapes .tl-shape[data-dsh-fastsel] {
+  translate: var(--dsh-fd-x, 0px) var(--dsh-fd-y, 0px);
+}
+.dsh-fast-drag .tl-overlays > .tl-html-layer {
+  translate: var(--dsh-fd-sx, 0px) var(--dsh-fd-sy, 0px);
+}
+body.dsh-fast-dragging, body.dsh-fast-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
