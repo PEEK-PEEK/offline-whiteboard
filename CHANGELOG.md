@@ -4,6 +4,11 @@
 
 > 状态：本地完成，**未 push、未打 tag、未发布**；待用户本地体验确认后再按发布流程处理。
 
+### 新增：AI 实时白板对话伙伴（在白板上直接跟 AI 聊天，AI 有光标、实时回答）
+- 用户在白板上直接手写/打字给 AI 看：AI 光标（P2P 同款紫色箭头 +「AI 伙伴」名牌）常驻画布，用户停笔约 0.65 秒本地立即滑到字迹处扫视（「AI 正在看…」）；后台桥接在停笔静默 0.85 秒后回传高清笔迹 PNG 并用常驻 Windows `zh-Hans-CN` OCR（约百毫秒）识别手写，画图时走视觉模型看图，全程实测抬笔到感知完成约 **1.1~1.5 秒**。
+- AI 的回答**现场生成、逐字打出**在画布上（光标紧跟刚打出的字后面移动），也可附带自由手绘圈选/箭头/简图；回答期间用户一落笔立即停笔转头看用户新写的内容；AI 回答与笔迹不进用户 `Ctrl+Z` 且自动持久化到本地。CLI 工具 `scripts/ai-companion.mjs`（`start/next/reply/state/status/stop`）供 DSH Agent 驱动对话。
+- 新增 `tests/verify-ai-companion.mjs`（19 项端到端断言），纳入 `tests/run-all.mjs`。
+
 ### 新增：AI 实时共画（live_draw，AI 与用户真正同时落笔，本地验证通过未发布）
 - 新增本机 127.0.0.1 回环 HTTP 实时事件通道（随机 token 鉴权，只在「AI 协作」开关开启时开放；关闭开关或退出立即关闭端口并删除 `ai-live-endpoint.json`），渲染层新增 `src/aiLivePainter.ts` 实时播放 AI 流式笔画。
 - MCP `whiteboard_canvas` 新增 `action:"live_draw"`：传入 `strokes` 数组后按小批次连续流式写点（支持 `pace_ms`、`step_ms`、`stroke_gap_ms`、`parallel` 并发多笔、`clear_first` 只清旧 AI 实时笔迹），像真人执笔一样一笔笔出现，而不是一次性凭空出现整条线。

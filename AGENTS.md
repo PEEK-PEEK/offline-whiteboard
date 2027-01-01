@@ -53,6 +53,8 @@
 - **安全边界**：HTTP 服务只绑 `127.0.0.1`，只在「AI 协作」开关开启时由 `startAgentHeartbeat` 启动，关闭开关或退出时 `stopAgentHeartbeat` → `stopAiLiveServer` 关端口并删 `ai-live-endpoint.json`；所有请求必须校验随机 token。测试隔离环境调用 MCP 必须传 `--dir <该实例的 agent 目录>`。
 - **并发与撤销隔离**：`aiLivePainter` 所有 begin/points/end 写入都在 `store.mergeRemoteChanges` 内（`source:'remote'`），所以 AI 流式笔迹与用户正在书写的笔并发互不干扰，且不进用户 Ctrl+Z；每笔 `end` 时仅对该条形状单独做一次本地 `history:'ignore'` 的 `store.put` 持久化到 IndexedDB。AI 实时笔迹带 `meta.dshAgent.source='ai-live'`，`clear_ai_live` / `clear_first` 只能删带该标记的笔迹，绝不能删用户手绘。
 
+- **AI 实时白板伙伴（对话式）**：由 `scripts/ai-companion.mjs`（CLI 客户端）/ `scripts/ai-companion-daemon.mjs`（本机回环守护进程）/ `scripts/win-ocr-worker.ps1`（常驻 PowerShell 5.1 `zh-Hans-CN` OCR）协作实现。大脑由 DSH 中的主 Agent（我）担任，经 `ai-companion.mjs next` 长轮询（用户停笔 `quietMs` 默认 850ms 后渲染层回传该批笔迹的高清白底 PNG → 常驻 OCR ~100ms 识别，回路总延迟约 1.1~1.5s）拿到用户输入；用户画图/OCR 为空时大脑用视觉模型读取返回的 `imagePath`。回答经 `reply` 下发 `reply_play` 由渲染层逐字更新单个 `text` 形状（`meta.dshAgent.source='ai-live', kind='reply-text'`）并用 P2P 同款光标样式（紫色 `#7c3aed` 箭头 + 名牌）实时跟笔；用户书写时渲染层本地 650ms 自动进入 `think` 扫视态；用户 `pointerdown` 立即打断剩余回答。关闭 AI 协作或 stop 必须隐藏 AI 光标并清理守护进程与临时截图。
+
 ## 测试安全铁律（务必严格遵守）
 - 所有正式测试位于 `tests/`（入口 `pnpm test` / `node tests/run-all.mjs`）。**绝不修改根目录之外用户正在用的白板内容**：
   - 只在 `withTempBoard` 新建的临时白板上创建/擦除形状；删除形状一律带 `ignoreShapeLock: true`；

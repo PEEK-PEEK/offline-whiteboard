@@ -1,0 +1,389 @@
+#!/usr/bin/env node
+// AI 白板实时对话伙伴 · 本机桥接守护进程
+// 作用：连接「白板渲染层」与「DSH 中的我（大脑）」之间的实时中间层：
+// - 接收渲染层发来的用户实时书写遥测（笔画/文本对象，排除 AI 自己的笔迹）；
+// - 用户停笔静默约 quietMs 后，触发渲染层把该批手写渲染成高清白底 PNG 回传；
+// - 用常驻 PowerShell 中文 OCR（zh-Hans-CN）在约 100ms 内识别手写文字；同时保存 PNG 路径供视觉模型看图（画图时）；
+// - 对外暴露 HTTP 长轮询 /next-turn 给大脑读取下一轮输入，以及 /reply 把现场生成的回答推到画布实时播放。
+import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const ROOT = path.dirname(__dirname)
+const args = process.argv.slice(2)
+const getArg = (k, d = '') => {
+  const i = args.indexOf(k)
+  return i >= 0 && args[i + 1] ? args[i + 1] : d
+}
+
+const appEndpointFile = getArg('--app-endpoint') || path.join(process.env.APPDATA || '', '离线白板', 'agent', 'ai-live-endpoint.json')
+const infoFile = getArg('--info-file') || path.join(path.dirname(appEndpointFile), 'ai-companion-bridge.json')
+const bridgeToken = crypto.randomBytes(20).toString('hex')
+
+// ---------- 常驻 OCR 子进程 ----------
+let ocrReady = false
+let reqCounter = 0
+const ocrPending = new Map()
+let ocrChild = null
+let ocrBuf = ''
+
+function startOcr() {
+  const ps1 = path.join(ROOT, 'scripts', 'win-ocr-worker.ps1')
+  ocrChild = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+  ocrChild.stdout.setEncoding('utf8')
+  ocrChild.stdout.on('data', (chunk) => {
+    ocrBuf += chunk
+    let idx
+    while ((idx = ocrBuf.indexOf('\n')) >= 0) {
+      const line = ocrBuf.slice(0, idx).replace(/\r$/, '').trim()
+      ocrBuf = ocrBuf.slice(idx + 1)
+      if (!line) continue
+      try {
+        const obj = JSON.parse(line)
+        if (obj.ready) { ocrReady = true; continue }
+        if (obj.id != null && ocrPending.has(obj.id)) {
+          const { resolve } = ocrPending.get(obj.id)
+          ocrPending.delete(obj.id)
+          resolve(obj)
+        }
+      } catch {}
+    }
+  })
+  ocrChild.on('exit', () => { ocrReady = false })
+  ocrChild.stderr.on('data', () => {})
+  ocrChild.stdin.setDefaultEncoding('utf8')
+}
+
+function runOcr(pngPath, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    if (!ocrChild || ocrChild.exitCode != null) {
+      startOcr()
+      // 等新引擎 ready 后重试一次
+      const waitReady = setInterval(() => {
+        if (ocrReady) { clearInterval(waitReady); send() }
+      }, 50)
+      setTimeout(() => { clearInterval(waitReady); send() }, 1500)
+      return
+    }
+    send()
+    function send() {
+      const id = 'ocr-' + (++reqCounter)
+      const timer = setTimeout(() => {
+        if (ocrPending.has(id)) { ocrPending.delete(id); resolve({ text: '', timeout: true }) }
+      }, timeoutMs)
+      ocrPending.set(id, { resolve: (v) => { clearTimeout(timer); resolve(v) } })
+      try {
+        ocrChild.stdin.write(JSON.stringify({ id, path: pngPath }) + '\n', 'utf8')
+      } catch {
+        clearTimeout(timer); ocrPending.delete(id); resolve({ text: '', error: 'ocr stdin closed' })
+      }
+    }
+  })
+}
+startOcr()
+
+// ---------- 与白板 App 的本机实时通道通信 ----------
+function postAppEvents(events) {
+  const ep = JSON.parse(fs.readFileSync(appEndpointFile, 'utf8'))
+  return fetch(`http://127.0.0.1:${ep.port}/ai-live`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-dsh-ai-token': ep.token },
+    body: JSON.stringify({ events }),
+    signal: AbortSignal.timeout(8000),
+  }).then(async (r) => {
+    const j = await r.json().catch(() => null)
+    if (!r.ok || !j?.ok) throw new Error(`app /ai-live ${r.status}: ${JSON.stringify(j)}`)
+    return j
+  })
+}
+
+// ---------- 会话实时状态 ----------
+const pendingShapes = new Map() // id -> { id, type, bounds, text, points, ts }
+let lastActivityAt = 0
+let lastPointer = null
+let pointing = false
+let turnSeq = 0
+let lastTurnDeliveredAt = 0
+let replyPhase = 'idle' // idle | writing | done | interrupted
+let currentReqId = ''
+let replyDoneAt = 0
+const writtenPngs = []
+const capturePending = new Map() // reqId -> { resolve, timer }
+const ignoredShapeIds = new Set()
+const consumedSig = new Map()
+const sigOf = (s) => JSON.stringify([s.text || '', s.points || null, s.bounds ? [Math.round(s.bounds.minX), Math.round(s.bounds.minY)] : null])
+
+function computeBoundsOfBatch(list) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const s of list) {
+    const b = s.bounds
+    if (!b) continue
+    minX = Math.min(minX, b.minX); minY = Math.min(minY, b.minY)
+    maxX = Math.max(maxX, b.maxX); maxY = Math.max(maxY, b.maxY)
+  }
+  return minX <= maxX ? { minX, minY, maxX, maxY } : null
+}
+
+// ---------- HTTP 服务 ----------
+const server = http.createServer(async (req, res) => {
+  const cors = {
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': '*',
+  }
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); res.end(); return }
+  const u = new URL(req.url, 'http://127.0.0.1')
+  const sendJson = (code, obj) => {
+    res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', ...cors })
+    res.end(JSON.stringify(obj))
+  }
+
+  // 来自渲染层的回调校验 token；来自本机 CLI 的控制调用也校验同一个 bridge token
+  const token = u.searchParams.get('t')
+  const bodyText = await new Promise((resolve) => {
+    let s = ''
+    req.on('data', (c) => { s += c.toString('utf8'); if (s.length > 25 * 1024 * 1024) req.destroy() })
+    req.on('end', () => resolve(s))
+  }).catch(() => '')
+
+  if (token !== bridgeToken) { sendJson(403, { ok: false, error: 'bad bridge token' }); return }
+
+  try {
+    if (u.pathname === '/health') {
+      sendJson(200, {
+        ok: true, ocrReady, pendingCount: pendingShapes.size, turnSeq, replyPhase,
+        lastTurnAgeMs: lastTurnDeliveredAt ? Date.now() - lastTurnDeliveredAt : null,
+        userIdleMs: lastActivityAt ? Date.now() - lastActivityAt : null,
+        pointing,
+      })
+      return
+    }
+
+    if (u.pathname === '/register' && req.method === 'POST') {
+      const bridgeUrl = `http://127.0.0.1:${server.address().port}`
+      await postAppEvents([{ type: 'companion_config', active: true, bridgeUrl, token: bridgeToken }])
+      // 把 AI 光标先放到当前视野中偏右上作为打招呼，随后变 idle
+      setTimeout(() => postAppEvents([{ type: 'ai_state', mode: 'idle', label: 'AI 伙伴（在白板写字跟我说话）' }]).catch(() => {}), 350)
+      sendJson(200, { ok: true, port: server.address().port })
+      return
+    }
+
+    // ---- 渲染层遥测回调 ----
+    if (u.pathname === '/baseline' && req.method === 'POST') {
+      // 初始存量对象只登记 ID 为已忽略（不计入新回合输入），通过形状 id 过滤避免把用户旧画重复当新输入
+      let body = {}
+      try { body = JSON.parse(bodyText || '{}') } catch {}
+      for (const s of body.shapes || []) {
+        // 用 neg 前缀占位存到 ignoredIds 集合（简单起见用 Set）
+        ignoredShapeIds.add(String(s.id))
+      }
+      sendJson(200, { ok: true })
+      return
+    }
+
+    if (u.pathname === '/telemetry' && req.method === 'POST') {
+      let body = {}
+      try { body = JSON.parse(bodyText || '{}') } catch {}
+      if (body.kind === 'pointer') {
+        lastPointer = { x: body.x, y: body.y, at: Date.now() }
+        pointing = !!body.pointing
+        if (pointing) lastActivityAt = Date.now() // 用户笔尖未抬起时不触发 AI 回答
+      } else if (body.kind === 'shapes') {
+        let anyNew = false
+        for (const s of body.changed || []) {
+          if (!s || !s.id || ignoredShapeIds.has(String(s.id))) continue
+          const sig = sigOf(s)
+          if (!pendingShapes.has(String(s.id)) && consumedSig.get(String(s.id)) === sig) continue
+          pendingShapes.set(String(s.id), { ...s, ts: Date.now() })
+          anyNew = true
+        }
+        for (const id of body.removed || []) { pendingShapes.delete(String(id)); ignoredShapeIds.delete(String(id)) }
+        if (anyNew) {
+          lastActivityAt = Date.now()
+          // 如果 AI 正在回答时用户开始写新东西，渲染层本地已打断，这里同步状态
+          if (replyPhase === 'writing') replyPhase = 'interrupted'
+        }
+      } else if (body.kind === 'reply_progress') {
+        replyPhase = body.phase || 'idle'
+        if (replyPhase === 'done' || replyPhase === 'interrupted') replyDoneAt = Date.now()
+      }
+      sendJson(200, { ok: true })
+      return
+    }
+
+    if (u.pathname === '/capture' && req.method === 'POST') {
+      let body = {}
+      try { body = JSON.parse(bodyText || '{}') } catch {}
+      const reqId = String(body.reqId || '')
+      if (capturePending.has(reqId)) {
+        const p = capturePending.get(reqId)
+        capturePending.delete(reqId)
+        clearTimeout(p.timer)
+        p.resolve(body)
+      }
+      sendJson(200, { ok: true })
+      return
+    }
+
+    // ---- 大脑 CLI 控制接口 ----
+    if (u.pathname === '/next-turn' && req.method === 'GET') {
+      const timeoutMs = Math.max(1000, Math.min(90000, Number(u.searchParams.get('timeoutMs')) || 45000))
+      const quietMs = Math.max(350, Math.min(3000, Number(u.searchParams.get('quietMs')) || 850))
+      const t0 = Date.now()
+      const checkInterval = 60
+      while (Date.now() - t0 < timeoutMs) {
+        const idleFor = Date.now() - lastActivityAt
+        if (pendingShapes.size > 0 && idleFor >= quietMs) {
+          // 取出当前这批用户新写/画的对象
+          const all = [...pendingShapes.values()].sort((a, b) => (a.ts || 0) - (b.ts || 0))
+          const batch = all.slice(0, 100)
+          for (const b of batch) pendingShapes.delete(b.id)
+          // 保护性登记这些已消费 id 为忽略（即使渲染层稍后补发 updated 也不重复进同一回合）
+          for (const b of batch) consumedSig.set(String(b.id), sigOf(b))
+          if (consumedSig.size > 2000) {
+            const keys = [...consumedSig.keys()]
+            for (let i = 0; i < keys.length - 1000; i++) consumedSig.delete(keys[i])
+          }
+
+          const bounds = computeBoundsOfBatch(batch)
+          const reqId = 'cap-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6)
+          const capPromise = new Promise((resolve) => {
+            const timer = setTimeout(() => { capturePending.delete(reqId); resolve({ pngBase64: '', error: 'capture timeout' }) }, 12000)
+            capturePending.set(reqId, { resolve, timer })
+          })
+          let pngPath = ''
+          let ocrText = ''
+          let ocrErr = ''
+          let viewportBounds = null
+          try {
+            await postAppEvents([{ type: 'capture_for_bridge', reqId, shapeIds: batch.map((b) => b.id) }])
+            const cap = await capPromise
+            if (cap.vp) viewportBounds = cap.vp
+            if (cap.pngBase64) {
+              const buf = Buffer.from(cap.pngBase64, 'base64')
+              pngPath = path.join(os.tmpdir(), `ai-live-turn-${Date.now()}-${Math.floor(Math.random() * 1000)}.png`)
+              fs.writeFileSync(pngPath, buf)
+              writtenPngs.push(pngPath)
+              if (writtenPngs.length > 30) { const old = writtenPngs.shift(); try { fs.unlinkSync(old) } catch {} }
+              const ocr = await runOcr(pngPath)
+              ocrText = String(ocr.text || '')
+              ocrErr = String(ocr.error || '')
+            } else ocrErr = cap.error || ''
+          } catch (e) {
+            ocrErr = String(e?.message || e)
+          }
+          // 中文 OCR 常把每个汉字之间插空格：去掉 CJK 之间的空白，保留英文单词空格
+          const cleanOcr = ocrText
+            .replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, '$1')
+            .replace(/\s+/g, ' ')
+            .trim()
+          const typedText = batch.filter((b) => b.text && b.text.trim()).map((b) => b.text.trim()).join(' | ')
+          const drawCount = batch.filter((b) => b.type === 'draw').length
+          turnSeq++
+          lastTurnDeliveredAt = Date.now()
+          sendJson(200, {
+            ok: true,
+            timeout: false,
+            turnSeq,
+            text: [typedText, cleanOcr].filter(Boolean).join(' | ') || '',
+            typedText,
+            ocrText: cleanOcr,
+            ocrErr,
+            shapeCount: batch.length,
+            drawCount,
+            textShapeCount: batch.length - drawCount,
+            bounds,
+            viewportBounds,
+            imagePath: pngPath,
+            userPointer: lastPointer,
+            ocrMsHint: 'zh-Hans-CN',
+          })
+          return
+        }
+        await new Promise((r) => setTimeout(r, checkInterval))
+      }
+      sendJson(200, { ok: true, timeout: true, turnSeq, replyPhase, pendingCount: pendingShapes.size, userPointer: lastPointer })
+      return
+    }
+
+    if (u.pathname === '/reply' && req.method === 'POST') {
+      let body = {}
+      try { body = JSON.parse(bodyText || '{}') } catch {}
+      const reqId = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5)
+      replyPhase = 'writing'
+      currentReqId = reqId
+      const ev = {
+        type: 'reply_play',
+        reqId,
+        ...(body.text ? { text: String(body.text) } : {}),
+        ...(Array.isArray(body.strokes) ? { strokes: body.strokes } : {}),
+        ...(body.x !== undefined ? { x: Number(body.x) } : {}),
+        ...(body.y !== undefined ? { y: Number(body.y) } : {}),
+        ...(body.color ? { color: String(body.color) } : {}),
+      }
+      await postAppEvents([ev])
+      const wantWait = u.searchParams.get('wait') === '1'
+      if (wantWait) {
+        const t0 = Date.now()
+        while (Date.now() - t0 < 35000) {
+          if (replyPhase !== 'writing') break
+          await new Promise((r) => setTimeout(r, 80))
+        }
+      }
+      sendJson(200, { ok: true, reqId, phase: replyPhase })
+      return
+    }
+
+    if (u.pathname === '/state' && req.method === 'POST') {
+      let body = {}
+      try { body = JSON.parse(bodyText || '{}') } catch {}
+      await postAppEvents([{ type: 'ai_state', ...body }])
+      sendJson(200, { ok: true })
+      return
+    }
+
+    if (u.pathname === '/reply-status') {
+      sendJson(200, { ok: true, replyPhase, currentReqId, replyDoneAt })
+      return
+    }
+
+    if (u.pathname === '/stop' && req.method === 'POST') {
+      try { await Promise.race([postAppEvents([{ type: 'companion_config', active: false }]), new Promise((r) => setTimeout(r, 800))]) } catch {}
+      sendJson(200, { ok: true })
+      setTimeout(() => cleanupAndExit(0), 50)
+      return
+    }
+
+    sendJson(404, { ok: false, error: 'not found' })
+  } catch (e) {
+    sendJson(500, { ok: false, error: String(e?.message || e) })
+  }
+})
+
+let cleaned = false
+function cleanupAndExit(code) {
+  if (cleaned) return
+  cleaned = true
+  try { postAppEvents([{ type: 'companion_config', active: false }]).catch(() => {}) } catch {}
+  try { fs.unlinkSync(infoFile) } catch {}
+  try { ocrChild?.kill('SIGKILL') } catch {}
+  for (const f of writtenPngs) { try { fs.unlinkSync(f) } catch {} }
+  try { server.close(() => process.exit(code)) } catch { process.exit(code) }
+  setTimeout(() => process.exit(code), 800).unref()
+}
+process.on('SIGINT', () => cleanupAndExit(0))
+process.on('SIGTERM', () => cleanupAndExit(0))
+process.on('exit', () => { try { ocrChild?.kill() } catch {} })
+
+server.listen(0, '127.0.0.1', () => {
+  const port = server.address().port
+  fs.writeFileSync(infoFile, JSON.stringify({ port, token: bridgeToken, pid: process.pid }), 'utf8')
+})
