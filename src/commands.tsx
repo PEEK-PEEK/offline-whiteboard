@@ -9,6 +9,7 @@ import {
 } from 'tldraw'
 import { pluginRuntime } from './plugins/runtime'
 import type { CommandDefinition } from './plugins/types'
+import { getRenderMode, setRenderMode, type RenderMode } from './inkCanvas'
 
 export type DshUiAction =
   | 'boards'
@@ -27,6 +28,17 @@ export function dispatchUiAction(action: DshUiAction): void {
 export function DshMainMenu(props: TLUiMainMenuProps) {
   useRuntimeVersion()
   const focusOn = pluginRuntime.isFocusMode()
+  const [renderMode, setRenderModeState] = useState<RenderMode>(() => getRenderMode())
+  useEffect(() => {
+    const sync = () => setRenderModeState(getRenderMode())
+    window.addEventListener('dsh-ink-canvas-change', sync)
+    return () => window.removeEventListener('dsh-ink-canvas-change', sync)
+  }, [])
+  const toggleRenderMode = () => {
+    const next: RenderMode = getRenderMode() === 'canvas' ? 'svg' : 'canvas'
+    setRenderMode(next)
+    setRenderModeState(next)
+  }
   return (
     <DefaultMainMenu {...props}>
       <DefaultMainMenuContent />
@@ -49,6 +61,11 @@ export function DshMainMenu(props: TLUiMainMenuProps) {
           id="dsh-bg"
           label="切换背景（点阵 / 网格 / 素白）"
           onSelect={() => dispatchUiAction('bg-cycle')}
+        />
+        <TldrawUiMenuItem
+          id="dsh-render-mode"
+          label={renderMode === 'canvas' ? '墨迹引擎：Canvas 瓦片（点击切到 SVG）' : '墨迹引擎：SVG 矢量（点击切到 Canvas）'}
+          onSelect={toggleRenderMode}
         />
         <TldrawUiMenuItem id="dsh-help" label="帮助…" onSelect={() => dispatchUiAction('help')} />
       </TldrawUiMenuGroup>

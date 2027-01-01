@@ -27,9 +27,17 @@ import { getEraseStrokes, isEraseShape, type EraseStroke } from './eraseShape'
 
 const MASK_KEY = 'dshMasks'
 
-/** 兼容旧调用：Canvas 墨迹引擎现在始终启用（移除 Canvas/SVG 切换开关） */
-export function isInkCanvasEnabled(): boolean { return true }
-export function setInkCanvasEnabled(_v: boolean): void { /* 永远 Canvas */ }
+const RENDER_MODE_KEY = 'dsh-render-mode-v1'
+export type RenderMode = 'canvas' | 'svg'
+export function getRenderMode(): RenderMode {
+  try { return localStorage.getItem(RENDER_MODE_KEY) === 'svg' ? 'svg' : 'canvas' } catch { return 'canvas' }
+}
+export function isInkCanvasEnabled(): boolean { return getRenderMode() === 'canvas' }
+export function setRenderMode(mode: RenderMode): void {
+  try { localStorage.setItem(RENDER_MODE_KEY, mode === 'svg' ? 'svg' : 'canvas') } catch {}
+  try { window.dispatchEvent(new CustomEvent('dsh-ink-canvas-change', { detail: { enabled: mode === 'canvas' } })) } catch {}
+}
+export function setInkCanvasEnabled(v: boolean): void { setRenderMode(v ? 'canvas' : 'svg') }
 
 type MaskStroke = { w: number; pts: number[] }
 const EMPTY_MASKS: MaskStroke[] = []
@@ -202,7 +210,7 @@ export function isCanvasInkSupported(shape: TLShape): boolean {
 
 /** 供 PartialDrawShapeUtil.component 调用: Canvas 引擎接管受支持的 draw 形状 */
 export function isCanvasShapeHidden(shape: TLShape): boolean {
-  return mounted && isCanvasInkSupported(shape)
+  return mounted && isInkCanvasEnabled() && isCanvasInkSupported(shape)
 }
 /** Canvas 引擎是否已挂载（用于 React 订阅：挂载后隐藏 DOM 版笔迹） */
 export function isInkCanvasActive(): boolean { return mounted }
@@ -279,8 +287,8 @@ export function getInkCanvasStats(): Stats {
 let mounted = false
 let active: InkEngine | null = null
 
-export function liveEraseBegin(): void { active?.liveEraseBegin() }
-export function liveEraseSegment(ax: number, ay: number, bx: number, by: number, widthPage: number): void { active?.liveEraseSegment(ax, ay, bx, by, widthPage) }
+export function liveEraseBegin(): void { if (isInkCanvasEnabled()) active?.liveEraseBegin() }
+export function liveEraseSegment(ax: number, ay: number, bx: number, by: number, widthPage: number): void { if (isInkCanvasEnabled()) active?.liveEraseSegment(ax, ay, bx, by, widthPage) }
 export function liveEraseEnd(commit: boolean): void { active?.liveEraseEnd(commit) }
 export function clearInkTiles(): void { active?.clearTiles() }
 
@@ -765,6 +773,13 @@ class InkEngine {
 
   tick() {
     this.rafId = 0
+    if (!isInkCanvasEnabled()) {
+      this.liveActive = false
+      this.liveStrokes = []
+      for (const c of this.bandCanvases) c.style.display = 'none'
+      this.dirty = false
+      return
+    }
     if (!this.dirty) return
     this.dirty = false
     const t0 = performance.now()
@@ -976,7 +991,7 @@ export function mountInkCanvas(editor: Editor): () => void {
     })
     mutationObs.observe(host, { childList: true })
   }
-  const onResize = () => engine.schedule()
+  const onResize = () => { engine.clearTiles(); engine.schedule() }
   const onVis = () => { if (!document.hidden) engine.schedule() }
   window.addEventListener('resize', onResize)
   window.addEventListener('dsh-ink-canvas-change', onResize as EventListener)
@@ -987,6 +1002,8 @@ export function mountInkCanvas(editor: Editor): () => void {
   ;(globalThis as Record<string, unknown>).__inkCanvasSetEnabled = setInkCanvasEnabled
   ;(globalThis as Record<string, unknown>).__inkCanvasIsEnabled = isInkCanvasEnabled
   ;(globalThis as Record<string, unknown>).__clearInkTiles = clearInkTiles
+  ;(globalThis as Record<string, unknown>).__setRenderMode = setRenderMode
+  ;(globalThis as Record<string, unknown>).__getRenderMode = getRenderMode
   ;(globalThis as Record<string, unknown>).__inkEngine = engine
 
   engine.schedule()

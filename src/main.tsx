@@ -5,7 +5,7 @@ import 'tldraw/tldraw.css'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
 import { mountInkCanvas } from './inkCanvas'
-import { EraseShapeUtil, convertLegacyMasksToEraseShapes } from './eraseShape'
+import { EraseShapeUtil, convertLegacyMasksToEraseShapes, sweepInvisibleDrawsAndEraseMarks } from './eraseShape'
 import { pluginRuntime, type AppBridge, type PluginAPI } from './plugins/runtime'
 import { registerBuiltinPlugins } from './plugins/builtins'
 import { CommandPalette, DshMainMenu, dispatchUiAction, PluginPanelHost, useRuntimeVersion } from './commands'
@@ -633,11 +633,16 @@ function App() {
       try {
         const r = convertLegacyMasksToEraseShapes(editor)
         if (r.shapes > 0) console.info(`[eraser] migrated legacy masks: ${r.shapes} shapes → ${r.strokes} erase strokes`)
+        const sw = sweepInvisibleDrawsAndEraseMarks(editor)
+        if (sw.removedDraws || sw.removedEraseShapes || sw.trimmedEraseShapes) {
+          console.info(`[eraser] swept invisible draws=${sw.removedDraws} empty eraseMarks=${sw.removedEraseShapes} trimmed=${sw.trimmedEraseShapes}`)
+        }
       } catch (err) { console.warn('[eraser] compact failed', err) }
     }
-    const compactTimer1 = setTimeout(compactNow, 1200)
-    const compactTimer2 = setTimeout(compactNow, 3500)
-    const compactTimer3 = setTimeout(compactNow, 8000)
+    // IndexedDB 异步加载时长不固定：前 15 秒每 1.5 秒幂等执行一次迁移+清扫（幂等，无遗留时开销极小）
+    const compactTimer1 = setInterval(compactNow, 1500)
+    const compactTimer2 = setTimeout(() => clearInterval(compactTimer1), 15000)
+    const compactTimer3 = setTimeout(compactNow, 20000)
     // 清理历史遗留的遮盖线(meta.dshMask):tldraw 从 IndexedDB 异步加载,
     // 挂载后前 8 秒轮询检查即可,之后停止,避免长期后台扫描
     let maskCleanupTicks = 0
@@ -670,7 +675,7 @@ function App() {
       setupEraserCursor(editor),
       setupPenModeRelease(editor),
       mountInkCanvas(editor),
-      () => { clearTimeout(compactTimer1); clearTimeout(compactTimer2); clearTimeout(compactTimer3) },
+      () => { clearInterval(compactTimer1); clearTimeout(compactTimer2); clearTimeout(compactTimer3) },
       () => clearInterval(maskCleanupTimer),
     ]
     // 插件事件：形状变化（事件驱动，无常驻轮询）
@@ -1122,6 +1127,23 @@ function App() {
         </div>
       )}
       <div className="dsh-toolbar">
+        <button
+          className="dsh-tb-btn"
+          data-testid="dsh-bg-btn"
+          onClick={cycleBg}
+          title={`切换背景（当前：${bg === 'dots' ? '点阵' : bg === 'grid' ? '网格' : '素白'}，点击切换）`}
+        >
+          {bg === 'dots' ? '∷' : bg === 'grid' ? '⊞' : '□'}
+        </button>
+        <button
+          className={'dsh-tb-btn' + (focusOn ? ' active' : '')}
+          data-testid="dsh-focus-btn"
+          onClick={() => pluginRuntime.setFocusMode(!focusOn)}
+          title="专注模式（Ctrl+Shift+F）：隐藏所有菜单和按钮，只留画布"
+          aria-pressed={focusOn}
+        >
+          ◎
+        </button>
         <button
           className="dsh-tb-btn"
           data-testid="dsh-fps-btn"

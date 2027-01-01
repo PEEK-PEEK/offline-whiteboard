@@ -8,14 +8,15 @@ import { useSyncExternalStore } from 'react'
 import {
   DrawShapeUtil,
   StateNode,
+  useValue,
   type TLDrawShape,
   type TLPointerEventInfo,
   type TLKeyboardEventInfo,
   type TLResizeInfo,
   type TLShapeId,
 } from 'tldraw'
-import { isCanvasShapeHidden, isInkCanvasActive, liveEraseBegin, liveEraseSegment, liveEraseEnd } from './inkCanvas'
-import { eraseMasksForDrawShape, makeEraseShapeProps, type EraseStroke } from './eraseShape'
+import { isCanvasShapeHidden, isInkCanvasActive, isInkCanvasEnabled, liveEraseBegin, liveEraseSegment, liveEraseEnd } from './inkCanvas'
+import { eraseMasksForDrawShape, makeEraseShapeProps, applicableEraseShapesForDraw, isDrawFullyCoveredInPage, type EraseStroke } from './eraseShape'
 
 export type MaskStroke = { w: number; pts: number[] }
 
@@ -38,7 +39,7 @@ function useCanvasMode(): boolean {
       window.addEventListener(INK_CANVAS_CHANGE, onChange)
       return () => window.removeEventListener(INK_CANVAS_CHANGE, onChange)
     },
-    () => isInkCanvasActive(),
+    () => isInkCanvasActive() && isInkCanvasEnabled(),
     () => false,
   )
 }
@@ -197,7 +198,7 @@ export class PartialDrawShapeUtil extends DrawShapeUtil {
   private regionCache = new WeakMap<object, MaskRegion>()
   /** Canvas 接管(或带旧遮罩)的笔迹不画 hover 提示线：它按未遮罩的原笔迹绘制，会显示已擦掉部分的蓝色影子 */
   override indicator(shape: TLDrawShape) {
-    if (isCanvasShapeHidden(shape) || getMasks(shape).length) return null
+    if (isCanvasShapeHidden(shape) || getMasks(shape).length || eraseMasksForDrawShape(this.editor, shape).length) return null
     return super.indicator(shape)
   }
 
@@ -228,6 +229,17 @@ export class PartialDrawShapeUtil extends DrawShapeUtil {
     // 使用 useSyncExternalStore 订阅「Canvas 已挂载」事件：挂载后隐藏 DOM 版笔迹，避免双层绘制
     const canvasActive = useCanvasMode()
     if (canvasActive && isCanvasShapeHidden(shape)) return null
+    // 响应式订阅擦除痕变化：SVG 模式下擦痕预览（其它形状 props 更新）也会驱动本笔迹重渲染 <mask>
+    useValue(
+      'dsh-erase-masks',
+      () => {
+        const ms = getMasks(shape).concat(eraseMasksForDrawShape(this.editor, shape))
+        let sig = ''
+        for (const m of ms) sig += `${m.w.toFixed(2)}:${m.pts.length}:${(m.pts[0] || 0).toFixed(1)}:${(m.pts[m.pts.length - 1] || 0).toFixed(1)};`
+        return sig
+      },
+      [this.editor, shape],
+    )
     const base = super.component(shape) as ReactElement<{ children?: ReactNode }>
     const masks = getMasks(shape).concat(eraseMasksForDrawShape(this.editor, shape))
     if (!masks.length) return base
@@ -570,6 +582,10 @@ export class PartialEraserTool extends StateNode {
   private liveStrokes: EraseStroke[] = []
   /** 局部擦除手势的每一段轨迹(页面坐标与当时擦除宽度), 松手时用于过滤掉没碰到墨迹的空擦段 */
   private hitSegs: { ax: number; ay: number; bx: number; by: number; w: number }[] = []
+  /** SVG 渲染模式下的局部擦除实时预览（一个临时的 dsh-erase 形状，松手/取消时忽略历史删除） */
+  private svgPreviewId: string | null = null
+  private svgPreviewTimer: ReturnType<typeof setTimeout> | null = null
+  private lastSvgPreviewAt = 0
 
   override onEnter() {
     // 自定义圆环光标显示真实擦除半径,隐藏系统十字光标
@@ -637,9 +653,17 @@ export class PartialEraserTool extends StateNode {
     if (getEraserMode() === 'whole') {
       // 整笔擦除: 刚按下(未移动)就命中的形状也要立即变灰提示
       this.applyWholeSegment(p.x, p.y, p.x, p.y, this.currentRadiusScreen / Math.max(0.01, ed.getZoomLevel()))
-    } else {
-      // 局部擦除: 进入实时瓦片打洞模式（不写 store）
+    } else if (isInkCanvasEnabled()) {
+      // Canvas 模式：进入实时瓦片打洞模式（不写 store）
       liveEraseBegin()
+    } else {
+      // SVG 模式：建一个不进历史的临时擦痕形状，拖动时更新它来实时预览 SVG <mask> 效果
+      const pid = ('shape:dsh-live-preview-' + Math.random().toString(36).slice(2, 8)) as TLShapeId
+      this.svgPreviewId = pid
+      this.lastSvgPreviewAt = 0
+      ed.run(() => {
+        ed.createShapes([{ id: pid, type: 'dsh-erase', x: 0, y: 0, isLocked: false, props: makeEraseShapeProps([]) } as never])
+      }, { history: 'ignore', ignoreShapeLock: true })
     }
   }
 
@@ -688,9 +712,44 @@ export class PartialEraserTool extends StateNode {
       } else {
         st.pts.push(p.x, p.y)
       }
-      // 3) 非笔迹对象(便签/图形/文字/图片等): 命中给灰色提示、松手整块删除
+      // 3) SVG 模式：节流更新临时预览形状，实时显示被擦除的墨迹
+      if (!isInkCanvasEnabled() && this.svgPreviewId) {
+        const nowT = performance.now()
+        if (nowT - this.lastSvgPreviewAt >= 45) this.flushSvgPreview()
+        else if (!this.svgPreviewTimer) {
+          this.svgPreviewTimer = setTimeout(() => {
+            this.svgPreviewTimer = null
+            if (this.active) this.flushSvgPreview()
+          }, 48)
+        }
+      }
+      // 4) 非笔迹对象(便签/图形/文字/图片等): 命中给灰色提示、松手整块删除
       this.collectNonDrawHits(ax, ay, p.x, p.y, eraserR)
     }
+  }
+
+  private flushSvgPreview() {
+    if (!this.svgPreviewId) return
+    this.lastSvgPreviewAt = performance.now()
+    try {
+      const ed = this.editor
+      const pid = this.svgPreviewId
+      const data = makeEraseShapeProps(this.liveStrokes)
+      ed.run(() => {
+        if (ed.getShape(pid)) ed.updateShape({ id: pid, type: 'dsh-erase', props: data } as never)
+      }, { history: 'ignore', ignoreShapeLock: true })
+    } catch {}
+  }
+
+  private cleanupSvgPreview() {
+    if (this.svgPreviewTimer) { clearTimeout(this.svgPreviewTimer); this.svgPreviewTimer = null }
+    const pid = this.svgPreviewId
+    this.svgPreviewId = null
+    if (!pid) return
+    try {
+      const ed = this.editor
+      if (ed.getShape(pid)) ed.run(() => ed.deleteShapes([pid]), { history: 'ignore', ignoreShapeLock: true })
+    } catch {}
   }
 
   /** 局部擦除模式下非笔迹对象的命中（draw 笔迹由瓦片擦除处理，不走这里） */
@@ -857,6 +916,7 @@ export class PartialEraserTool extends StateNode {
     const ed = this.editor
     const mode = getEraserMode()
     this.active = false
+    this.cleanupSvgPreview()
     if (this.scribbleId) {
       try { ed.scribbles.stop(this.scribbleId) } catch {}
       this.scribbleId = ''
@@ -884,7 +944,18 @@ export class PartialEraserTool extends StateNode {
           ed.markHistoryStoppingPoint('partial erase end')
         } else {
           const allStrokes = this.liveStrokes.map((s) => ({ w: s.w, pts: s.pts.slice() }))
-          const fullySet = new Set<string>(this.findFullyErased(allStrokes).map(String))
+          // 合并「作用于该笔迹的历史擦痕 + 本次擦除轨迹」判断是否已完全不可见：
+          // 分多次擦光同一条线时也能在真正看不见的那一刻删除原形状（小地图灰块随之消失）
+          const fullyArr: string[] = []
+          for (const entry of this.gesture) {
+            if (entry.locked || entry.type !== 'draw' || !ed.getShape(entry.id)) continue
+            const sh = ed.getShape(entry.id) as never
+            const combined: EraseStroke[] = []
+            for (const ap of applicableEraseShapesForDraw(ed, sh)) for (const st of ap.strokes) combined.push(st)
+            for (const st of allStrokes) combined.push(st)
+            if (combined.length && isDrawFullyCoveredInPage(ed, sh, combined)) fullyArr.push(String(entry.id))
+          }
+          const fullySet = new Set<string>(fullyArr)
           // 找出本手势中被完全擦光的 draw 笔迹（稍后直接删除）；过滤段时跳过它们，
           // 因为它们已经被删除了，不需要再为它们保留擦痕。
           const drawEntries = this.gesture.filter((e) => !e.locked && e.type === 'draw' && !fullySet.has(String(e.id)) && !!ed.getShape(e.id))
