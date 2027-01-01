@@ -108,6 +108,52 @@ function postAppEvents(events) {
 // ---------- 会话实时状态 ----------
 const pendingShapes = new Map() // id -> { id, type, bounds, text, points, ts }
 let lastActivityAt = 0
+// ---------- 本地模型引擎直连的视觉手写识别（单次 HTTP 推理，enable_thinking:false，约 1 秒） ----------
+let modelEnginePort = 0
+let modelEngineKey = ''
+try {
+  const dshModelHome = process.env.DSH_MODEL_HOME || path.join(process.env.DSH_HOME || 'F:/DSH/数据', 'dsh-model')
+  const mcfg = JSON.parse(fs.readFileSync(path.join(dshModelHome, 'config.json'), 'utf8'))
+  const mkeys = JSON.parse(fs.readFileSync(path.join(dshModelHome, 'keys.json'), 'utf8'))
+  modelEnginePort = Number(mcfg?.port || 8317)
+  modelEngineKey = String(mkeys?.keys?.[0]?.key || '')
+} catch {}
+
+const FAST_VISION_MODEL = process.env.WB_VISION_MODEL || 'modelscope/Qwen/Qwen3.8-Flash-Next'
+
+async function recognizeWithFastVision(imagePaths) {
+  if (!modelEnginePort || !modelEngineKey || !imagePaths.length) return { text: '', ms: 0, err: 'no-model-engine-config' }
+  const t0 = Date.now()
+  try {
+    const content = [{ type: 'text', text: '以下是用户刚写在白板上的一段手写的分块截图（按阅读顺序排列），请辨认原文：' }]
+    for (const p of imagePaths.slice(0, 6)) {
+      const b64 = fs.readFileSync(p).toString('base64')
+      content.push({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + b64 } })
+    }
+    const res = await fetch(`http://127.0.0.1:${modelEnginePort}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + modelEngineKey },
+      body: JSON.stringify({
+        model: FAST_VISION_MODEL,
+        enable_thinking: false,
+        max_tokens: 300,
+        temperature: 0.1,
+        messages: [
+          { role: 'system', content: '你是白板手写文字识别助手。用户正在离线白板上手写中文/符号跟 AI 实时聊天。请只输出图片里手写的原文（含标点）；多张分块图按顺序拼接并去掉相邻重叠的字，不要重复。不要解释、不要翻译、不要加引号、不要复述提示词。若用户写的主要是图画而非文字，用一行简短中文以「[画：...]」格式描述图画内容。' },
+          { role: 'user', content },
+        ],
+      }),
+      signal: AbortSignal.timeout(12000),
+    })
+    const j = await res.json()
+    if (!res.ok) return { text: '', ms: Date.now() - t0, err: String(j?.error?.message || res.status).slice(0, 120) }
+    const txt = String(j.choices?.[0]?.message?.content || '').trim().replace(/^["“]|["”]$/g, '').trim()
+    return { text: txt, ms: Date.now() - t0, err: '' }
+  } catch (e) {
+    return { text: '', ms: Date.now() - t0, err: String(e?.message || e).slice(0, 120) }
+  }
+}
+
 let lastPointer = null
 let pointing = false
 let turnSeq = 0
@@ -325,6 +371,9 @@ const server = http.createServer(async (req, res) => {
           const imagePaths = []
           let ocrText = ''
           let ocrErr = ''
+          let visionText = ''
+          let visionMs = 0
+          let visionErr = ''
           let viewportBounds = null
           try {
             await postAppEvents([{ type: 'capture_for_bridge', reqId, shapeIds: batch.map((b) => b.id) }])
@@ -338,14 +387,23 @@ const server = http.createServer(async (req, res) => {
                 .replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, '$1')
                 .replace(/\s+/g, ' ')
                 .trim()
-              const ocrResults = await Promise.all(tiles.map(async (t) => {
+              const tilePaths = tiles.map((t) => {
                 const buf = Buffer.from(t.pngBase64, 'base64')
                 const pth = path.join(os.tmpdir(), `ai-live-turn-${Date.now()}-${Math.floor(Math.random() * 1e6)}.png`)
                 fs.writeFileSync(pth, buf)
                 writtenPngs.push(pth)
-                const ocr = await runOcr(pth)
-                return { pth, text: cleanOcrOne(ocr.text), err: String(ocr.error || '') }
-              }))
+                return pth
+              })
+              const [ocrResults, vis] = await Promise.all([
+                Promise.all(tilePaths.map(async (pth) => {
+                  const ocr = await runOcr(pth)
+                  return { pth, text: cleanOcrOne(ocr.text), err: String(ocr.error || '') }
+                })),
+                recognizeWithFastVision(tilePaths),
+              ])
+              visionText = vis.text || ''
+              visionMs = vis.ms || 0
+              visionErr = vis.err || ''
               while (writtenPngs.length > 40) { const old = writtenPngs.shift(); try { fs.unlinkSync(old) } catch {} }
               for (const r of ocrResults) {
                 imagePaths.push(r.pth)
@@ -353,7 +411,6 @@ const server = http.createServer(async (req, res) => {
                 if (r.text) ocrText = (ocrText ? ocrText + ' ' : '') + r.text
                 if (r.err) ocrErr = r.err
               }
-              // 重新规范化整段中英文间距
               ocrText = ocrText.replace(/\s*([，。！？、；：])\s*/g, '$1').trim()
             } else ocrErr = cap.error || ''
           } catch (e) {
@@ -368,7 +425,11 @@ const server = http.createServer(async (req, res) => {
             ok: true,
             timeout: false,
             turnSeq,
-            text: [typedText, cleanOcr].filter(Boolean).join(' | ') || '',
+            text: visionText || typedText || cleanOcr || '',
+            visionText,
+            visionMs,
+            visionErr,
+            visionModel: FAST_VISION_MODEL,
             typedText,
             ocrText: cleanOcr,
             ocrErr,
