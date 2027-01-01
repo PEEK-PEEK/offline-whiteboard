@@ -1,5 +1,6 @@
 // 离线白板本地插件示例：在当前视口中心贴一张「当前时间」便签
-// 安装：复制到 %APPDATA%\离线白板\plugins\，然后在「插件管理器」点「重新加载插件」
+// 安装：复制到 %APPDATA%\离线白板\plugins\，然后在左上角三横杠 →「插件管理…」点「重新加载插件」
+// 使用：Ctrl+K 搜索「时间」并回车
 // 安全提示：本地插件是您信任的 JS 代码，与 DSH 插件一样直接运行在白板页面内。
 api.registerPlugin({
   id: 'example.stamp-time',
@@ -41,12 +42,6 @@ api.registerPlugin({
       category: '插件',
       keywords: ['时间', '便签', '时间戳', 'stamp'],
       run,
-    })
-    pluginApi.registerToolbarButton({
-      id: 'stamp.time',
-      title: '贴一张当前时间便签（也可 Ctrl+K 搜索「时间」）',
-      icon: '🕒',
-      onClick: run,
     })
   },
 })

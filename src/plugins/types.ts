@@ -25,7 +25,7 @@ export interface PluginContext {
 }
 
 export interface CommandDefinition {
-  /** 约定 namespace.name，例如 outline.export */
+  /** 约定 namespace.name，例如 core.bg-cycle */
   id: string
   title: string | (() => string)
   description?: string
@@ -56,7 +56,7 @@ export interface TemplateDefinition {
   name: string
   description?: string
   icon?: string
-  /** 一次性创建初始结构（调用方已包在 editor.run 内） */
+  /** 一次性在当前白板创建初始结构（运行时自动包在 editor.run 内，并自动注册同名命令） */
   build: (editor: Editor, ctx: PluginContext) => void
 }
 
@@ -124,4 +124,6 @@ export interface AppBridge {
   setFocusMode?: (on: boolean) => void
   isFocusMode?: () => boolean
   openPluginsFolder?: () => void
+  cycleBg?: () => void
+  openHelp?: () => void
 }

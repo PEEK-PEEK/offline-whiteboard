@@ -179,7 +179,32 @@ export class PluginRuntime {
       registerCommand: (def) => attach(this.commands, def),
       registerToolbarButton: (def) => attach(this.buttons, def),
       registerPanel: (def) => attach(this.panels, def),
-      registerTemplate: (def) => attach(this.templates, def),
+      registerTemplate: (def) => {
+        attach(this.templates, def)
+        // 用户自制模板自动进入命令面板（category「我的模板」），无需再手写一条命令
+        if (!this.commands.has(def.id)) {
+          attach(this.commands, {
+            id: def.id,
+            title: `模板：${def.name}`,
+            description: def.description
+              ? `在当前白板应用「${def.name}」模板（${def.description}）`
+              : `在当前白板应用「${def.name}」模板（一步撤销）`,
+            icon: def.icon || '✦',
+            category: '我的模板',
+            keywords: ['模板', def.name, def.id],
+            run: (ctx) => {
+              const ed = ctx.editor
+              if (!ed) { showToast('画布尚未就绪'); return }
+              try {
+                ed.run(() => def.build(ed, ctx))
+                ctx.toast(`已应用模板「${def.name}」`)
+              } catch (err) {
+                showToast('模板应用失败：' + String(err))
+              }
+            },
+          })
+        }
+      },
       on: (event, handler) => this.on(event, handler, scope, activePluginId()),
       emit: (event, payload) => this.emit(event, payload),
       getEditor: () => this.getEditor(),

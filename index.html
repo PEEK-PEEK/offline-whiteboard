@@ -41,14 +41,14 @@
       }
       .dsh-fps {
         position: fixed;
-        left: 12px;
-        top: 46px;
+        left: 320px;
+        top: 34px;
         z-index: 700;
-        padding: 4px 8px;
-        border-radius: 6px;
+        padding: 3px 6px;
+        border-radius: 5px;
         background: rgba(0, 0, 0, 0.72);
         color: #4ade80;
-        font: 12px/1.4 ui-monospace, Consolas, monospace;
+        font: 11px/1.3 ui-monospace, Consolas, monospace;
         pointer-events: none;
         white-space: nowrap;
       }
@@ -137,7 +137,7 @@
         -webkit-user-select: none;
       }
 
-      /* ---- 自定义工具条(白板列表 / 背景 / 帮助) ---- */
+      /* ---- 极简自定义工具条(仅 FPS) ---- */
       .dsh-app { position: fixed; inset: 0; }
       .dsh-toolbar {
         position: fixed;
@@ -149,32 +149,25 @@
       }
       .dsh-tb-btn {
         appearance: none;
-        border: 1px solid rgba(0, 0, 0, 0.08);
-        background: #fff;
-        color: #333;
-        font: 13px/1 system-ui, "Microsoft YaHei", sans-serif;
-        padding: 7px 12px;
-        border-radius: 8px;
+        border: 0;
+        background: transparent;
+        color: var(--color-text-2, #666);
+        font: 11px/1 ui-monospace, Consolas, monospace;
+        padding: 4px 6px;
+        border-radius: 5px;
         cursor: pointer;
-        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
-        max-width: 200px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+        opacity: 0.6;
       }
-      .dsh-tb-btn:hover { background: #f2f4f8; }
+      .dsh-tb-btn:hover { background: var(--color-low, #eef0f2); opacity: 1; }
       .tl-theme__dark .dsh-tb-btn {
-        background: #2b2b2e;
-        color: #ddd;
-        border-color: rgba(255, 255, 255, 0.1);
+        color: #aaa;
       }
-      .tl-theme__dark .dsh-tb-btn:hover { background: #353539; }
 
       /* ---- 白板列表面板 ---- */
       .dsh-panel {
         position: fixed;
-        top: 48px;
-        left: 320px;
+        top: 46px;
+        left: 8px;
         z-index: 500;
         min-width: 220px;
         background: #fff;
@@ -263,31 +256,9 @@
       .dsh-help-sec { font-weight: 600; margin: 10px 0 2px; color: #2563eb; }
       .tl-theme__dark .dsh-help-sec { color: #7aa7ff; }
 
-      /* ---- 插件系统 v1.3.0：命令面板 / 模态 / 模板 / 插件管理 / 专注模式 ---- */
-      .dsh-tb-btn.dsh-tb-plugin { padding: 7px 9px; min-width: 32px; text-align: center; }
-      .dsh-panel-scroll { max-height: min(72vh, 620px); overflow-y: auto; }
+      /* ---- 插件系统：命令面板 / 模态 / 插件管理 / 专注模式 ---- */
       .dsh-panel-sep { height: 1px; background: var(--color-divider, rgba(0,0,0,.08)); margin: 8px 0; }
       .tl-theme__dark .dsh-panel-sep { background: var(--color-divider, rgba(255,255,255,.12)); }
-      .dsh-section-label { font-size: 11px; font-weight: 600; opacity: 0.65; padding: 2px 4px 5px; letter-spacing: .02em; }
-      .dsh-tpl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
-      .dsh-tpl-btn {
-        appearance: none; border: 1px solid var(--color-low-border, rgba(0,0,0,.1));
-        background: var(--color-low, #f4f5f7); color: var(--color-text-1, #333);
-        font: 12px/1.3 system-ui, "Microsoft YaHei", sans-serif;
-        padding: 6px 8px; border-radius: var(--radius-2, 6px); cursor: pointer; text-align: left;
-        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-      }
-      .dsh-tpl-btn:hover { background: var(--color-selected, #2f6fed); color: var(--color-selected-contrast, #fff); border-color: transparent; }
-      .dsh-tpl-btn .dsh-tpl-ico { margin-right: 4px; opacity: .85; }
-      .dsh-panel-row { display: flex; gap: 6px; }
-      .dsh-panel-mini {
-        appearance: none; border: 1px solid var(--color-low-border, rgba(0,0,0,.12));
-        background: transparent; color: var(--color-text-1, #333);
-        font: 12px/1.3 system-ui, "Microsoft YaHei", sans-serif;
-        padding: 5px 8px; border-radius: var(--radius-2, 6px); cursor: pointer; flex: 1;
-        text-align: center;
-      }
-      .dsh-panel-mini:hover { background: var(--color-low, #eef0f2); }
 
       .dsh-cmd-mask, .dsh-modal-mask {
         position: fixed; inset: 0; z-index: 1200;
@@ -372,18 +343,6 @@
       .dsh-btn:hover { background: var(--color-low-hover, #e7e9ee); }
       .dsh-btn-primary { background: var(--color-selected, #2f6fed); color: var(--color-selected-contrast, #fff); border-color: transparent; }
       .dsh-btn-primary:hover { filter: brightness(1.06); }
-      .dsh-outline-meta { font-size: 11px; opacity: .65; margin-bottom: 8px; }
-      .dsh-outline-text {
-        width: 100%; min-height: 280px; max-height: 52vh; box-sizing: border-box;
-        resize: vertical; padding: 10px 12px;
-        border: 1px solid var(--color-low-border, rgba(0,0,0,.12));
-        border-radius: var(--radius-2, 6px);
-        background: var(--color-panel, #fff); color: var(--color-text-0, #1c1c1c);
-        font: 12px/1.6 ui-monospace, Consolas, "Microsoft YaHei", monospace;
-        outline: none;
-      }
-      .dsh-outline-text:focus { border-color: var(--color-selected, #2f6fed); }
-      .dsh-outline-empty { padding: 30px 16px; text-align: center; opacity: .75; font-size: 13px; }
       .dsh-pm-bar { display: flex; gap: 8px; margin-bottom: 8px; }
       .dsh-pm-bar .dsh-btn { flex: 1; }
       .dsh-pm-tip { font-size: 11px; opacity: .65; margin-bottom: 10px; }

@@ -1,7 +1,60 @@
 // 命令面板与插件面板宿主（React + tldraw 风格 CSS 变量）
 import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  DefaultMainMenu,
+  DefaultMainMenuContent,
+  TldrawUiMenuGroup,
+  TldrawUiMenuItem,
+  type TLUiMainMenuProps,
+} from 'tldraw'
 import { pluginRuntime } from './plugins/runtime'
 import type { CommandDefinition } from './plugins/types'
+
+export type DshUiAction =
+  | 'boards'
+  | 'plugins'
+  | 'command-palette'
+  | 'focus-toggle'
+  | 'bg-cycle'
+  | 'help'
+
+/** 从 tldraw 原生汉堡菜单气泡派发 UI 动作；App 监听后打开对应面板 */
+export function dispatchUiAction(action: DshUiAction): void {
+  window.dispatchEvent(new CustomEvent('dsh-ui-action', { detail: action }))
+}
+
+/** 自定义 tldraw MainMenu：完整保留原生菜单，再追加白板功能分组 */
+export function DshMainMenu(props: TLUiMainMenuProps) {
+  useRuntimeVersion()
+  const focusOn = pluginRuntime.isFocusMode()
+  return (
+    <DefaultMainMenu {...props}>
+      <DefaultMainMenuContent />
+      <TldrawUiMenuGroup id="dsh">
+        <TldrawUiMenuItem id="dsh-boards" label="白板与备份…" onSelect={() => dispatchUiAction('boards')} />
+        <TldrawUiMenuItem id="dsh-plugins" label="插件管理…" onSelect={() => dispatchUiAction('plugins')} />
+        <TldrawUiMenuItem
+          id="dsh-command-palette"
+          label="命令面板…"
+          kbd="ctrl+k"
+          onSelect={() => dispatchUiAction('command-palette')}
+        />
+        <TldrawUiMenuItem
+          id="dsh-focus"
+          label={focusOn ? '专注模式：开（点击退出）' : '专注模式'}
+          kbd="ctrl+shift+f"
+          onSelect={() => dispatchUiAction('focus-toggle')}
+        />
+        <TldrawUiMenuItem
+          id="dsh-bg"
+          label="切换背景（点阵 / 网格 / 素白）"
+          onSelect={() => dispatchUiAction('bg-cycle')}
+        />
+        <TldrawUiMenuItem id="dsh-help" label="帮助…" onSelect={() => dispatchUiAction('help')} />
+      </TldrawUiMenuGroup>
+    </DefaultMainMenu>
+  )
+}
 
 export function commandTitle(cmd: CommandDefinition): string {
   return typeof cmd.title === 'function' ? cmd.title() : cmd.title
@@ -62,6 +115,15 @@ export function CommandPalette(props: {
     el?.scrollIntoView({ block: 'nearest' })
   }, [active])
 
+  useEffect(() => {
+    if (!open) return
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.stopPropagation(); onClose() }
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [open, onClose])
+
   if (!open) return null
 
   const run = (cmd: CommandDefinition) => {
@@ -106,7 +168,7 @@ export function CommandPalette(props: {
             className="dsh-cmd-input"
             data-testid="dsh-command-input"
             type="text"
-            placeholder="搜索命令、模板、插件…（↑↓ 选择 · Enter 执行 · Esc 关闭）"
+            placeholder="搜索命令与插件…（↑↓ 选择 · Enter 执行 · Esc 关闭）"
             aria-label="搜索命令"
             value={query}
             onChange={(e) => { setQuery(e.target.value); setActive(0) }}

@@ -331,7 +331,7 @@ async function runLive() {
     await evalJs(`localStorage.setItem('dsh-agent-enabled-v1','0'), 'ok'`)
     await evalJs(`location.reload(), 'ok'`)
     await sleep(4500)
-    await evalJs(`document.querySelector('[data-testid="dsh-board-btn"]').click(), 'ok'`)
+    await evalJs(`(() => { if (!document.querySelector('[data-testid="dsh-board-panel"]')) window.dispatchEvent(new CustomEvent('dsh-ui-action', { detail: 'boards' })); return 'ok' })()`)
     await sleep(300)
     expect('AI 关时显示', await evalJs(`document.querySelector('[data-testid="dsh-agent-toggle"]')?.textContent`), 'AI 协作：关')
     expect('AI 关时无心跳', fs.existsSync(hbFile()), false)
@@ -339,8 +339,10 @@ async function runLive() {
     expect('AI 关时写回明确报错', offWrite.isError && offWrite.text.includes('「AI 协作」开关未开启'), true)
 
     // 新建临时测试白板(仅此板写回)
+    const panelBeforeNew = await evalJs(`!!document.querySelector('[data-testid="dsh-board-panel"]')`)
+    if (!panelBeforeNew) throw new Error('白板面板未打开，中止活体测试以保护用户白板')
     await evalJs(`document.querySelector('[data-testid="dsh-new-board"]').click(), 'ok'`)
-    await sleep(600)
+    await sleep(1200)
     const created = JSON.parse(await evalJs(`localStorage.getItem('dsh-boards-v1')`))
     const tmpBoard = created[created.length - 1]
     console.log('临时白板:', JSON.stringify(tmpBoard))
@@ -348,7 +350,7 @@ async function runLive() {
     await sleep(300)
 
     // 开启 AI 协作
-    await evalJs(`(() => { if (!document.querySelector('[data-testid="dsh-board-panel"]')) document.querySelector('[data-testid="dsh-board-btn"]').click(); return 'ok' })()`)
+    await evalJs(`(() => { if (!document.querySelector('[data-testid="dsh-board-panel"]')) window.dispatchEvent(new CustomEvent('dsh-ui-action', { detail: 'boards' })); return 'ok' })()`)
     await sleep(200)
     await evalJs(`document.querySelector('[data-testid="dsh-agent-toggle"]').click(), 'ok'`)
     await sleep(4500)
@@ -431,7 +433,7 @@ async function runLive() {
     expect('活体 outline 含 USER-KEEP', (ol.data?.outline || '').includes('USER-KEEP'), true)
 
     // 关闭 AI 开关并验证心跳删除、写回报错
-    await evalJs(`(() => { if (!document.querySelector('[data-testid="dsh-board-panel"]')) document.querySelector('[data-testid="dsh-board-btn"]').click(); return 'ok' })()`)
+    await evalJs(`(() => { if (!document.querySelector('[data-testid="dsh-board-panel"]')) window.dispatchEvent(new CustomEvent('dsh-ui-action', { detail: 'boards' })); return 'ok' })()`)
     await sleep(200)
     await evalJs(`document.querySelector('[data-testid="dsh-agent-toggle"]').click(), 'ok'`)
     await sleep(1200)
@@ -440,12 +442,15 @@ async function runLive() {
     expect('关闭后写回再次明确报错', offWrite2.isError && offWrite2.text.includes('「AI 协作」开关未开启'), true)
   } finally {
     try {
+      const origIds = JSON.parse(originalBoards || '[]').map(b => b.id)
       await evalJs(`localStorage.setItem('dsh-boards-v1', ${JSON.stringify(originalBoards || '[]')}), 'ok'`)
       if (originalAgent === null) await evalJs(`localStorage.removeItem('dsh-agent-enabled-v1'), 'ok'`)
       else await evalJs(`localStorage.setItem('dsh-agent-enabled-v1', ${JSON.stringify(originalAgent)}), 'ok'`)
+      // 清理本次测试创建的临时白板 IndexedDB（保留用户原有白板）
+      await evalJs(`(async () => { if (!indexedDB.databases) return 'ok'; const dbs = await indexedDB.databases(); const orig = ${JSON.stringify(origIds)}; for (const d of dbs) { if (!d.name || !d.name.includes('TLDRAW_DOCUMENT_v2offline-whiteboard-')) continue; const bid = d.name.replace('TLDRAW_DOCUMENT_v2offline-whiteboard-', ''); if (!orig.includes(bid)) { try { indexedDB.deleteDatabase(d.name) } catch {} } } return 'ok' })()`, true)
       await evalJs(`location.reload(), 'ok'`)
       await sleep(4500)
-      await evalJs(`document.querySelector('[data-testid="dsh-board-btn"]').click(), 'ok'`)
+      await evalJs(`window.dispatchEvent(new CustomEvent('dsh-ui-action', { detail: 'boards' })), 'ok'`)
       await sleep(200)
       console.log('复原后 AI 开关:', await evalJs(`document.querySelector('[data-testid="dsh-agent-toggle"]')?.textContent`))
     } catch (err) {

@@ -67,14 +67,14 @@ const baseline = await evJson(`(() => {
 console.log('基线形状数:', baseline.count, '| 工具:', baseline.tool, '| 设置:', baseline.mode, baseline.size, baseline.speed)
 
 // 打开设置面板并关闭速度感应,保证半径可预测
-await ev(`(() => { if (!document.querySelector('[data-testid="dsh-board-panel"]')) document.querySelector('[data-testid="dsh-board-btn"]').click(); return 'ok' })()`)
+await ev(`(() => { if (!document.querySelector('[data-testid="dsh-board-panel"]')) window.dispatchEvent(new CustomEvent('dsh-ui-action', { detail: 'boards' })); return 'ok' })()`)
 await sleep(300)
 if ((await ev(`document.querySelector('[data-testid="dsh-eraser-speed-toggle"]')?.textContent || ''`)).includes('开')) {
   await ev(`document.querySelector('[data-testid="dsh-eraser-speed-toggle"]').click(), 'ok'`)
   await sleep(150)
 }
 expect('关闭速度感应', await ev(`document.querySelector('[data-testid="dsh-eraser-speed-toggle"]')?.textContent`), '橡皮加速扩大：关')
-await ev(`(() => { if (document.querySelector('[data-testid="dsh-board-panel"]')) document.querySelector('[data-testid="dsh-board-btn"]').click(); return 'ok' })()`)
+await ev(`(() => { if (document.querySelector('[data-testid="dsh-board-panel"]')) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); return 'ok' })()`)
 await sleep(150)
 await ev(`window.__editor.clearHistory(), 'ok'`)
 

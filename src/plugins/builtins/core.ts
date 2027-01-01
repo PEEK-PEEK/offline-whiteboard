@@ -1,6 +1,5 @@
-// 内置插件：核心命令（命令面板 / 白板切换 / 背景 / 墨迹渲染 / 复制 PNG / 插件管理器入口）
+// 内置插件：核心命令（命令面板 / 白板切换 / 背景 / 复制 PNG / 帮助 / 插件管理器入口）
 import { definePlugin, type PluginAPI } from '../types'
-import { isInkCanvasEnabled, setInkCanvasEnabled } from '../../inkCanvas'
 import { registerPluginsManagerPlugin } from './pluginsManager'
 
 export function registerCorePlugins(api: PluginAPI): void {
@@ -8,7 +7,7 @@ export function registerCorePlugins(api: PluginAPI): void {
     id: 'builtin.core',
     name: '核心命令',
     version: '1.3.0',
-    description: '命令面板、背景切换、多白板导航、墨迹渲染、画布截图',
+    description: '命令面板、背景切换、多白板导航、画布截图、帮助',
     setup(api) {
       api.registerCommand({
         id: 'core.command-palette',
@@ -65,22 +64,7 @@ export function registerCorePlugins(api: PluginAPI): void {
           const bridge = api.getBridge()
           const invoke = (bridge as unknown as { cycleBg?: () => void } | null)?.cycleBg
           if (typeof invoke === 'function') invoke()
-          else api.toast('请点击左上工具条的背景按钮切换')
-        },
-      })
-      api.registerCommand({
-        id: 'core.ink-canvas-toggle',
-        title: () => (isInkCanvasEnabled() ? '墨迹渲染：关闭 Canvas（回 SVG）' : '墨迹渲染：开启 Canvas（实验）'),
-        description: '手绘墨迹渲染实验开关：默认 SVG；Canvas 为可选实验路径，自动持久化',
-        icon: '✎',
-        category: '内置',
-        keywords: ['墨迹', '渲染', 'canvas', 'svg', '性能'],
-        run: () => {
-          const next = !isInkCanvasEnabled()
-          setInkCanvasEnabled(next)
-          api.toast(next ? '已开启 Canvas 墨迹（实验）' : '已恢复 SVG 墨迹（默认）')
-          api.emit('inkCanvasChange', { enabled: next })
-          api.emit('runtimeRefresh')
+          else api.toast('请通过左上角三横杠菜单切换背景')
         },
       })
       api.registerCommand({
@@ -124,7 +108,7 @@ export function registerCorePlugins(api: PluginAPI): void {
         run: () => {
           const bridge = api.getBridge() as unknown as { openHelp?: () => void } | null
           if (typeof bridge?.openHelp === 'function') bridge.openHelp()
-          else document.querySelector<HTMLButtonElement>('[data-testid="dsh-help-btn"]')?.click()
+          else window.dispatchEvent(new CustomEvent('dsh-ui-action', { detail: 'help' }))
         },
       })
     },
