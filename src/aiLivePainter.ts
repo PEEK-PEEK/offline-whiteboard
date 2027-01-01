@@ -219,32 +219,39 @@ export function mountAiLivePainter(editor: Editor): () => void {
   let cursorRaf = 0
   let lastFrameAt = performance.now()
 
+  let lastDomTransform = ''
+  let lastDomDisplay = ''
+  let lastDomBg = ''
   const tickCursor = () => {
     if (disposed) return
     const now = performance.now()
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameAt) / 1000))
     lastFrameAt = now
     try {
       if (cursor.active) {
         let targetX = cursor.tx, targetY = cursor.ty
-        // 思考态：在 focusBox 范围内做平滑的横向扫视，像真人低头看字
-        if (cursor.mode === 'think' && cursor.focusBox) {
-          const b = cursor.focusBox
-          const phase = ((now - cursor.thinkT0) / 1300) % (Math.PI * 2)
-          const k = (Math.sin(phase) + 1) / 2
-          targetX = b.minX + (b.maxX - b.minX) * k
-          targetY = b.minY + (b.maxY - b.minY) * (0.35 + 0.3 * Math.cos(phase * 0.5))
+        if (cursor.mode === 'think') {
+          const el = (now - cursor.thinkT0) / 1000
+          targetX += Math.sin(el * 2.2) * 10
+          targetY += Math.cos(el * 2.8) * 7
         }
-        const lerp = cursor.exactFollow ? 0.65 : 0.26
+        const speed = cursor.exactFollow ? 24 : 11
+        const lerp = 1 - Math.exp(-dt * speed)
         cursor.x += (targetX - cursor.x) * lerp
         cursor.y += (targetY - cursor.y) * lerp
+        if (Math.abs(targetX - cursor.x) < 0.05) cursor.x = targetX
+        if (Math.abs(targetY - cursor.y) < 0.05) cursor.y = targetY
         const sp = editor.pageToScreen({ x: cursor.x, y: cursor.y })
-        aiEl.style.display = 'block'
-        aiEl.style.transform = `translate(${sp.x.toFixed(1)}px, ${sp.y.toFixed(1)}px)`
+        const tf = `translate(${sp.x.toFixed(1)}px, ${sp.y.toFixed(1)}px)`
+        if (tf !== lastDomTransform) { aiEl.style.transform = tf; lastDomTransform = tf }
+        if (lastDomDisplay !== 'block') { aiEl.style.display = 'block'; lastDomDisplay = 'block' }
         const wantLabel = cursor.label || 'AI 伙伴'
         if (tagEl.textContent !== wantLabel) tagEl.textContent = wantLabel
-        tagEl.style.backgroundColor = cursor.mode === 'think' ? '#6d28d9' : (cursor.mode === 'draw' ? '#5b21b6' : '#7c3aed')
-      } else {
+        const bg = cursor.mode === 'think' ? '#6d28d9' : (cursor.mode === 'draw' ? '#5b21b6' : '#7c3aed')
+        if (bg !== lastDomBg) { tagEl.style.backgroundColor = bg; lastDomBg = bg }
+      } else if (lastDomDisplay !== 'none') {
         aiEl.style.display = 'none'
+        lastDomDisplay = 'none'
       }
     } catch {}
     cursorRaf = requestAnimationFrame(tickCursor)
@@ -301,6 +308,16 @@ export function mountAiLivePainter(editor: Editor): () => void {
 
   let telTimer: ReturnType<typeof setTimeout> | null = null
   let userThinkTimer: ReturnType<typeof setTimeout> | null = null
+  let thinkCalmTimer: ReturnType<typeof setTimeout> | null = null
+  const scheduleThinkCalm = (ms = 4200) => {
+    if (thinkCalmTimer) clearTimeout(thinkCalmTimer)
+    thinkCalmTimer = setTimeout(() => {
+      thinkCalmTimer = null
+      if (!companionActive || replyPlaying) return
+      cursor.mode = 'idle'
+      cursor.label = 'AI 伙伴'
+    }, ms)
+  }
   let recentUserBox: Box | null = null
   const unionBox = (a: Box | null, b: Box | null): Box | null => {
     if (!b) return a
@@ -318,7 +335,10 @@ export function mountAiLivePainter(editor: Editor): () => void {
       cursor.mode = 'think'
       cursor.label = 'AI 正在看…'
       cursor.focusBox = recentUserBox
+      cursor.tx = b.maxX + 36
+      cursor.ty = b.minY + 20
       cursor.thinkT0 = performance.now()
+      scheduleThinkCalm(4200)
     }, 650)
   }
   let dirtyTel = false
@@ -339,14 +359,25 @@ export function mountAiLivePainter(editor: Editor): () => void {
 
   let unsubTelStore: (() => void) | null = null
   const container = editor.getContainer()
-  const onPointerTelemetry = (e: PointerEvent) => {
+  let lastPtrSentAt = 0
+  let lastPtrPointing = false
+  const sendPointerTelNow = () => {
     if (!companionActive) return
     const p = editor.inputs.currentPagePoint
-    void postBridge('/telemetry', { kind: 'pointer', x: p.x, y: p.y, pointing: !!editor.inputs.isPointing, at: Date.now() })
-    void e
+    const isPointing = !!editor.inputs.isPointing
+    lastPtrSentAt = Date.now()
+    lastPtrPointing = isPointing
+    void postBridge('/telemetry', { kind: 'pointer', x: p.x, y: p.y, pointing: isPointing, at: lastPtrSentAt })
+  }
+  const onPointerTelemetry = () => {
+    if (!companionActive) return
+    const now = Date.now()
+    const isPointing = !!editor.inputs.isPointing
+    if (isPointing !== lastPtrPointing || now - lastPtrSentAt >= 100) sendPointerTelNow()
   }
   const onPointerDownInterrupt = () => {
     if (!companionActive) return
+    sendPointerTelNow()
     if (replyPlaying) interruptReply('user-pointerdown')
   }
 
@@ -406,6 +437,8 @@ export function mountAiLivePainter(editor: Editor): () => void {
     }, { scope: 'document', source: 'user' })
 
     container.addEventListener('pointermove', onPointerTelemetry, { passive: true })
+    container.addEventListener('pointerup', onPointerTelemetry, { passive: true })
+    container.addEventListener('pointercancel', onPointerTelemetry, { passive: true })
     container.addEventListener('pointerdown', onPointerDownInterrupt, { passive: true, capture: true })
     // 立即上报一次全量现有对象快照让 bridge 记录 baseline（bridge 会把这批当作存量而非新输入）
     void postBridge('/baseline', { shapes: shapesSummary(seed) })
@@ -418,7 +451,10 @@ export function mountAiLivePainter(editor: Editor): () => void {
     unsubTelStore?.(); unsubTelStore = null
     if (telTimer) { clearTimeout(telTimer); telTimer = null }
     if (userThinkTimer) { clearTimeout(userThinkTimer); userThinkTimer = null }
+    if (thinkCalmTimer) { clearTimeout(thinkCalmTimer); thinkCalmTimer = null }
     container.removeEventListener('pointermove', onPointerTelemetry)
+    container.removeEventListener('pointerup', onPointerTelemetry)
+    container.removeEventListener('pointercancel', onPointerTelemetry)
     container.removeEventListener('pointerdown', onPointerDownInterrupt, true)
     interruptReply('companion-stopped')
   }
@@ -441,8 +477,8 @@ export function mountAiLivePainter(editor: Editor): () => void {
     for (const [key] of live) {
       if (key.startsWith('reply-')) endStrokeInternal(key)
     }
-    cursor.mode = companionActive ? 'think' : 'idle'
-    cursor.label = reason === 'companion-stopped' ? 'AI 伙伴' : 'AI 正在看…'
+    cursor.mode = 'idle'
+    cursor.label = 'AI 伙伴'
     cursor.thinkT0 = performance.now()
     if (wasPlaying) {
       void postBridge('/telemetry', { kind: 'reply_progress', phase: 'interrupted', reason, at: Date.now() })
@@ -450,6 +486,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
   }
 
   const playReply = async (ev: Record<string, unknown>) => {
+    if (thinkCalmTimer) { clearTimeout(thinkCalmTimer); thinkCalmTimer = null }
     replyGen++
     const gen = replyGen
     replyPlaying = true
@@ -483,19 +520,17 @@ export function mountAiLivePainter(editor: Editor): () => void {
           beginStrokeInternal(key, rawPts[0], { color: st.color || color, size: st.size || 'm', scale: st.scale ?? Math.max(0.6, fontScale * 0.35) })
           cursor.exactFollow = true
           // 按距离均匀步进绘制（每步 1~3 个点，~20ms 一批，流畅且像手在画）
-          const stepDelay = Math.max(10, Math.min(60, Number(st.stepDelay) || 22))
-          for (let i = 1; i < rawPts.length; i += 2) {
+          const stepDelay = Math.max(10, Math.min(50, Number(st.stepDelay) || 16))
+          for (let i = 1; i < rawPts.length; i += 3) {
             if (gen !== replyGen || disposed) {
               endStrokeInternal(key)
               return
             }
-            const chunk = rawPts.slice(i, i + 2)
+            const chunk = rawPts.slice(i, i + 3)
             appendStrokeInternal(key, chunk)
             const lastP = chunk[chunk.length - 1]
             if (Array.isArray(lastP)) {
               cursor.tx = Number(lastP[0]); cursor.ty = Number(lastP[1])
-              cursor.x += (cursor.tx - cursor.x) * 0.65
-              cursor.y += (cursor.ty - cursor.y) * 0.65
             }
             await sleep(stepDelay)
           }
@@ -530,7 +565,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
       })
       const totalLen = fullText.length
       // 自适应速度：短句约 0.6~1.4s 打完，长句最多约 3s
-      const totalDuration = Math.max(900, Math.min(2000, totalLen * 42))
+      const totalDuration = Math.max(900, Math.min(1800, totalLen * 38))
       const steps = Math.max(1, Math.ceil(totalLen / 2)) // 每次出 1~2 个字（按字数取 chunk）
       const stepMs = Math.max(22, Math.min(120, totalDuration / steps))
       const charsPerStep = Math.max(1, Math.ceil(totalLen / Math.ceil(totalDuration / stepMs)))
@@ -548,18 +583,12 @@ export function mountAiLivePainter(editor: Editor): () => void {
           editor.store.put([{ ...(cur as object), props: { ...(cur.props as Record<string, unknown>), richText: makeRich(partial) } }] as never)
         })
         try {
-          const b = editor.getShapePageBounds(shapeId)
-          if (b) {
-            // 光标跟在刚打出的最后一个字右后方（ caret 感）
-            const lines = partial.split('\n')
-            const lastLineLen = lines[lines.length - 1].length
-            const approxCharW = 18 * fontScale
-            const lx = lastLineLen <= 1 ? (b.maxX + 5) : Math.min(b.maxX + 5, x + lastLineLen * approxCharW + 4)
-            cursor.tx = Math.max(b.minX + 6, lx)
-            cursor.ty = b.minY + Math.min(10 * fontScale, (b.maxY - b.minY) * 0.4)
-            cursor.x += (cursor.tx - cursor.x) * 0.7
-            cursor.y += (cursor.ty - cursor.y) * 0.7
-          }
+          const lines = partial.split('\n')
+          const lastLineLen = lines[lines.length - 1].length
+          const approxCharW = 18 * fontScale
+          const lineH = 18 * fontScale * 1.35
+          cursor.tx = x + lastLineLen * approxCharW + 14 * fontScale
+          cursor.ty = y + (lines.length - 1) * lineH + 15 * fontScale
         } catch {}
         if (i < totalLen) await sleep(stepMs)
       }
@@ -568,7 +597,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
         currentReplyTextId = null
         // 写完后光标轻轻退到文本右下方，不挡字
         const b = editor.getShapePageBounds(shapeId)
-        if (b) { cursor.tx = b.maxX + 24; cursor.ty = b.maxY + 26 }
+        if (b) { cursor.tx = b.maxX + 36; cursor.ty = b.maxY + 32 }
       }
     }
 
@@ -599,15 +628,17 @@ export function mountAiLivePainter(editor: Editor): () => void {
         items.push({ shape: sh, box: { minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY } })
       }
       // 按行（纵向重叠）聚类，再按每段最大宽度 1400 页面单位横向切分，保证每张图 <=2200px 原生清晰分辨率（不超 OCR 上限）
-      items.sort((a, b) => a.box.minY - b.box.minY || a.box.minX - b.box.minX)
+      const mainItems = items.filter((it) => (it.box.maxX - it.box.minX) >= 25 || (it.box.maxY - it.box.minY) >= 25)
+      const specks = items.filter((it) => !mainItems.includes(it))
+      mainItems.sort((a, b) => a.box.minY - b.box.minY || a.box.minX - b.box.minX)
       const lines: Array<{ items: typeof items; minY: number; maxY: number }> = []
-      for (const it of items) {
+      for (const it of mainItems) {
         const h = Math.max(1, it.box.maxY - it.box.minY)
         let placed: { items: typeof items; minY: number; maxY: number } | null = null
         for (const ln of lines) {
           const ov = Math.min(ln.maxY, it.box.maxY) - Math.max(ln.minY, it.box.minY)
           const lh = Math.max(1, ln.maxY - ln.minY)
-          if (ov > Math.min(h, lh) * 0.35) {
+          if (ov > Math.min(h, lh) * 0.3) {
             placed = ln
             break
           }
@@ -619,6 +650,17 @@ export function mountAiLivePainter(editor: Editor): () => void {
         } else {
           lines.push({ items: [it], minY: it.box.minY, maxY: it.box.maxY })
         }
+      }
+      // 小墨点/标点归入纵向距离 140 内最近的行，不另起行
+      for (const sp of specks) {
+        let best: { items: typeof items; minY: number; maxY: number } | null = null
+        let bestDist = 140
+        for (const ln of lines) {
+          const cy = (sp.box.minY + sp.box.maxY) / 2
+          const d = cy < ln.minY ? ln.minY - cy : cy > ln.maxY ? cy - ln.maxY : 0
+          if (d <= bestDist) { bestDist = d; best = ln }
+        }
+        if (best) best.items.push(sp)
       }
       lines.sort((a, b) => a.minY - b.minY)
       const chunks: Array<{ shapes: TLShape[]; bounds: Box }> = []
@@ -685,10 +727,14 @@ export function mountAiLivePainter(editor: Editor): () => void {
           cursor.focusBox = (ev.focusBox && typeof ev.focusBox === 'object') ? ev.focusBox as Box : cursor.focusBox
           if (ev.focusBox && typeof ev.focusBox === 'object') {
             const fb = ev.focusBox as Box
-            cursor.x = (fb.minX + fb.maxX) / 2
-            cursor.y = fb.minY
+            cursor.tx = Math.min(fb.maxX + 36, fb.minX + (fb.maxX - fb.minX) * 0.5)
+            cursor.ty = fb.minY + 20
+          } else {
+            cursor.tx = cursor.x
+            cursor.ty = cursor.y
           }
           cursor.thinkT0 = performance.now()
+          scheduleThinkCalm(5000)
         } else {
           cursor.mode = mode === 'draw' ? 'draw' : 'idle'
           cursor.label = String(ev.label || (mode === 'draw' ? 'AI 回答中…' : 'AI 伙伴'))

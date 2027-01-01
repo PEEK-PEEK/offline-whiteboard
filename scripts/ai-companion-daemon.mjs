@@ -166,7 +166,7 @@ const server = http.createServer(async (req, res) => {
       return
     }
     if (u.pathname === '/viewport') {
-      const ids = seedShapesList.map((s) => String(s.id)).filter(Boolean)
+      const ids = seedShapesList.filter((s) => s.type !== 'dsh-erase').map((s) => String(s.id)).filter(Boolean)
       if (!ids.length) { sendJson(200, { ok: false, error: 'no seed ids' }); return }
       const reqId = 'vp-' + Date.now().toString(36)
       const capPromise = new Promise((resolve) => {
@@ -180,7 +180,7 @@ const server = http.createServer(async (req, res) => {
       return
     }
     if (u.pathname === '/snapshot-seed') {
-      const ids = seedShapesList.map((s) => String(s.id))
+      const ids = seedShapesList.filter((s) => s.type !== 'dsh-erase').map((s) => String(s.id))
       if (!ids.length) { sendJson(200, { ok: false, error: 'no seed shapes' }); return }
       const reqId = 'snap-' + Date.now().toString(36)
       const capPromise = new Promise((resolve) => {
@@ -189,13 +189,15 @@ const server = http.createServer(async (req, res) => {
       })
       await postAppEvents([{ type: 'capture_for_bridge', reqId, shapeIds: ids }])
       const cap = await capPromise
-      let outPath = ''
-      if (cap.pngBase64) {
-        outPath = path.join(os.tmpdir(), `ai-snap-${Date.now()}.png`)
-        fs.writeFileSync(outPath, Buffer.from(cap.pngBase64, 'base64'))
-        writtenPngs.push(outPath)
+      const pngPaths = []
+      const tiles = Array.isArray(cap.images) && cap.images.length ? cap.images : (cap.pngBase64 ? [{ pngBase64: cap.pngBase64, bounds: null }] : [])
+      for (const t of tiles) {
+        const pth = path.join(os.tmpdir(), `ai-snap-${Date.now()}-${pngPaths.length}.png`)
+        fs.writeFileSync(pth, Buffer.from(t.pngBase64, 'base64'))
+        writtenPngs.push(pth)
+        pngPaths.push({ path: pth, bounds: t.bounds || null })
       }
-      sendJson(200, { ok: !!outPath, pngPath: outPath, error: cap.error || '' })
+      sendJson(200, { ok: pngPaths.length > 0, pngPath: pngPaths[0]?.path || '', pngPaths, error: cap.error || '' })
       return
     }
 
@@ -295,6 +297,12 @@ const server = http.createServer(async (req, res) => {
       while (Date.now() - t0 < timeoutMs) {
         const idleFor = Date.now() - lastActivityAt
         if (pendingShapes.size > 0 && idleFor >= quietMs) {
+          const pb = computeBoundsOfBatch([...pendingShapes.values()])
+          if (pb && (pb.maxX - pb.minX) < 30 && (pb.maxY - pb.minY) < 30) {
+            // 仅孤立针尖小点（<30x30）不触发回合，留在队列等后续书写
+            await new Promise((r) => setTimeout(r, checkInterval))
+            continue
+          }
           // 取出当前这批用户新写/画的对象
           const all = [...pendingShapes.values()].sort((a, b) => (a.ts || 0) - (b.ts || 0))
           const batch = all.slice(0, 400)
