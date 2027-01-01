@@ -257,18 +257,25 @@ export function mountAiLivePainter(editor: Editor): () => void {
   let bridgeUrl = ''
   let bridgeToken = ''
   let bridgeFailCount = 0
+  let lastTelError = ''
+  let lastBridgeAttemptAt = 0
 
   const postBridge = async (pathName: string, payload: unknown) => {
-    if (!bridgeUrl || bridgeFailCount > 30) return
+    if (!bridgeUrl) return
+    if (bridgeFailCount > 10 && performance.now() - lastBridgeAttemptAt < 4000) return
+    lastBridgeAttemptAt = performance.now()
     try {
-      await fetch(`${bridgeUrl}${pathName}?t=${encodeURIComponent(bridgeToken)}`, {
+      const res = await fetch(`${bridgeUrl}${pathName}?t=${encodeURIComponent(bridgeToken)}`, {
         method: 'POST',
         headers: { 'content-type': 'text/plain' },
         body: JSON.stringify(payload),
       })
+      if (!res.ok) { bridgeFailCount++; lastTelError = `http ${res.status}`; return }
       bridgeFailCount = 0
-    } catch {
+      lastTelError = ''
+    } catch (e) {
       bridgeFailCount++
+      lastTelError = String(e instanceof Error ? e.message : e)
     }
   }
 
@@ -344,6 +351,11 @@ export function mountAiLivePainter(editor: Editor): () => void {
   }
 
   const startCompanion = (url: string, token: string) => {
+    if (companionActive && bridgeUrl === url && token === bridgeToken) {
+      // 幂等心跳重连：已挂接且正常时不重置光标位置、不重新发 baseline（避免新画的笔迹被当成存量吞掉）
+      cursor.active = true
+      return
+    }
     bridgeUrl = url
     bridgeToken = token
     bridgeFailCount = 0
@@ -635,6 +647,23 @@ export function mountAiLivePainter(editor: Editor): () => void {
         void playReply(ev)
       } else if (t === 'stop_reply') {
         interruptReply('stop-command')
+      } else if (t === 'diag_ping') {
+        void postBridge('/diag', {
+          reqId: String(ev.reqId || ''),
+          companionActive,
+          cursorActive: cursor.active,
+          label: cursor.label,
+          cursorMode: cursor.mode,
+          agentLS: (() => { try { return localStorage.getItem('dsh-agent-enabled-v1') } catch { return 'err' } })(),
+          shapes: editor.getCurrentPageShapes().length,
+          pendingTelCount: pendingTelShapes.size,
+          lastKnownCount: lastKnownShapes.size,
+          dirtyTel,
+          telTimerActive: !!telTimer,
+          bridgeFailCount,
+          lastTelError,
+          bridgeUrl,
+        })
       } else if (t === 'capture_for_bridge') {
         void handleCapture(ev)
       }

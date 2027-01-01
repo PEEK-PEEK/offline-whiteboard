@@ -119,6 +119,9 @@ const writtenPngs = []
 const capturePending = new Map() // reqId -> { resolve, timer }
 const ignoredShapeIds = new Set()
 const consumedSig = new Map()
+let lastRendererDiag = null
+let lastViewport = null
+let seedShapesList = []
 const sigOf = (s) => JSON.stringify([s.text || '', s.points || null, s.bounds ? [Math.round(s.bounds.minX), Math.round(s.bounds.minY)] : null])
 
 function computeBoundsOfBatch(list) {
@@ -157,10 +160,49 @@ const server = http.createServer(async (req, res) => {
   if (token !== bridgeToken) { sendJson(403, { ok: false, error: 'bad bridge token' }); return }
 
   try {
+    if (u.pathname === '/dump') {
+      sendJson(200, { ok: true, seedCount: seedShapesList.length, seedShapes: seedShapesList, pendingShapes: [...pendingShapes.values()], lastRendererDiag, ignoredSize: ignoredShapeIds.size })
+      return
+    }
+    if (u.pathname === '/viewport') {
+      const ids = seedShapesList.map((s) => String(s.id)).filter(Boolean)
+      if (!ids.length) { sendJson(200, { ok: false, error: 'no seed ids' }); return }
+      const reqId = 'vp-' + Date.now().toString(36)
+      const capPromise = new Promise((resolve) => {
+        const timer = setTimeout(() => { capturePending.delete(reqId); resolve({ error: 'timeout' }) }, 8000)
+        capturePending.set(reqId, { resolve, timer })
+      })
+      await postAppEvents([{ type: 'capture_for_bridge', reqId, shapeIds: [ids[0]] }])
+      const cap = await capPromise
+      if (cap.vp) lastViewport = cap.vp
+      sendJson(200, { ok: !!(cap.vp || lastViewport), vp: (cap.vp || lastViewport), error: cap.error || '' })
+      return
+    }
+    if (u.pathname === '/snapshot-seed') {
+      const ids = seedShapesList.map((s) => String(s.id))
+      if (!ids.length) { sendJson(200, { ok: false, error: 'no seed shapes' }); return }
+      const reqId = 'snap-' + Date.now().toString(36)
+      const capPromise = new Promise((resolve) => {
+        const timer = setTimeout(() => { capturePending.delete(reqId); resolve({ pngBase64: '', error: 'timeout' }) }, 10000)
+        capturePending.set(reqId, { resolve, timer })
+      })
+      await postAppEvents([{ type: 'capture_for_bridge', reqId, shapeIds: ids }])
+      const cap = await capPromise
+      let outPath = ''
+      if (cap.pngBase64) {
+        outPath = path.join(os.tmpdir(), `ai-snap-${Date.now()}.png`)
+        fs.writeFileSync(outPath, Buffer.from(cap.pngBase64, 'base64'))
+        writtenPngs.push(outPath)
+      }
+      sendJson(200, { ok: !!outPath, pngPath: outPath, error: cap.error || '' })
+      return
+    }
+
     if (u.pathname === '/health') {
       sendJson(200, {
         ok: true, ocrReady, pendingCount: pendingShapes.size, turnSeq, replyPhase,
         lastTurnAgeMs: lastTurnDeliveredAt ? Date.now() - lastTurnDeliveredAt : null,
+        rendererDiag: lastRendererDiag,
         userIdleMs: lastActivityAt ? Date.now() - lastActivityAt : null,
         pointing,
       })
@@ -169,10 +211,17 @@ const server = http.createServer(async (req, res) => {
 
     if (u.pathname === '/register' && req.method === 'POST') {
       const bridgeUrl = `http://127.0.0.1:${server.address().port}`
+      registered = true
       await postAppEvents([{ type: 'companion_config', active: true, bridgeUrl, token: bridgeToken }])
       // 把 AI 光标先放到当前视野中偏右上作为打招呼，随后变 idle
       setTimeout(() => postAppEvents([{ type: 'ai_state', mode: 'idle', label: 'AI 伙伴（在白板写字跟我说话）' }]).catch(() => {}), 350)
       sendJson(200, { ok: true, port: server.address().port })
+      return
+    }
+
+    if (u.pathname === '/diag' && req.method === 'POST') {
+      try { lastRendererDiag = { ...JSON.parse(bodyText || '{}'), at: Date.now() } } catch {}
+      sendJson(200, { ok: true })
       return
     }
 
@@ -181,6 +230,7 @@ const server = http.createServer(async (req, res) => {
       // 初始存量对象只登记 ID 为已忽略（不计入新回合输入），通过形状 id 过滤避免把用户旧画重复当新输入
       let body = {}
       try { body = JSON.parse(bodyText || '{}') } catch {}
+      seedShapesList = Array.isArray(body.shapes) ? body.shapes : []
       for (const s of body.shapes || []) {
         // 用 neg 前缀占位存到 ignoredIds 集合（简单起见用 Set）
         ignoredShapeIds.add(String(s.id))
@@ -227,6 +277,7 @@ const server = http.createServer(async (req, res) => {
         const p = capturePending.get(reqId)
         capturePending.delete(reqId)
         clearTimeout(p.timer)
+        if (body.vp) lastViewport = body.vp
         p.resolve(body)
       }
       sendJson(200, { ok: true })
@@ -235,7 +286,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---- 大脑 CLI 控制接口 ----
     if (u.pathname === '/next-turn' && req.method === 'GET') {
-      const timeoutMs = Math.max(1000, Math.min(90000, Number(u.searchParams.get('timeoutMs')) || 45000))
+      const timeoutMs = Math.max(1000, Math.min(600000, Number(u.searchParams.get('timeoutMs')) || 45000))
       const quietMs = Math.max(350, Math.min(3000, Number(u.searchParams.get('quietMs')) || 850))
       const t0 = Date.now()
       const checkInterval = 60
@@ -356,6 +407,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (u.pathname === '/stop' && req.method === 'POST') {
+      registered = false
       try { await Promise.race([postAppEvents([{ type: 'companion_config', active: false }]), new Promise((r) => setTimeout(r, 800))]) } catch {}
       sendJson(200, { ok: true })
       setTimeout(() => cleanupAndExit(0), 50)
@@ -372,6 +424,8 @@ let cleaned = false
 function cleanupAndExit(code) {
   if (cleaned) return
   cleaned = true
+  clearInterval(heartbeatTimer)
+  clearInterval(diagTimer)
   try { postAppEvents([{ type: 'companion_config', active: false }]).catch(() => {}) } catch {}
   try { fs.unlinkSync(infoFile) } catch {}
   try { ocrChild?.kill('SIGKILL') } catch {}
@@ -382,6 +436,17 @@ function cleanupAndExit(code) {
 process.on('SIGINT', () => cleanupAndExit(0))
 process.on('SIGTERM', () => cleanupAndExit(0))
 process.on('exit', () => { try { ocrChild?.kill() } catch {} })
+
+let registered = false
+const heartbeatTimer = setInterval(() => {
+  if (!registered) return
+  const bridgeUrl = `http://127.0.0.1:${server.address().port}`
+  postAppEvents([{ type: 'companion_config', active: true, bridgeUrl, token: bridgeToken }]).catch(() => {})
+}, 2500)
+const diagTimer = setInterval(() => {
+  if (!registered) return
+  postAppEvents([{ type: 'diag_ping', reqId: 'd' + Date.now() }]).catch(() => {})
+}, 3000)
 
 server.listen(0, '127.0.0.1', () => {
   const port = server.address().port

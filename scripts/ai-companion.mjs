@@ -87,7 +87,7 @@ try {
   }
 
   if (cmd === 'next') {
-    const timeoutMs = Math.max(1000, Math.min(90000, Number(process.argv[3]) || 45000))
+    const timeoutMs = Math.max(1000, Math.min(600000, Number(process.argv[3]) || 45000))
     const quietMs = Number(process.argv[4]) || 850
     const r = await callBridge('GET', `/next-turn?timeoutMs=${timeoutMs}&quietMs=${quietMs}`, undefined, timeoutMs + 25000)
     console.log(JSON.stringify(r))
