@@ -392,6 +392,30 @@ if (!gotLock) {
   // 供本机 MCP server / 外部 agent 读取当前白板
   handleTrusted('dsh:save-agent-export', async (_evt, payload) => {
     try {
+      // 轻量 viewport/选区补丁：renderer 仅发小 IPC，主进程读取既有 JSON 并原子更新元信息，
+      // 不做整板 PNG/SVG 重渲（纯平移/缩放/选择变化也能让 AI/MCP 读到最新 viewport/selectedShapeIds）。
+      if (payload && typeof payload === 'object' && payload.viewportPatch === true) {
+        if (typeof payload.boardId !== 'string' || !payload.viewport || typeof payload.viewport !== 'object') {
+          return { ok: false, error: 'invalid viewport patch' }
+        }
+        const dir = ensureAgentDir()
+        const boardDir = path.join(dir, 'boards')
+        const id = SAFE_ID(payload.boardId)
+        const patchOne = (file) => {
+          try {
+            const cur = JSON.parse(fs.readFileSync(file, 'utf8'))
+            if (!cur || cur.board?.id !== payload.boardId) return false
+            cur.viewport = payload.viewport
+            cur.selectedShapeIds = Array.isArray(payload.selectedShapeIds) ? payload.selectedShapeIds.slice(0, 10000) : []
+            cur.exportedAt = new Date().toISOString()
+            atomicWriteFile(file, JSON.stringify(cur))
+            return true
+          } catch { return false }
+        }
+        const patched = (patchOne(path.join(boardDir, `${id}.json`)) ? 1 : 0) + (patchOne(path.join(dir, 'current.json')) ? 1 : 0)
+        if (!patched) return { ok: false, patched: 0, error: 'no matching export json', dir }
+        return { ok: true, patched, dir }
+      }
       if (!payload || typeof payload !== 'object' || typeof payload.json !== 'string') {
         return { ok: false, error: 'invalid payload' }
       }

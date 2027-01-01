@@ -170,6 +170,8 @@ type BoardSeqState = {
   map: Map<string, number>
   next: number
   initialized: boolean
+  pending: Array<{ id: string; seq: number }>
+  flush?: () => void
 }
 
 const boardSeqStates = new WeakMap<Editor, BoardSeqState>()
@@ -177,7 +179,7 @@ const boardSeqStates = new WeakMap<Editor, BoardSeqState>()
 function getSeqState(editor: Editor): BoardSeqState {
   let st = boardSeqStates.get(editor)
   if (st) return st
-  st = { map: new Map(), next: 1, initialized: false }
+  st = { map: new Map(), next: 1, initialized: false, pending: [] }
   boardSeqStates.set(editor, st)
   return st
 }
@@ -223,23 +225,33 @@ export function ensureBoardSeq(editor: Editor): BoardSeqState {
   for (const v of st.map.values()) if (v > maxAssigned) maxAssigned = v
   st.next = maxAssigned + 1
 
+  // 待补写队列挂在 state 上；关窗/切板 flush 时可同步写完，避免「序号已分块补写一半就关闭 → 重载后
+  // maxSeq 已包含新笔迹、缺失旧形状被排到更大序号」导致旧式无目标擦痕先后关系反转。
+  st.pending = toPersist
+  const writeItems = (chunk: Array<{ id: string; seq: number }>) => {
+    try {
+      const updates: TLShape[] = []
+      for (const item of chunk) {
+        const cur = editor.getShape(item.id as TLShapeId)
+        if (!cur) continue
+        if (typeof (cur.meta as EraseMeta | undefined)?.dshSeq === 'number') continue
+        updates.push({ ...cur, meta: { ...(cur.meta as Record<string, unknown>), dshSeq: item.seq } } as TLShape)
+      }
+      if (updates.length) {
+        editor.run(() => { editor.store.put(updates as never) }, { history: 'ignore', ignoreShapeLock: true })
+      }
+    } catch {}
+  }
+  st.flush = () => {
+    if (!st.pending.length) return
+    writeItems(st.pending.splice(0))
+  }
   if (toPersist.length) {
     const persistChunk = () => {
-      if (!toPersist.length) return
-      const chunk = toPersist.splice(0, 150)
-      try {
-        const updates: TLShape[] = []
-        for (const item of chunk) {
-          const cur = editor.getShape(item.id as TLShapeId)
-          if (!cur) continue
-          if (typeof (cur.meta as EraseMeta | undefined)?.dshSeq === 'number') continue
-          updates.push({ ...cur, meta: { ...(cur.meta as Record<string, unknown>), dshSeq: item.seq } } as TLShape)
-        }
-        if (updates.length) {
-          editor.run(() => { editor.store.put(updates as never) }, { history: 'ignore', ignoreShapeLock: true })
-        }
-      } catch {}
-      if (toPersist.length) schedulePersist()
+      if (!st.pending.length) return
+      const chunk = st.pending.splice(0, 150)
+      writeItems(chunk)
+      if (st.pending.length) schedulePersist()
     }
     const schedulePersist = () => {
       try {
@@ -300,6 +312,12 @@ function getShapeSeq(editor: Editor, id: string): number {
   if (typeof v === 'number') return v
   // 未完成笔迹等尚未打序号的对象：排在当前所有已排序号之后（新笔迹不被老擦痕误擦）
   return st.next + 0.5
+}
+
+/** 同步写完尚未落盘的 dshSeq 补写队列（关窗/切板前调用，保证序号持久化不丢块） */
+export function flushBoardSeq(editor: Editor): void {
+  const st = boardSeqStates.get(editor)
+  try { st?.flush?.() } catch {}
 }
 
 /** 在 finish 中直接登记新创建擦痕/笔迹的序号（同步写入 map，无需等监听器） */

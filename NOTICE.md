@@ -6,7 +6,8 @@
 
 - 名称：离线白板（Offline Whiteboard）
 - 代码许可：MIT（见 `LICENSE`）
-- 不包含云端服务、账号系统或联网功能；用户内容只保存在本机 `%APPDATA%\离线白板`。
+- 不包含云端服务、账号系统或遥测；核心书写、擦除与备份完全离线。用户内容只保存在本机数据目录：Windows 便携版默认 `<exeDir>\data`（解压后即 `离线白板\data`，可在界面「白板与备份… → 数据存放位置」更改），浏览器单文件版保存在浏览器 IndexedDB。测试隔离时可用 `--user-data-dir` / `WB_USER_DATA_DIR` 指定独立目录，不会接触真实数据。
+- 联网仅限于用户主动触发的两种操作：① 发起 P2P 多人协同握手时，向公共 STUN 服务器（Cloudflare / Google）查询公网网络地址用于 NAT 打洞，白板内容点对点加密直连、不经过任何中转服务器；② 在设置面板主动点击「下载本地识字组件」时，从固定公开镜像源下载可选组件。其余默认不发起联网请求。
 
 ## 2. tldraw SDK 3.15.6（重点）
 
@@ -20,7 +21,7 @@
 - 后续注意：
   - **tldraw SDK 4.0（2025-09）起要求生产环境提供 license key**（Trial / 商业 / 非商业 Hobby，见 [License key 文档](https://tldraw.dev/sdk-features/license-key)）。本项目**没有**升级到 4.x；不要在没有取得密钥/许可的情况下升级 tldraw 主版本。
   - 如果未来希望去掉水印或闭源商业化，需要先取得 tldraw 的商业许可。
-- 对 tldraw 源码的构建期补丁（`scripts/patch-tldraw.mjs`：降低 `streamline`、调整内部刷新 tick）只修改本地运行时行为，不改变其许可归属；再分发时仍受 tldraw license 约束。
+- 对 tldraw 源码的构建期补丁（`scripts/patch-tldraw.mjs`：降低 `streamline`、调整内部刷新 tick、形状 z-index 间距、Canvas 模式跳过笔迹 DOM 渲染、可见性/悬停命中短路、小地图节流、桌面端跳过跨标签 BroadcastChannel 广播等）只修改本地运行时行为，不改变其许可归属；再分发时仍受 tldraw license 约束。水印与许可声明保持原样。
 
 ## 3. 其他第三方组件
 
@@ -48,7 +49,7 @@
 - [ ] 宣发中对比 Microsoft Whiteboard 时只做**事实性、指名性比较**（例如“类似微软白板的局部擦除体验”），不要使用微软 Logo/截图/UI 素材，也不要暗示官方合作或背书。
 - [ ] 视频配乐/音效使用 CC0 或已获授权素材，或使用无配乐字幕版；不要使用动漫原声、商业歌曲。
 - [ ] “离线白板 / Offline Whiteboard”作为产品名发布前可再自行做一次商标近似检索；避免使用与现有制品过于接近的图标/名称。
-- [ ] 软件安装包/压缩包中不包含用户自己的白板内容、备份文件或 `%APPDATA%` 数据。
+- [ ] 软件安装包/压缩包中不包含用户自己的白板内容、备份文件、数据目录（默认 `<exeDir>\data`）或任何数据目录配置指针（`wb-data-config.json` / `.wb-data-origin.json`）。
 
 ## 6. 一句话结论
 

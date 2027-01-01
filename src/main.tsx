@@ -12,7 +12,7 @@ import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
 import { mountInkCanvas, getRenderMode } from './inkCanvas'
 import { mountAiLivePainter } from './aiLivePainter'
-import { EraseShapeUtil, maintainEraseDataOnLoad } from './eraseShape'
+import { EraseShapeUtil, maintainEraseDataOnLoad, flushBoardSeq } from './eraseShape'
 import { pluginRuntime } from './plugins/runtime'
 import type { AppBridge, PluginAPI } from './plugins/types'
 import { registerBuiltinPlugins } from './plugins/builtins'
@@ -61,11 +61,14 @@ type DesktopBridge = {
   saveAgentExport: (payload: {
     boardId: string
     boardName: string
-    json: string
+    json?: string
     pngBase64?: string | null
     svg?: string | null
     boards: Board[]
-  }) => Promise<{ ok: boolean; error?: string; dir?: string; json?: string; png?: string | null; svg?: string | null }>
+    viewportPatch?: boolean
+    viewport?: { camera: { x: number; y: number; z: number }; screen: unknown; visiblePageBounds: unknown }
+    selectedShapeIds?: string[]
+  }) => Promise<{ ok: boolean; error?: string; dir?: string; json?: string; png?: string | null; svg?: string | null; patched?: number }>
   getAgentDir?: () => Promise<{ ok: boolean; dir?: string; error?: string }>
   pollAgentCommands: () => Promise<{
     ok: boolean
@@ -139,6 +142,8 @@ function setupFastMassDrag(editor: Editor): () => void {
     moved: boolean
     started: boolean
     marked: HTMLElement[]
+    captureEl: Element | null
+    startCam: { x: number; y: number; z: number }
   }
   let drag: FastDrag | null = null
   const cssVars = ['--dsh-fd-x', '--dsh-fd-y', '--dsh-fd-sx', '--dsh-fd-sy']
@@ -163,6 +168,8 @@ function setupFastMassDrag(editor: Editor): () => void {
     if (!d) return
     drag = null
     removeListeners()
+    try { (globalThis as Record<string, unknown>).__dshFastDragging = false } catch {}
+    try { d.captureEl?.releasePointerCapture?.(d.pointerId) } catch {}
     clearVisual(d)
     if (!commit) return
     if (!d.moved || !d.started) {
@@ -194,6 +201,12 @@ function setupFastMassDrag(editor: Editor): () => void {
     if (!d || e.pointerId !== d.pointerId) return
     e.preventDefault()
     e.stopImmediatePropagation()
+    // 拖动期间若相机被键盘缩放/快捷键/协同等改变，起始 zoom 换算会错位：立即取消（不提交位移），交还用户重新操作
+    const camNow = editor.getCamera()
+    if (Math.abs(camNow.x - d.startCam.x) > 0.01 || Math.abs(camNow.y - d.startCam.y) > 0.01 || Math.abs(camNow.z - d.startCam.z) > 0.0001) {
+      finish(false)
+      return
+    }
     d.lastX = e.clientX
     d.lastY = e.clientY
     const dxs = e.clientX - d.startX
@@ -247,6 +260,8 @@ function setupFastMassDrag(editor: Editor): () => void {
     if (e.button !== 0 || (e.pointerType !== 'mouse' && e.pointerType !== 'pen')) return
     if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
     if (getRenderMode() !== 'canvas') return
+    // 相机正在缩放动画/中键平移中不接管：位移按拖动起始 zoom 换算，相机变化会导致视觉与提交不一致，交回 tldraw 正常移动
+    if ((globalThis as Record<string, unknown>).__dshZooming === true || (globalThis as Record<string, unknown>).__dshMiddlePanning === true) return
     try {
       if (editor.getCurrentToolId() !== 'select' || editor.getIsReadonly() || editor.getEditingShapeId()) return
       const target = e.target as Element | null
@@ -267,7 +282,18 @@ function setupFastMassDrag(editor: Editor): () => void {
       if (!totalDraw || selDraw !== totalDraw) return
       for (const id of selected) {
         const sh = editor.getShape(id as never)
-        if (sh && sh.parentId !== pageId) return // 嵌套形状的 page 增量换算较复杂，交回 tldraw
+        if (!sh) continue
+        if (sh.parentId !== pageId) return // 嵌套形状的 page 增量换算较复杂，交回 tldraw
+        if ((sh as { isLocked?: boolean }).isLocked) return // 锁定形状交回 tldraw（正常移动不会移动锁定形状）
+        // 含子形状的容器（Frame/Group 等）：子形状不在选中集时不会带 data-dsh-fastsel，拖动预览会停在原地；交回 tldraw
+        try { if (editor.getSortedChildIdsForParent(sh.id).length > 0) return } catch {}
+        // 箭头绑定到选区外的目标：tldraw 正常拖动会重新定位端点/重绑，而快速通道只平移 x/y，会表现为箭头被拉长；交回 tldraw
+        if (sh.type === 'arrow') {
+          try {
+            const binds = editor.getBindingsFromShape(sh.id as never, 'arrow' as never) as Array<{ toId?: string }>
+            for (const b of binds) if (b && b.toId && !selSet.has(b.toId)) return
+          } catch {}
+        }
       }
       const page = editor.screenToPage({ x: e.clientX, y: e.clientY })
       const hitMargin = ((editor.options as unknown as { hitTestMargin?: number })?.hitTestMargin ?? 8) / editor.getZoomLevel()
@@ -275,6 +301,12 @@ function setupFastMassDrag(editor: Editor): () => void {
       if (!hit || !selSet.has(hit.id)) return
       e.preventDefault()
       e.stopImmediatePropagation()
+      const camStart = editor.getCamera()
+      let captureEl: Element | null = null
+      try {
+        const targetEl = e.target as Element | null
+        if (targetEl && typeof targetEl.setPointerCapture === 'function') { targetEl.setPointerCapture(e.pointerId); captureEl = targetEl }
+      } catch {}
       drag = {
         pointerId: e.pointerId,
         startX: e.clientX, startY: e.clientY,
@@ -285,7 +317,10 @@ function setupFastMassDrag(editor: Editor): () => void {
         moved: false,
         started: false,
         marked: [],
+        captureEl,
+        startCam: { x: camStart.x, y: camStart.y, z: camStart.z },
       }
+      try { (globalThis as Record<string, unknown>).__dshFastDragging = true } catch {}
       window.addEventListener('pointermove', onMove, true)
       window.addEventListener('pointerup', onUp, true)
       window.addEventListener('pointercancel', onCancel, true)
@@ -388,7 +423,7 @@ function setupMiddlePan(editor: Editor): () => void {
     try { if (editor.getHoveredShapeId() != null) editor.setHoveredShape(null) } catch {}
   }
   const movePan = (e: PointerEvent) => {
-    if (!panning) return
+    if (!panning || e.pointerId !== activePointerId) return
     e.preventDefault()
     e.stopImmediatePropagation()
     const dx = e.clientX - lastX
@@ -411,6 +446,9 @@ function setupMiddlePan(editor: Editor): () => void {
   const endPan = (e?: PointerEvent) => {
     if (!panning) return
     if (e) {
+      // 只处理启动平移的活动指针：平移期间笔悬停/其他手指的抬起不能提前结束平移（否则会误触发惯性并吞掉 tldraw 的 pointerup）
+      if (activePointerId != null && e.pointerId !== activePointerId) return
+      if (e.type === 'pointerup' && e.button !== 1) return
       e.preventDefault()
       e.stopImmediatePropagation()
     }
@@ -438,7 +476,8 @@ function setupMiddlePan(editor: Editor): () => void {
   }
   const onMDown = (e: MouseEvent) => { if (e.button === 1) e.preventDefault() }
   const onAux = (e: MouseEvent) => { if (e.button === 1) { e.preventDefault(); e.stopImmediatePropagation() } }
-  const onBlur = () => { endPan() }
+  const onBlur = () => { stopInertia(); if (panning) endPan() }
+  const onVis = () => { if (document.hidden) { stopInertia(); if (panning) endPan() } }
   const onWheelCapture = () => { stopInertia() }
   const onAnyPointerDown = (e: PointerEvent) => { if (e.button !== 1) stopInertia() }
 
@@ -452,6 +491,7 @@ function setupMiddlePan(editor: Editor): () => void {
   window.addEventListener('wheel', onWheelCapture, { capture: true, passive: true })
   window.addEventListener('pointerdown', onAnyPointerDown, true)
   window.addEventListener('blur', onBlur)
+  document.addEventListener('visibilitychange', onVis)
 
   return () => {
     container.removeEventListener('pointerdown', onDown, true)
@@ -463,8 +503,18 @@ function setupMiddlePan(editor: Editor): () => void {
     window.removeEventListener('wheel', onWheelCapture, true)
     window.removeEventListener('pointerdown', onAnyPointerDown, true)
     window.removeEventListener('blur', onBlur)
+    document.removeEventListener('visibilitychange', onVis)
     if (applyRaf) { cancelAnimationFrame(applyRaf); applyRaf = 0 }
-    if (inertiaRaf) { cancelAnimationFrame(inertiaRaf); inertiaRaf = 0 }
+    const wasPanning = panning
+    const captureId = activePointerId
+    panning = false
+    activePointerId = null
+    if (wasPanning || captureId != null) {
+      try { if (captureId != null) container.releasePointerCapture(captureId) } catch {}
+      try { document.body.classList.remove('dsh-middle-panning') } catch {}
+      try { window.dispatchEvent(new CustomEvent('dsh-middle-pan-state', { detail: false })) } catch {}
+    }
+    stopInertia()
     ;(globalThis as Record<string, unknown>).__dshPanInertia = false
     ;(globalThis as Record<string, unknown>).__dshMiddlePanning = false
   }
@@ -1041,6 +1091,7 @@ function wrapClientCloseForFlush(editor: Editor): () => void {
   flag.__dshOrigClose = origClose
   client.close = () => {
     if (client.didDispose) return
+    try { flushBoardSeq(editor) } catch {}
     Promise.race([
       flushClientPersist(client).catch(() => {}),
       new Promise<void>((r) => setTimeout(r, 180)),
@@ -1054,6 +1105,8 @@ function wrapClientCloseForFlush(editor: Editor): () => void {
 if (typeof window !== 'undefined') {
   ;(window as unknown as { __dshFlushBeforeQuit?: () => Promise<void> }).__dshFlushBeforeQuit = async () => {
     const client = (window as unknown as { tlsync?: LocalSyncClientLike }).tlsync
+    const ed = (globalThis as unknown as { __editor?: Editor }).__editor
+    if (ed) { try { flushBoardSeq(ed) } catch {} }
     if (client && !client.didDispose) await flushClientPersist(client)
   }
 }
@@ -1069,6 +1122,9 @@ const pendingCollabLoads = new Map<string, PendingCollabLoad>()
 
 /* ================= 应用组件 ================= */
 /** 基于 tldraw 信号（useValue）做专注模式与网格背景的单源双向同步，保证原生偏好/菜单/胶囊/快捷键全部一致 */
+// 切板时 tldraw 会异步加载该板上次保存的 session 快照（含 isGridMode），会覆盖全局背景；加载完成前暂停背景回写。
+let bgHydrating = false
+
 function BoardStateSync({ editor, applyBgFn }: { editor: Editor; applyBgFn: (ed: Editor, mode: BgMode) => void }) {
   const nativeFocus = useValue('wbNativeFocusMode', () => editor.getInstanceState().isFocusMode, [editor])
   const isGridMode = useValue('wbIsGridMode', () => editor.getInstanceState().isGridMode, [editor])
@@ -1088,6 +1144,7 @@ function BoardStateSync({ editor, applyBgFn }: { editor: Editor; applyBgFn: (ed:
 
   // 网格 isGridMode 与自定义背景 bg（dots / grid / plain）同步：原生网格开关与菜单/胶囊背景状态永不脱节
   useEffect(() => {
+    if (bgHydrating) return
     try {
       const curRaw = localStorage.getItem(BG_KEY)
       const curBg = curRaw === 'grid' || curRaw === 'plain' || curRaw === 'dots' ? curRaw : 'dots'
@@ -1360,6 +1417,23 @@ function App() {
     setToolId(editor.getCurrentToolId())
 
     const cleanups: Array<() => void> = []
+    // 背景以全局 BG_KEY 为准：等 tldraw 本地会话快照加载完成后再应用，避免板的旧 isGridMode 覆盖全局背景并被反写
+    bgHydrating = true
+    const onTlLocalLoaded = () => { bgHydrating = false; try { applyBg(editor, bgRef.current) } catch {} }
+    let bgHydrateTimer: ReturnType<typeof setTimeout> | null = null
+    try {
+      const tc = (window as unknown as { tlsync?: { __dshLocalLoaded?: boolean } }).tlsync
+      if (tc && tc.__dshLocalLoaded) bgHydrating = false
+      else window.addEventListener('dsh-tl-local-loaded', onTlLocalLoaded)
+    } catch {}
+    bgHydrateTimer = setTimeout(() => {
+      if (bgHydrating) { bgHydrating = false; try { applyBg(editor, bgRef.current) } catch {} }
+    }, 4000)
+    cleanups.push(() => {
+      window.removeEventListener('dsh-tl-local-loaded', onTlLocalLoaded)
+      if (bgHydrateTimer) clearTimeout(bgHydrateTimer)
+      bgHydrating = false
+    })
     const safeSetup = (label: string, fn: () => void | (() => void)) => {
       try {
         const c = fn()
@@ -1395,7 +1469,7 @@ function App() {
     const runMaintain = () => {
       if (maintainTimerRef.t) { clearTimeout(maintainTimerRef.t); maintainTimerRef.t = null }
       try {
-        if (editor.inputs.isPointing || editor.getPath().indexOf('draw.drawing') !== -1) {
+        if (editor.inputs.isPointing || (globalThis as Record<string, unknown>).__dshFastDragging === true || editor.getPath().indexOf('draw.drawing') !== -1) {
           if (maintainTry++ < 4) maintainTimerRef.t = setTimeout(runMaintain, 2500)
           return
         }
@@ -1610,6 +1684,7 @@ function App() {
       try {
         const inp = ed.inputs as unknown as { isPointing?: boolean; isDragging?: boolean; buttons?: Set<number> }
         if (inp.isPointing || inp.isDragging || (inp.buttons && inp.buttons.size > 0) || ed.getEditingShapeId()) return
+        if ((globalThis as Record<string, unknown>).__dshFastDragging === true) return
       } catch {}
       const verAtStart = docVersionRef.current
       // AI 实时流式写入期间延后本轮全量备份，等收笔安静后再序列化（避免回答过程中 8s 周期性全量备份抖动）
@@ -1667,13 +1742,14 @@ function App() {
     }
   }, [boards, currentId, current.name])
 
-  // Agent 画布导出：仅在内容/相机有变化且静默满 1.5s 后导出一次（不再每 700ms 全库序列化做 key）
+  // Agent 画布导出：内容变化且静默满 1.5s 后整板导出一次（PNG/SVG/JSON）；纯相机/选择变化只发轻量 viewport 补丁，不重渲整板
   useEffect(() => {
     const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
     if (!bridge || !agentEnabled || typeof bridge.saveAgentExport !== 'function') return
     let cancelled = false
     let lastSig = ''
     let lastViewSig = ''
+    let lastViewSyncedSig = ''
     let dirtyAt = 0
     let lastExportedSig = ''
     let saving = false
@@ -1695,10 +1771,32 @@ function App() {
         dirtyAt = now
         return
       }
-      if (!dirtyAt || now - dirtyAt < 1500 || sig === lastExportedSig) return
+      if (!dirtyAt || now - dirtyAt < 1500) return
+      if (sig === lastExportedSig) {
+        // 内容未变、仅相机/选择变化且已静默 1.5s：只发轻量 viewport 补丁给主进程更新 JSON 元信息（不重渲 PNG/SVG、不卡帧）
+        if (viewSig === lastViewSyncedSig) return
+        dirtyAt = 0
+        try {
+          const camNow = ed.getCamera()
+          const r2 = (n: number) => Math.round(n * 100) / 100
+          const boxOf = (b: { x: number; y: number; w: number; h: number }) => ({ x: r2(b.x), y: r2(b.y), w: r2(b.w), h: r2(b.h) })
+          const vpScreen = boxOf(ed.getViewportScreenBounds() as never)
+          const vpPage = boxOf(ed.getViewportPageBounds() as never)
+          const res = await bridge.saveAgentExport({
+            boardId: currentId,
+            boardName: current.name,
+            boards,
+            viewportPatch: true,
+            viewport: { camera: { x: r2(camNow.x), y: r2(camNow.y), z: r2(camNow.z) }, screen: vpScreen, visiblePageBounds: vpPage },
+            selectedShapeIds: [...(ed.getSelectedShapeIds() as unknown as string[])],
+          }) as { ok?: boolean; patched?: number } | undefined
+          if (res && res.ok && Number(res.patched) > 0) lastViewSyncedSig = viewSig
+          else dirtyAt = Date.now()
+        } catch { dirtyAt = Date.now() }
+        return
+      }
       dirtyAt = 0
       saving = true
-      lastExportedSig = sig
       try {
         const exp = buildCanvasExport(ed, { boardId: currentId, boardName: current.name })
         const art = await renderCanvasArtifacts(ed)
@@ -1713,10 +1811,17 @@ function App() {
           svg: art.svg ?? undefined,
           boards,
         })
+        if (res && res.ok) {
+          lastExportedSig = sig
+          lastViewSyncedSig = viewSig
+        } else {
+          dirtyAt = Date.now() // 完整导出失败：保留旧签名，1.5s 后重试，避免之后补丁给旧内容“刷新鲜度”
+        }
         if (!cancelled) {
           setAgentStatus(res && res.ok ? new Date().toLocaleTimeString('zh-CN', { hour12: false }) : '失败:' + ((res && res.error) || 'unknown'))
         }
       } catch (err) {
+        dirtyAt = Date.now()
         if (!cancelled) setAgentStatus('失败:' + String(err))
       } finally {
         saving = false
@@ -1744,6 +1849,7 @@ function App() {
       try {
         const inp = ed.inputs as unknown as { isPointing?: boolean; isDragging?: boolean; buttons?: Set<number> }
         if (inp.isPointing || inp.isDragging || (inp.buttons && inp.buttons.size > 0)) return
+        if ((globalThis as Record<string, unknown>).__dshFastDragging === true) return
       } catch {}
       busy = true
       try {

@@ -341,6 +341,10 @@ function patchTLLocalSync(file) {
     '          this.schedulePersist();',
   ].join('\n')
   if (src.includes(anchor) && !src.includes('window.dshDesktop')) src = src.replace(anchor, inject)
+  // 本地会话快照加载完成信号：应用据此在 hydration 之后用全局 BG_KEY 覆盖板的旧 isGridMode（避免切板背景跳变）
+  const loadAnchor = '      onLoad(this);\n'
+  const loadInject = '      this.__dshLocalLoaded = true;\n      try { if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("dsh-tl-local-loaded")); } catch {}\n      onLoad(this);\n'
+  if (src.includes(loadAnchor) && !src.includes('__dshLocalLoaded')) src = src.replace(loadAnchor, loadInject)
   const changed = src !== before
   if (changed) writeFileSync(file, src)
   return { changed, src }
@@ -348,6 +352,7 @@ function patchTLLocalSync(file) {
 
 function verifyTLLocalSync(file, src) {
   if (!src.includes('if (!(typeof window !== "undefined" && window.dshDesktop)) {')) fail(`${file}: 补丁后未找到桌面端跳过 BroadcastChannel 广播的分支（TLLocalSyncClient.mjs 结构可能已变化）`)
+  if (!src.includes('this.__dshLocalLoaded = true;') || !src.includes('dsh-tl-local-loaded')) fail(`${file}: 补丁后未找到本地会话快照加载完成信号（TLLocalSyncClient.mjs 结构可能已变化）`)
 }
 
 /* ---------------- 6) BackToContent.mjs：Canvas 模式停止全板可见性轮询 ---------------- */
@@ -391,8 +396,9 @@ function patchMinimapManager(file) {
   const oldLine = '    this.disposables.push(this._listenForCanvasResize(), react("minimap render", this.render));\n'
   const newLines = [
     '    this.disposables.push(this._listenForCanvasResize(), react("minimap render", () => {',
-    '      // dsh: 小地图节流——只订阅 store.history 单信号，变化后 120ms 再在非响应式上下文渲染；',
+    '      // dsh: 小地图节流——同时订阅 store.history 与画布尺寸 atom（resize 不属于 store 变化），变化后 120ms 再在非响应式上下文渲染；',
     '      // 落笔/擦除按住期间（inputs.isPointing）完全跳过渲染，松手后再刷新，避免大板落笔时周期性丢帧。',
+    '      this.canvasBoundingClientRect.get();',
     '      this.editor.store.history.get();',
     '      if (this.__dshRenderTimer) return;',
     '      const dshMinimapTick = () => {',
@@ -409,13 +415,18 @@ function patchMinimapManager(file) {
     '',
   ].join('\n')
   if (src.includes(oldLine)) src = src.replace(oldLine, newLines)
+  // 升级：早期补丁只订阅 store.history，窗口/容器 resize 后小地图不再重绘；补上尺寸 atom 订阅
+  if (src.includes('__dshRenderTimer') && !src.includes('this.canvasBoundingClientRect.get();\n      this.editor.store.history.get();')) {
+    const m = '      this.editor.store.history.get();\n'
+    if (src.includes(m)) src = src.replace(m, '      this.canvasBoundingClientRect.get();\n' + m)
+  }
   const changed = src !== before
   if (changed) writeFileSync(file, src)
   return { changed, src }
 }
 
 function verifyMinimapManager(file, src) {
-  if (!src.includes('if (this.__dshRenderTimer) return;') || !src.includes('this.editor.store.history.get();')) {
+  if (!src.includes('if (this.__dshRenderTimer) return;') || !src.includes('this.editor.store.history.get();') || !src.includes('this.canvasBoundingClientRect.get();')) {
     fail(`${file}: 补丁后未找到小地图节流标记（tldraw MinimapManager.mjs 结构可能已变化）`)
   }
 }

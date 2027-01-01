@@ -55,6 +55,8 @@ try {
     // 2) 切到别的白板再重进（模拟重新进入「我的白板（2）」，触发 editor 重新挂载）
     await ev(`window.dshPlugins.getContext().switchBoard(${JSON.stringify(otherBoard)}); 1`)
     await sleep(2200); await waitEditor()
+    st = await layerState()
+    expect('切到其他白板（其旧 isGridMode 不同）后仍保持全局 grid 背景', `${st.bg}/${st.isGridMode}/${st.dotsDisplay.join(',')}`, (s) => s === 'grid/true/none')
     await ev(`window.dshPlugins.getContext().switchBoard(${JSON.stringify(tempBoardId)}); 1`)
     await sleep(2600); await waitEditor()
     st = await layerState()
@@ -71,6 +73,8 @@ try {
     expect('dots 模式仅自定义点阵可见、无网格', `${st.bg}/${st.isGridMode}/${st.dotsDisplay.join(',')}`, (s) => s === 'dots/false/block')
     await ev(`window.dshPlugins.getContext().switchBoard(${JSON.stringify(otherBoard)}); 1`)
     await sleep(2200); await waitEditor()
+    st = await layerState()
+    expect('切到其他白板（其旧 isGridMode 不同）后仍保持全局 dots 背景', `${st.bg}/${st.isGridMode}/${st.dotsDisplay.join(',')}`, (s) => s === 'dots/false/block')
     await ev(`window.dshPlugins.getContext().switchBoard(${JSON.stringify(tempBoardId)}); 1`)
     await sleep(2600); await waitEditor()
     st = await layerState()
