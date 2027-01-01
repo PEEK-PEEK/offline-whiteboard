@@ -4,6 +4,12 @@
 
 > 状态：本地完成，**未 push、未打 tag、未发布**；待用户本地体验确认后再按发布流程处理。
 
+### 新增：AI 实时共画（live_draw，AI 与用户真正同时落笔，本地验证通过未发布）
+- 新增本机 127.0.0.1 回环 HTTP 实时事件通道（随机 token 鉴权，只在「AI 协作」开关开启时开放；关闭开关或退出立即关闭端口并删除 `ai-live-endpoint.json`），渲染层新增 `src/aiLivePainter.ts` 实时播放 AI 流式笔画。
+- MCP `whiteboard_canvas` 新增 `action:"live_draw"`：传入 `strokes` 数组后按小批次连续流式写点（支持 `pace_ms`、`step_ms`、`stroke_gap_ms`、`parallel` 并发多笔、`clear_first` 只清旧 AI 实时笔迹），像真人执笔一样一笔笔出现，而不是一次性凭空出现整条线。
+- 与旧 `write` 队列的区别：旧 `write` 为避免打断用户落笔会等用户抬笔间隙执行；`live_draw` 在 `store.mergeRemoteChanges` 内写独立 shape id（`meta.dshAgent.source='ai-live'`），**用户正在落笔时 AI 也能同时画，互不等待**，且 AI 笔迹不进用户 `Ctrl+Z`；每笔结束自动持久化到 IndexedDB。Canvas 瓦片与 SVG 两种模式均支持。
+- 验收：新增 `tests/verify-ai-live.mjs`（16 项），验证 MCP 流式画 2 条笔迹的同时用户真实鼠标并发画出自己的笔迹、AI 像素上屏、用户 `Ctrl+Z` 只撤自己的笔、SVG 模式可见、`clear_first` 不伤用户内容、AI 开关关闭即关闭本机端口并清理端点文件。
+
 ### 新增：双人异地多人协同（零服务器 P2P，本地验证通过未发布）
 - 三横杠菜单新增第 8 个自定义入口「多人协同…」面板，支持昵称修改、房主创建邀请码、朋友粘贴邀请码生成应答码、房主粘贴应答码连接；代码使用 gzip 压缩 + base64url（邀请码约 880 字符、应答码约 710 字符，微信/QQ 直接复制粘贴）。
 - 使用 Chromium 原生 `RTCPeerConnection` DataChannel 可靠有序通道（分块收发支持大快照），公共 STUN（Cloudflare/Google）仅用于 NAT 打洞，白板数据点对点直连不经任何服务器。

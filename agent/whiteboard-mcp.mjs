@@ -348,11 +348,11 @@ function readBoardIndex() {
 const TOOLS = [
   {
     name: 'whiteboard_canvas',
-    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；mode:"outline" 只按空间位置（y 行分组、行内 x 排序）生成确定性 Markdown 大纲并返回 {outline, shapeCount, textCount}；include_image:true 同时返回渲染图（视觉模型用）。\n变更感知：顶层 revision 是画布内容指纹（内容与视口变化才变）；_mcp.revision 是相对上次 read 递增的整数版本；_mcp.changesSinceLastRead 给出 {previousRevision, deletedShapeIds, changedShapeIds, addedShapeIds, unchanged?} —— 即用户在上次读之后删了/改了/新增了哪些形状（首次读标记 bootstrap:true）。同一份导出重复读不会递增 revision。\n当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销；需先在「左上角三横杠 → 白板与备份…」面板底部开启「AI 协作」开关，默认关闭）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "stroke": 任意自由笔迹/矢量绘制 {points: [[x,y]|[x,y,pressure]|{x,y,p?}], color?, size?("s"|"m"|"l"|"xl"), strokeScale?(默认1.5)} —— points 为页面坐标，含压力时开启真实压感变粗细；适合高质量手绘/插画/曲线\n- "update": 修改已有形状 {id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?, allowUserShapes?}；默认只允许修改 AI 自建（meta.dshAgent）的形状，锁定形状一律拒绝；确需修改用户形状时必须先征得用户明确同意并在该项传 allowUserShapes:true；不改变归属标记，不删除\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 字体骨架化 + 粗细压感 → 多条 freehand draw 笔迹（不是图片）\n- "art_text": 艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（一般用 brush_text 更自然）\n- "delete": 删除形状 {ids:[...], allowUserShapes?}；默认只允许删除 AI 自建（meta.dshAgent）的形状，锁定形状一律拒绝；确需删除用户形状时必须先征得用户明确同意并在该项传 allowUserShapes:true\n- "clear_agent": 删除所有之前由 AI 写入的形状（所有 meta.dshAgent 形状，用户自己的笔迹/形状不受影响；谨慎使用）\n写入会绑定入队时的当前白板 id（或显式 boardId），执行时若用户已切到别的白板会拒绝执行并返回 BOARD_MISMATCH。坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头、画图或整理版式时调用。\n另见 MCP prompts（whiteboard_review / whiteboard_organize / whiteboard_outline / whiteboard_continue）与 resources（whiteboard://current/summary 等），可在 DSH 中作为工作流模板与只读上下文使用。',
+    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；mode:"outline" 只按空间位置（y 行分组、行内 x 排序）生成确定性 Markdown 大纲并返回 {outline, shapeCount, textCount}；include_image:true 同时返回渲染图（视觉模型用）。\n变更感知：顶层 revision 是画布内容指纹（内容与视口变化才变）；_mcp.revision 是相对上次 read 递增的整数版本；_mcp.changesSinceLastRead 给出 {previousRevision, deletedShapeIds, changedShapeIds, addedShapeIds, unchanged?} —— 即用户在上次读之后删了/改了/新增了哪些形状（首次读标记 bootstrap:true）。同一份导出重复读不会递增 revision。\n当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销；需先在「左上角三横杠 → 白板与备份…」面板底部开启「AI 协作」开关，默认关闭）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "stroke": 任意自由笔迹/矢量绘制 {points: [[x,y]|[x,y,pressure]|{x,y,p?}], color?, size?("s"|"m"|"l"|"xl"), strokeScale?(默认1.5)} —— points 为页面坐标，含压力时开启真实压感变粗细；适合高质量手绘/插画/曲线\n- "update": 修改已有形状 {id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?, allowUserShapes?}；默认只允许修改 AI 自建（meta.dshAgent）的形状，锁定形状一律拒绝；确需修改用户形状时必须先征得用户明确同意并在该项传 allowUserShapes:true；不改变归属标记，不删除\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 字体骨架化 + 粗细压感 → 多条 freehand draw 笔迹（不是图片）\n- "art_text": 艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（一般用 brush_text 更自然）\n- "delete": 删除形状 {ids:[...], allowUserShapes?}；默认只允许删除 AI 自建（meta.dshAgent）的形状，锁定形状一律拒绝；确需删除用户形状时必须先征得用户明确同意并在该项传 allowUserShapes:true\n- "clear_agent": 删除所有之前由 AI 写入的形状（所有 meta.dshAgent 形状，用户自己的笔迹/形状不受影响；谨慎使用）\n写入会绑定入队时的当前白板 id（或显式 boardId），执行时若用户已切到别的白板会拒绝执行并返回 BOARD_MISMATCH。坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头、画图或整理版式时调用。\n【AI 实时共画 action:"live_draw"】开启「AI 协作」后，用 strokes:[{points:[[x,y]...],color?,size?}] 通过本机 127.0.0.1 实时通道流式写出笔迹——用户正在画画时 AI 也能同时落笔，互不等待；AI 实时笔迹不进用户 Ctrl+Z，clear_first:true 只清 AI 实时笔迹。\n另见 MCP prompts（whiteboard_review / whiteboard_organize / whiteboard_outline / whiteboard_continue）与 resources（whiteboard://current/summary 等），可在 DSH 中作为工作流模板与只读上下文使用。',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['read', 'write'], description: 'read(默认):读取画布; write:向画布写入(items 必填)。' },
+        action: { type: 'string', enum: ['read', 'write', 'live_draw'], description: 'read(默认):读取画布; write:队列写入(等用户落笔间隙); live_draw:实时流式共画(与用户同时落笔、互不等待，需 AI 协作开启)。' },
         boardId: { type: 'string', description: '可选（write）：指定目标白板 id。默认取软件当前活跃白板 id；若指定且与当前活跃白板不同，写入会被拒绝（请先切换到目标白板）' },
         mode: { type: 'string', enum: ['full', 'summary', 'outline'], description: 'full(默认):完整结构与笔迹; summary:仅白板名/文字清单/区域聚类/视口/选中; outline:确定性 Markdown 大纲，返回 {outline, shapeCount, textCount}。' },
         include_ink: { type: 'boolean', description: 'full 模式下是否包含笔迹简化路径(默认 true)；设 false 可减少输出体积。' },
@@ -390,6 +390,25 @@ const TOOLS = [
           },
         },
         timeout_ms: { type: 'number', description: 'action:"write" 时等待软件执行的最长时间，默认 15000ms（2s~60s）。' },
+        strokes: {
+          type: 'array',
+          description: '仅 action:"live_draw"：实时书写的笔画数组（每条含 points 页面坐标数组，元素 [x,y] 或 [x,y,压感0~1]，可选 color/size/scale）',
+          items: {
+            type: 'object',
+            properties: {
+              points: { type: 'array' },
+              color: { type: 'string' },
+              size: { type: 'string' },
+              scale: { type: 'number' },
+            },
+            required: ['points'],
+          },
+        },
+        pace_ms: { type: 'number', description: '仅 live_draw：每笔书写的目标时长毫秒（默认按点数自动，范围 200~20000）' },
+        step_ms: { type: 'number', description: '仅 live_draw：点组推送间隔毫秒（默认 28，范围 8~150）' },
+        stroke_gap_ms: { type: 'number', description: '仅 live_draw：顺序书写时两笔之间的间隔毫秒（默认 100）' },
+        parallel: { type: 'boolean', description: '仅 live_draw：true 时多笔同时并发落笔，默认 false 一笔接一笔像手写' },
+        clear_first: { type: 'boolean', description: '仅 live_draw：开始前先清除之前由 live_draw 画的 AI 笔迹（绝不动用户笔迹）' },
       },
       additionalProperties: false,
     },
@@ -663,8 +682,149 @@ function validateWriteItems(items) {
   return null
 }
 
+// ---------- AI 实时流式共画（loopback HTTP 直达渲染层） ----------
+function readAiLiveEndpoint() {
+  try {
+    const f = path.join(agentDir, 'ai-live-endpoint.json')
+    const o = JSON.parse(fs.readFileSync(f, 'utf8'))
+    if (o && Number.isInteger(o.port) && o.port > 0 && typeof o.token === 'string' && o.token.length >= 16) return o
+  } catch {}
+  return null
+}
+
+async function aiLiveRequest(ep, isPing, bodyObj) {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 6000)
+  try {
+    const res = await fetch(`http://127.0.0.1:${ep.port}/ai-live${isPing ? '/ping' : ''}`, {
+      method: isPing ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json', 'x-dsh-ai-token': ep.token },
+      ...(bodyObj ? { body: JSON.stringify(bodyObj) } : {}),
+      signal: ctrl.signal,
+    })
+    const j = await res.json().catch(() => null)
+    return { status: res.status, body: j }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function normalizeLivePoint(pt) {
+  if (Array.isArray(pt)) {
+    const x = Number(pt[0]), y = Number(pt[1])
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    const p = pt.length > 2 && Number.isFinite(Number(pt[2])) ? Math.max(0.05, Math.min(1, Number(pt[2]))) : undefined
+    return p !== undefined ? [x, y, p] : [x, y]
+  }
+  if (pt && typeof pt === 'object') {
+    const x = Number(pt.x), y = Number(pt.y)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    const rawP = pt.p ?? pt.z
+    return Number.isFinite(Number(rawP)) ? [x, y, Math.max(0.05, Math.min(1, Number(rawP)))] : [x, y]
+  }
+  return null
+}
+
+async function callLiveDraw(args) {
+  const ep = readAiLiveEndpoint()
+  if (!ep) {
+    return textResult('AI 实时共画通道未开启（未找到本机实时端口文件）：请先打开「离线白板」，在左上角三横杠 →「白板与备份…」面板底部把「AI 协作」切到「开」，然后再试。AI 协作关闭时本通道不开放。', true)
+  }
+  try {
+    const ping = await aiLiveRequest(ep, true)
+    if (!ping || ping.status !== 200 || !ping.body?.ok) {
+      return textResult('AI 实时共画端口未响应（软件可能已退出或刚关闭 AI 协作），请确认软件正在运行且「AI 协作」为「开」后重试。', true)
+    }
+  } catch {
+    return textResult('AI 实时共画通道连接失败，请确认软件正在运行且「AI 协作」为「开」。', true)
+  }
+
+  if (!Array.isArray(args.strokes) || args.strokes.length === 0) {
+    return textResult('action:"live_draw" 需要非空 strokes 数组（每项 { points: [[x,y] 或 [x,y,p], ...], color?, size?, scale? }）。', true)
+  }
+  if (args.strokes.length > 40) return textResult('单次 live_draw 最多 40 笔（避免一次调用过长），请分批调用。', true)
+
+  const strokes = []
+  for (let i = 0; i < args.strokes.length; i++) {
+    const s = args.strokes[i]
+    if (!s || !Array.isArray(s.points) || s.points.length < 2) {
+      return textResult(`strokes[${i}] 需要至少 2 个点的 points 数组`, true)
+    }
+    if (s.points.length > 5000) return textResult(`strokes[${i}] 点数过多（最多 5000）`, true)
+    const pts = []
+    for (const p of s.points) {
+      const np = normalizeLivePoint(p)
+      if (!np) return textResult(`strokes[${i}].points 含非法坐标点（需有限数字）`, true)
+      pts.push(np)
+    }
+    strokes.push({
+      points: pts,
+      ...(s.color ? { color: String(s.color).slice(0, 24) } : {}),
+      ...(s.size ? { size: String(s.size).slice(0, 8) } : {}),
+      ...(s.scale != null ? { scale: Math.max(0.25, Math.min(6, Number(s.scale) || 1)) } : {}),
+    })
+  }
+
+  const basePaceMs = Number(args.pace_ms)
+  const baseStepMs = Number(args.step_ms)
+  const stepMs = Number.isFinite(baseStepMs) ? Math.max(8, Math.min(150, baseStepMs)) : 28
+  const gapMs = Number.isFinite(Number(args.stroke_gap_ms)) ? Math.max(0, Math.min(3000, Number(args.stroke_gap_ms))) : 100
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+  try {
+    if (args.clear_first === true) {
+      await aiLiveRequest(ep, false, { events: [{ type: 'clear_ai_live' }] })
+      await sleep(80)
+    }
+
+    let totalPoints = 0
+    const runStroke = async (st, idx) => {
+      const strokeId = `mcp-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`
+      const n = st.points.length
+      const defaultPace = Math.max(250, Math.min(6000, n * 15))
+      const paceMs = Number.isFinite(basePaceMs) ? Math.max(200, Math.min(20000, basePaceMs)) : defaultPace
+      const batches = Math.max(1, Math.min(200, Math.round(paceMs / stepMs)))
+      const perBatch = Math.max(1, Math.ceil((n - 1) / batches))
+      const delayPerBatch = (n - 1) / perBatch >= 1 ? paceMs / Math.ceil((n - 1) / perBatch) : paceMs
+
+      const first = await aiLiveRequest(ep, false, {
+        events: [{ type: 'begin', strokeId, pts: [st.points[0]], color: st.color, size: st.size, scale: st.scale }],
+      })
+      if (first.status !== 200 || !first.body?.ok) throw new Error('实时通道拒绝了开始事件（可能 AI 协作刚被关闭）')
+
+      for (let start = 1; start < n; start += perBatch) {
+        const chunk = st.points.slice(start, start + perBatch)
+        await aiLiveRequest(ep, false, { events: [{ type: 'points', strokeId, pts: chunk }] })
+        if (start + perBatch < n) await sleep(delayPerBatch)
+      }
+      await aiLiveRequest(ep, false, { events: [{ type: 'end', strokeId }] })
+      totalPoints += n
+    }
+
+    if (args.parallel === true) {
+      await Promise.all(strokes.map((st, idx) => runStroke(st, idx)))
+    } else {
+      for (let i = 0; i < strokes.length; i++) {
+        await runStroke(strokes[i], i)
+        if (i < strokes.length - 1 && gapMs > 0) await sleep(gapMs)
+      }
+    }
+
+    return textResult(JSON.stringify({
+      ok: true,
+      action: 'live_draw',
+      strokesDrawn: strokes.length,
+      totalPoints,
+      note: '已通过本机实时通道与用户并发落笔完成（AI 笔迹不进入用户 Ctrl+Z，带 meta.dshAgent 标记；clear_first:true 可只清除 AI 实时笔迹不动用户笔迹）。',
+    }, null, 2))
+  } catch (err) {
+    return textResult('实时共画过程中断：' + String(err?.message || err) + '（已写入的笔迹已保留在画布上，可重试剩余部分）。', true)
+  }
+}
+
 async function callTool(name, args = {}) {
   if (name !== 'whiteboard_canvas') return textResult(`未知工具: ${name}`, true)
+  if (args.action === 'live_draw') return await callLiveDraw(args)
   if (args.action === 'write') {
     if (!Array.isArray(args.items) || args.items.length === 0) {
       return textResult('action:"write" 需要非空 items 数组（操作列表，每项含 op 等字段）', true)

@@ -2,6 +2,8 @@
 const { app, BrowserWindow, ipcMain, shell } = require('electron')
 const path = require('path')
 const fs = require('fs')
+const crypto = require('crypto')
+const http = require('http')
 const { pathToFileURL } = require('url')
 
 const BACKUP_DIR = () => path.join(app.getPath('userData'), 'backups')
@@ -96,11 +98,91 @@ function startAgentHeartbeat() {
   }
   beat()
   agentHeartbeatTimer = setInterval(beat, 2000)
+  startAiLiveServer()
 }
 
 function stopAgentHeartbeat() {
   if (agentHeartbeatTimer) { clearInterval(agentHeartbeatTimer); agentHeartbeatTimer = null }
   try { fs.unlinkSync(path.join(AGENT_DIR(), 'app-heartbeat.json')) } catch {}
+  stopAiLiveServer()
+}
+
+// ---- AI 实时共画回环通道（仅监听 127.0.0.1，仅 AI 协作开关开启时存在；随机令牌校验） ----
+let aiLiveServer = null
+let aiLiveToken = ''
+const AI_LIVE_EP_FILE = () => path.join(AGENT_DIR(), 'ai-live-endpoint.json')
+
+function startAiLiveServer() {
+  if (aiLiveServer) return
+  try {
+    aiLiveToken = crypto.randomBytes(24).toString('hex')
+    const srv = http.createServer((req, res) => {
+      const sendJson = (code, obj) => {
+        try {
+          const body = JSON.stringify(obj)
+          res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(body)
+        } catch {}
+      }
+      if (req.headers['x-dsh-ai-token'] !== aiLiveToken) { sendJson(403, { ok: false, error: 'invalid token' }); return }
+      if (req.method === 'GET' && req.url === '/ai-live/ping') { sendJson(200, { ok: true }); return }
+      if (req.method !== 'POST' || req.url !== '/ai-live') { sendJson(404, { ok: false, error: 'not found' }); return }
+      let raw = ''
+      let tooBig = false
+      req.on('data', (chunk) => {
+        if (tooBig) return
+        raw += chunk.toString('utf8')
+        if (raw.length > 4 * 1024 * 1024) { tooBig = true; req.destroy() }
+      })
+      req.on('end', () => {
+        if (tooBig) { try { sendJson(413, { ok: false, error: 'payload too large' }) } catch {} ; return }
+        try {
+          const body = JSON.parse(raw || '{}')
+          const events = Array.isArray(body.events) ? body.events.slice(0, 2000).filter((e) => e && typeof e === 'object') : null
+          if (!events) { sendJson(400, { ok: false, error: 'events must be array' }); return }
+          for (const w of BrowserWindow.getAllWindows()) {
+            try { w.webContents.send('dsh:ai-live-events', events) } catch {}
+          }
+          sendJson(200, { ok: true, count: events.length })
+        } catch (err) {
+          sendJson(400, { ok: false, error: String(err) })
+        }
+      })
+    })
+    srv.on('error', (err) => {
+      console.warn('[ai-live] server error', err)
+      try { fs.unlinkSync(AI_LIVE_EP_FILE()) } catch {}
+      if (aiLiveServer === srv) aiLiveServer = null
+    })
+    srv.listen(0, '127.0.0.1', () => {
+      try {
+        const port = srv.address().port
+        atomicWriteFile(AI_LIVE_EP_FILE(), JSON.stringify({ port, token: aiLiveToken, pid: process.pid }))
+      } catch (e) {
+        console.warn('[ai-live] write endpoint failed', e)
+      }
+    })
+    if (typeof srv.unref === 'function') srv.unref()
+    aiLiveServer = srv
+  } catch (e) {
+    console.warn('[ai-live] start failed', e)
+  }
+}
+
+function stopAiLiveServer() {
+  const srv = aiLiveServer
+  aiLiveServer = null
+  if (srv) {
+    try { srv.close(() => {}) } catch {}
+    try { srv.closeAllConnections?.() } catch {}
+  }
+  try {
+    const f = AI_LIVE_EP_FILE()
+    if (fs.existsSync(f)) {
+      const o = JSON.parse(fs.readFileSync(f, 'utf8'))
+      if (!o || o.pid === process.pid) fs.unlinkSync(f)
+    }
+  } catch {}
 }
 
 // 未经审批/锁以外的实例不注册任何 IPC 和窗口回调

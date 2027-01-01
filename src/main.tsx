@@ -9,6 +9,7 @@ import 'tldraw/tldraw.css'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
 import { mountInkCanvas } from './inkCanvas'
+import { mountAiLivePainter } from './aiLivePainter'
 import { EraseShapeUtil, maintainEraseDataOnLoad } from './eraseShape'
 import { pluginRuntime } from './plugins/runtime'
 import type { AppBridge, PluginAPI } from './plugins/types'
@@ -75,6 +76,7 @@ type DesktopBridge = {
   listPlugins?: () => Promise<{ ok: boolean; dir?: string; plugins?: Array<{ id: string; file: string; source: string }>; error?: string }>
   openPlugins?: () => Promise<{ ok: boolean; dir?: string; error?: string }>
   getPluginsDir?: () => Promise<{ ok: boolean; dir?: string; error?: string }>
+  onAiLiveEvents?: (cb: (events: Array<Record<string, unknown>>) => void) => () => void
 }
 declare global {
   interface Window {
@@ -1036,6 +1038,7 @@ function App() {
     safeSetup('penModeRelease', () => setupPenModeRelease(editor))
     safeSetup('penGestureGuard', () => setupPenGestureGuard(editor))
     safeSetup('inkCanvas', () => mountInkCanvas(editor))
+    safeSetup('aiLivePainter', () => mountAiLivePainter(editor))
 
     // 插件事件 + 工具 id / 文档版本号同步（只监听真实 document 变化，空闲零开销）
     safeSetup('storeListeners', () => {
@@ -1705,6 +1708,8 @@ function App() {
             <div>Ctrl+K = 命令面板（核心命令、专注模式、插件命令与用户自制模板）；Ctrl+Shift+F = 专注模式。左上方三横杠 →「插件管理…」可打开插件文件夹与重载。用户模板写法见 docs/插件开发.md 与 plugins-examples/my-template.js，装好后用 Ctrl+K 搜索模板名调用</div>
             <div className="dsh-help-sec">Agent / DSH</div>
             <div>AI 协作默认关闭（关闭时不导出画布、不执行 AI 写入指令）。在「白板与备份…」底部打开「AI 协作：开」后，软件会导出当前画布 current.json/png/svg 并心跳，DSH 通过 MCP 工具 whiteboard_canvas 读写同一块白板：读结构/图片，写便签、文字、图形、箭头、自由笔迹，update/delete 默认只能改删 AI 自己写入的形状（用户已锁定形状绝不动），clear_agent 清理全部 AI 写入内容；写入绑定当前白板并支持一步 Ctrl+Z 撤销</div>
+            <div className="dsh-help-sec">AI 实时共画（AI 跟你同时写）</div>
+            <div>打开「白板与备份…」底部的「AI 协作」开关后，DSH 的 AI 可通过 MCP whiteboard_canvas 的 action:"live_draw" 以流式笔迹与你同时落笔（走 127.0.0.1 本机加密令牌通道，不经文件队列、不等落笔间隙）：AI 画自己的独立笔迹，你照常画你的，互不抢笔，AI 实时笔迹不进你的 Ctrl+Z；关掉「AI 协作」即关闭本机实时端口</div>
             <div className="dsh-help-sec">多人协同（双人异地共画）</div>
             <div>三横杠菜单 →「多人协同…」：房主点「在当前白板创建邀请码」发给朋友 → 朋友粘贴邀请码生成「应答码」发回 → 房主粘贴应答码自动连接。对方的笔迹、擦痕、便签实时同步并显示彩色光标；各自 Ctrl+Z 只撤自己的操作。朋友加入时会自动新建一块独立的「协同」板，不碰朋友原有的白板；关闭面板或断开连接都会保留并自动保存到本地，也可「另存为本地白板」。纯 P2P 点对点连接不经过服务器，公共 STUN 仅用于网络打洞；少数严格 NAT 网络打洞失败时重试或换手机热点即可</div>
             <div className="dsh-help-sec">其他</div>

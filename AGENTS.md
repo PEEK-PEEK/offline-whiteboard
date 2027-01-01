@@ -48,6 +48,11 @@
 - **同步防回声与撤销隔离**：本地发送只监听 `{ scope:'document', source:'user' }` 并在 rAF 用 `mergeLooseDiffs` 合并发送；远端合入必须在 `mergeRemoteChanges` 内 `applyDiff` 且包在 `runSuppressed` 中（防重广播），这样远端操作不进本地 `Ctrl+Z` 栈。关闭面板不结束协同；房主手动切到别的白板或卸载绑定 editor 时通过 `onActiveBoardChanged`/`onEditorUnmount` 保护性结束会话。
 - **落盘一致性**：`mergeRemoteChanges` 合入的记录默认不进 `TLLocalSyncClient` 的 `source:'user'` 持久化队列，因此会话结束（`leave`/`bye`/掉线）必须调用 `persistEditorLocally(edBefore)` 在 `runSuppressed` 内用本地 `store.put` 补齐 IndexedDB 落盘并写文件备份（注意先保存 `edBefore` 再清引用，顺序不能反）。对端光标更新走独立的 `presenceListeners`（只让 `CollabPeerCursors` 做 DOM 变换），不得触发面板或 App 重渲染。
 
+## AI 实时共画（live_draw）通道铁律（src/aiLivePainter.ts）
+- 入口：MCP `whiteboard_canvas` `action:"live_draw"`（`strokes:[{points,color?,size?,scale?}]` + `pace_ms`/`step_ms`/`parallel`/`clear_first`），或直接向 `<userData>/agent/ai-live-endpoint.json` 里记录的 `127.0.0.1:<port>/ai-live` POST（带 `x-dsh-ai-token` 头）。
+- **安全边界**：HTTP 服务只绑 `127.0.0.1`，只在「AI 协作」开关开启时由 `startAgentHeartbeat` 启动，关闭开关或退出时 `stopAgentHeartbeat` → `stopAiLiveServer` 关端口并删 `ai-live-endpoint.json`；所有请求必须校验随机 token。测试隔离环境调用 MCP 必须传 `--dir <该实例的 agent 目录>`。
+- **并发与撤销隔离**：`aiLivePainter` 所有 begin/points/end 写入都在 `store.mergeRemoteChanges` 内（`source:'remote'`），所以 AI 流式笔迹与用户正在书写的笔并发互不干扰，且不进用户 Ctrl+Z；每笔 `end` 时仅对该条形状单独做一次本地 `history:'ignore'` 的 `store.put` 持久化到 IndexedDB。AI 实时笔迹带 `meta.dshAgent.source='ai-live'`，`clear_ai_live` / `clear_first` 只能删带该标记的笔迹，绝不能删用户手绘。
+
 ## 测试安全铁律（务必严格遵守）
 - 所有正式测试位于 `tests/`（入口 `pnpm test` / `node tests/run-all.mjs`）。**绝不修改根目录之外用户正在用的白板内容**：
   - 只在 `withTempBoard` 新建的临时白板上创建/擦除形状；删除形状一律带 `ignoreShapeLock: true`；
