@@ -163,6 +163,154 @@ function verifyEditorZIndex(file, src) {
   if (/\bindex: nextIndex,\s*\n\s*backgroundIndex: nextBackgroundIndex,/.test(src)) fail(`${file}: 仍存在未放大的原版连续 z-index 分配`)
 }
 
+function patchEditorRenderFilter(file) {
+  const before = readFileSync(file, 'utf8')
+  let src = before
+  const anchor1 = '  getUnorderedRenderingShapes(useEditorState) {\n    const renderingShapes = [];\n'
+  const insert1 = '    // dsh: Canvas 瓦片模式下由自定义引擎绘制的 draw 笔迹不进入 DOM 渲染列表（不创建 Shape 包装层与逐形状 Reactor）；导出(false)不受影响\n    const dshCanvasMode = !!useEditorState && typeof globalThis !== "undefined" && !!(globalThis.__dshCanvasModeAtom && globalThis.__dshCanvasModeAtom.get() && typeof globalThis.__dshIsCanvasInkShape === "function");\n'
+  if (src.includes(anchor1) && !src.includes('const dshCanvasMode =')) src = src.replace(anchor1, anchor1 + insert1)
+  const anchor2 = '    const addShapeById = (id, opacity, isAncestorErasing) => {\n      const shape = this.getShape(id);\n      if (!shape) return;\n'
+  const skipLine = '      if (dshCanvasMode && globalThis.__dshIsCanvasInkShape(shape)) return; // dsh: Canvas 瓦片模式跳过笔迹 DOM 形状\n'
+  if (src.includes(anchor2) && !src.includes(skipLine)) src = src.replace(anchor2, anchor2 + skipLine)
+  const anchor3 = '    const erasingShapeIds = this.getErasingShapeIds();\n    const addShapeById = (id, opacity, isAncestorErasing) => {\n'
+  const fastPath = [
+    '    const erasingShapeIds = this.getErasingShapeIds();',
+    '    // dsh: Canvas 瓦片模式 + 扁平页面（全部形状都在页面顶层，无 Frame/Group 嵌套）快速路径：',
+    '    // 直接遍历缓存好的页面形状数组，只为非墨迹 DOM 形状生成渲染项，跳过逐形状 getShape() 遍历与排序开销。',
+    '    if (dshCanvasMode) {',
+    '      const dshAll = this.getCurrentPageShapes();',
+    '      const dshPageId = this.getCurrentPageId();',
+    '      let dshFlat = true;',
+    '      for (let dshI = 0; dshI < dshAll.length; dshI++) { if (dshAll[dshI].parentId !== dshPageId) { dshFlat = false; break; } }',
+    '      if (dshFlat) {',
+    '        const dshDom = [];',
+    '        const dshIsInk = globalThis.__dshIsCanvasInkShape;',
+    '        for (let dshJ = 0; dshJ < dshAll.length; dshJ++) {',
+    '          const dshShape = dshAll[dshJ];',
+    '          if (!dshIsInk(dshShape)) dshDom.push(dshShape);',
+    '        }',
+    '        dshDom.sort(sortByIndex);',
+    '        for (let dshJ = 0; dshJ < dshDom.length; dshJ++) {',
+    '          const dshShape = dshDom[dshJ];',
+    '          if (this.isShapeHidden(dshShape)) continue;',
+    '          const dshOpacity = dshShape.opacity * (erasingShapeIds.includes(dshShape.id) ? 0.32 : 1);',
+    '          renderingShapes.push({ id: dshShape.id, shape: dshShape, util: this.getShapeUtil(dshShape), index: nextIndex * 4, backgroundIndex: nextBackgroundIndex * 4, opacity: dshOpacity });',
+    '          nextIndex += 1;',
+    '          nextBackgroundIndex += 1;',
+    '        }',
+    '        return renderingShapes;',
+    '      }',
+    '    }',
+    '    const addShapeById = (id, opacity, isAncestorErasing) => {',
+  ].join('\n')
+  if (src.includes(anchor3) && !src.includes('dshFlat')) src = src.replace(anchor3, fastPath)
+  const changed = src !== before
+  if (changed) writeFileSync(file, src)
+  return { changed, src }
+}
+
+function verifyEditorRenderFilter(file, src) {
+  if (!src.includes('const dshCanvasMode = !!useEditorState')) fail(`${file}: 补丁后未找到 dshCanvasMode 渲染过滤标记（tldraw Editor.mjs 结构可能已变化）`)
+  if (!src.includes('if (dshCanvasMode && globalThis.__dshIsCanvasInkShape(shape)) return;')) fail(`${file}: 补丁后未找到跳过 Canvas 笔迹 DOM 形状的语句`)
+  if (!src.includes('dshFlat') || !src.includes('const dshDom = []')) fail(`${file}: 补丁后未找到扁平页 DOM 渲染快速路径（dshFlat/dshDom）`)
+}
+
+/* ---------------- 5) notVisibleShapes.mjs：Canvas 模式跳过笔迹形状的可见性逐形状计算 ---------------- */
+function findNotVisibleCandidates() {
+  const paths = []
+  for (const f of findEditorCandidates()) {
+    const dir = f.slice(0, Math.max(f.lastIndexOf('/'), f.lastIndexOf('\\')))
+    paths.push(dir + '/derivations/notVisibleShapes.mjs')
+  }
+  return dedupeExisting(paths)
+}
+
+function patchNotVisibleShapes(file) {
+  const before = readFileSync(file, 'utf8')
+  let src = before
+  const anchor = '  const shapesIds = editor.getCurrentPageShapeIds();\n  const viewportPageBounds = editor.getViewportPageBounds();\n'
+  const inject = '  const dshG = typeof globalThis !== "undefined" ? globalThis : null;\n  const dshCanvasActive = !!(dshG && dshG.__dshCanvasModeAtom && dshG.__dshCanvasModeAtom.get() && typeof dshG.__dshIsCanvasInkShape === "function");\n  const viewportPageBounds = editor.getViewportPageBounds();\n  if (dshCanvasActive) {\n    const dshNotVisible = /* @__PURE__ */ new Set();\n    const dshPageShapes = editor.getCurrentPageShapes();\n    for (let dshI = 0; dshI < dshPageShapes.length; dshI++) {\n      const dshShape = dshPageShapes[dshI];\n      if (dshG.__dshIsCanvasInkShape(dshShape)) continue;\n      const dshBounds = editor.getShapePageBounds(dshShape.id);\n      if (dshBounds === void 0 || !viewportPageBounds.includes(dshBounds)) dshNotVisible.add(dshShape.id);\n    }\n    return dshNotVisible;\n  }\n  const shapesIds = editor.getCurrentPageShapeIds();\n'
+  if (src.includes(anchor) && !src.includes('dshCanvasActive')) src = src.replace(anchor, inject)
+  const changed = src !== before
+  if (changed) writeFileSync(file, src)
+  return { changed, src }
+}
+
+function verifyNotVisibleShapes(file, src) {
+  if (!src.includes('const dshCanvasActive =')) fail(`${file}: 补丁后未找到 dshCanvasActive 可见性过滤（tldraw notVisibleShapes.mjs 结构可能已变化）`)
+  if (!src.includes('if (dshG.__dshIsCanvasInkShape(dshShape)) continue;')) fail(`${file}: 补丁后未找到跳过笔迹可见性计算的语句`)
+}
+
+/* ---------------- 6) BackToContent.mjs：Canvas 模式停止全板可见性轮询 ---------------- */
+function findBackToContentCandidates() {
+  const rel = 'dist-esm/lib/ui/components/HelperButtons/BackToContent.mjs'
+  const paths = ['node_modules/tldraw/' + rel]
+  for (const d of readPnpmEntries()) {
+    if (d.startsWith(TLDRAW_VERSION_PREFIX)) paths.push(join(PNPM_DIR, d, 'node_modules/tldraw', rel))
+  }
+  return dedupeExisting(paths)
+}
+
+function patchBackToContent(file) {
+  const before = readFileSync(file, 'utf8')
+  let src = before
+  const anchor = '    () => {\n      const showBackToContentPrev = rIsShowing.current;\n'
+  const inject = '    () => {\n      const dshG = typeof globalThis !== "undefined" ? globalThis : null;\n      if (dshG && dshG.__dshCanvasModeAtom && dshG.__dshCanvasModeAtom.get()) {\n        if (rIsShowing.current) { rIsShowing.current = false; setShowBackToContent(false); }\n        return;\n      }\n      const showBackToContentPrev = rIsShowing.current;\n'
+  if (src.includes(anchor) && !src.includes('dshG.__dshCanvasModeAtom')) src = src.replace(anchor, inject)
+  const changed = src !== before
+  if (changed) writeFileSync(file, src)
+  return { changed, src }
+}
+
+function verifyBackToContent(file, src) {
+  if (!src.includes('if (dshG && dshG.__dshCanvasModeAtom && dshG.__dshCanvasModeAtom.get())')) fail(`${file}: 补丁后未找到 Canvas 模式 BackToContent 轮询短路（tldraw BackToContent.mjs 结构可能已变化）`)
+}
+
+/* ---------------- 7) MinimapManager.mjs：小地图响应式重绘节流（不再订阅每个形状记录） ---------------- */
+function findMinimapManagerCandidates() {
+  const rel = 'dist-esm/lib/ui/components/Minimap/MinimapManager.mjs'
+  const paths = ['node_modules/tldraw/' + rel]
+  for (const d of readPnpmEntries()) {
+    if (d.startsWith(TLDRAW_VERSION_PREFIX)) paths.push(join(PNPM_DIR, d, 'node_modules/tldraw', rel))
+  }
+  return dedupeExisting(paths)
+}
+
+function patchMinimapManager(file) {
+  const before = readFileSync(file, 'utf8')
+  let src = before
+  const oldLine = '    this.disposables.push(this._listenForCanvasResize(), react("minimap render", this.render));\n'
+  const newLines = [
+    '    this.disposables.push(this._listenForCanvasResize(), react("minimap render", () => {',
+    '      // dsh: 小地图节流——只订阅 store.history 单信号，变化后 120ms 再在非响应式上下文渲染；',
+    '      // 落笔/擦除按住期间（inputs.isPointing）完全跳过渲染，松手后再刷新，避免大板落笔时周期性丢帧。',
+    '      this.editor.store.history.get();',
+    '      if (this.__dshRenderTimer) return;',
+    '      const dshMinimapTick = () => {',
+    '        this.__dshRenderTimer = null;',
+    '        if (this.editor.inputs.isPointing) {',
+    '          this.__dshRenderTimer = setTimeout(dshMinimapTick, 150);',
+    '          return;',
+    '        }',
+    '        try { this.render(); } catch {}',
+    '      };',
+    '      this.__dshRenderTimer = setTimeout(dshMinimapTick, 120);',
+    '    }));',
+    '    this.disposables.push(() => { if (this.__dshRenderTimer) { clearTimeout(this.__dshRenderTimer); this.__dshRenderTimer = null; } });',
+    '',
+  ].join('\n')
+  if (src.includes(oldLine)) src = src.replace(oldLine, newLines)
+  const changed = src !== before
+  if (changed) writeFileSync(file, src)
+  return { changed, src }
+}
+
+function verifyMinimapManager(file, src) {
+  if (!src.includes('if (this.__dshRenderTimer) return;') || !src.includes('this.editor.store.history.get();')) {
+    fail(`${file}: 补丁后未找到小地图节流标记（tldraw MinimapManager.mjs 结构可能已变化）`)
+  }
+}
+
 /* ---------------- 执行 ---------------- */
 let patchedFiles = 0
 let verifiedFiles = 0
@@ -207,11 +355,64 @@ if (editorCandidates.length === 0) {
 } else {
   for (const f of editorCandidates) {
     try {
-      const { changed, src } = patchEditorZIndex(f)
-      if (changed) patchedFiles++
-      verifyEditorZIndex(f, src)
+      const z = patchEditorZIndex(f)
+      const rf = patchEditorRenderFilter(f)
+      if (z.changed || rf.changed) patchedFiles++
+      verifyEditorZIndex(f, z.src)
+      verifyEditorRenderFilter(f, rf.src)
       verifiedFiles++
-      console.log(`[patch-tldraw] Editor.mjs ${changed ? '已补丁 z-index ×4' : '已是 ×4'} · 校验通过: ${f}`)
+      console.log(`[patch-tldraw] Editor.mjs ${z.changed ? '已补丁 z-index ×4' : '已是 ×4'} / ${rf.changed ? '已补丁 Canvas 笔迹 DOM 过滤' : '已是 Canvas 笔迹过滤'} · 校验通过: ${f}`)
+    } catch (err) {
+      fail(`${f}: 处理异常 ${err?.message || err}`)
+    }
+  }
+}
+
+const notVisibleCandidates = findNotVisibleCandidates()
+if (notVisibleCandidates.length === 0) {
+  fail('未找到 tldraw notVisibleShapes.mjs 候选文件（请确认 pnpm install 已完成，且 tldraw 版本仍为 3.15.6）')
+} else {
+  for (const f of notVisibleCandidates) {
+    try {
+      const r = patchNotVisibleShapes(f)
+      if (r.changed) patchedFiles++
+      verifyNotVisibleShapes(f, r.src)
+      verifiedFiles++
+      console.log(`[patch-tldraw] notVisibleShapes.mjs ${r.changed ? '已补丁 Canvas 笔迹跳过' : '已是跳过状态'} · 校验通过: ${f}`)
+    } catch (err) {
+      fail(`${f}: 处理异常 ${err?.message || err}`)
+    }
+  }
+}
+
+const backToContentCandidates = findBackToContentCandidates()
+if (backToContentCandidates.length === 0) {
+  fail('未找到 tldraw BackToContent.mjs 候选文件（请确认 pnpm install 已完成，且 tldraw 版本仍为 3.15.6）')
+} else {
+  for (const f of backToContentCandidates) {
+    try {
+      const r = patchBackToContent(f)
+      if (r.changed) patchedFiles++
+      verifyBackToContent(f, r.src)
+      verifiedFiles++
+      console.log(`[patch-tldraw] BackToContent.mjs ${r.changed ? '已补丁 Canvas 模式短路' : '已是短路状态'} · 校验通过: ${f}`)
+    } catch (err) {
+      fail(`${f}: 处理异常 ${err?.message || err}`)
+    }
+  }
+}
+
+const minimapCandidates = findMinimapManagerCandidates()
+if (minimapCandidates.length === 0) {
+  fail('未找到 tldraw MinimapManager.mjs 候选文件（请确认 pnpm install 已完成，且 tldraw 版本仍为 3.15.6）')
+} else {
+  for (const f of minimapCandidates) {
+    try {
+      const r = patchMinimapManager(f)
+      if (r.changed) patchedFiles++
+      verifyMinimapManager(f, r.src)
+      verifiedFiles++
+      console.log(`[patch-tldraw] MinimapManager.mjs ${r.changed ? '已补丁 120ms 节流（落笔期间延后）' : '已是节流状态'} · 校验通过: ${f}`)
     } catch (err) {
       fail(`${f}: 处理异常 ${err?.message || err}`)
     }
@@ -225,6 +426,6 @@ if (problems.length > 0) {
   console.error('请人工核对 tldraw 的 getPath.mjs / @tldraw/utils throttle.mjs 并同步修正 scripts/patch-tldraw.mjs。')
   process.exit(1)
 } else {
-  console.log(`[patch-tldraw] ✓ 全部生效: streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距`)
+  console.log(`[patch-tldraw] ✓ 全部生效: streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距；Canvas 模式跳过笔迹 DOM 渲染列表；notVisibleShapes 仅算非墨迹形状；BackToContent Canvas 模式短路；小地图 120ms 节流（落笔期间延后）`)
   console.log(`[patch-tldraw] ✓ 本次新补丁 ${patchedFiles} 个文件，校验通过 ${verifiedFiles} 个文件（幂等：重复执行安全）`)
 }

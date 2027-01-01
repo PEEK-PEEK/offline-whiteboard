@@ -1,6 +1,15 @@
 # 更新记录
 
 
+## 本地未发布 · tldraw 渲染层攻坚与高频交互优化（三轮）
+- **Canvas 模式跳过笔迹 DOM 包装层（tldraw 渲染层补丁）**：用 tldraw `atom` 信号驱动，Canvas 模式下 `getUnorderedRenderingShapes(true)` 不为瓦片引擎接管的 draw 形状创建 `.tl-shape` 包装与逐形状 Reactor；扁平页走 `getCurrentPageShapes()` 直接过滤非墨迹 DOM 形状的快速路径；导出路径（false）与 SVG 模式不受影响。
+- **消除 culling 全板轮询**：`notVisibleShapes` 在 Canvas 模式只算非墨迹 DOM 形状；`BackToContent` 的 Reactor 在 Canvas 模式短路（不再每次落笔/平移遍历全部形状）。修复补丁初版在 computed 中引用未初始化 Set 的 TDZ 首屏竞态（启动稳定性 4/4 验证）。
+- **小地图节流**：MinimapManager 只订阅 `store.history` 单信号，120ms 节流渲染；落笔/擦除按住期间延后，松手再刷新；不再订阅全部形状记录（原先 2400 笔大板每帧约 1700+ 次 `getShape`）。
+- **`computeBands` 扁平页排序优化**：`getPageShapesInBandOrder` 用 `getCurrentPageShapes()` + index 字符串排序替代逐形状 `getShape` 的 `getCurrentPageShapesSorted()`，落笔每帧再省 ~1ms。
+- **中键平移与橡皮光圈修复**：中键按住统一平移（grabbing 光标 + 隐藏橡皮光圈），松开/取消后在真实光标位置恢复光圈；光圈改用 window 捕获阶段原始 clientX/clientY 定位，不再被中键平移拦截 tldraw 事件导致停在原地。新增 `verify-middlepan-cursor.mjs`（11 项）。
+- **实测（2400 笔大板，隔离 144Hz 刷新环境）**：落笔平均帧间隔 19.7ms → **7.0ms**（≈143fps，rAF 已触及 144Hz 上限）；平移 **6.9–7.0ms**（≈144fps 封顶）；`getUnorderedRenderingShapes` 全程 350ms → ≈13ms。全量回归扩至 15 套（新增中键光圈 11 项）。
+
+
 ## 本地未发布 · 引擎级高频操作与长时使用优化
 - **修复墨迹与便签/图形的真实 z 序**：发现 CSS z-index 不接受小数导致 band 画布 z-index 被丢弃；在 `patch-tldraw.mjs` 增加第三项补丁把 tldraw 形状 z-index 间距 ×4，band 画布改用整数 `Math.floor((zLo+zHi)/2)` 精确插在相邻形状之间；新增像素级测试 `tests/verify-band-zorder.mjs`（10 项，覆盖矩形在墨迹上/下/交错/动态移入移出）。
 - **擦痕查询索引缓存**：`applicableEraseShapesForDraw` 用 `store.history` 同步版本号缓存按目标分桶的擦痕索引 + 旧式擦痕列表，消除每条笔迹每次瓦片重绘的全页 `getCurrentPageShapes()` 扫描；笔迹局部包围盒按 props 缓存。

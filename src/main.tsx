@@ -132,6 +132,8 @@ function setupMiddlePan(editor: Editor): () => void {
     lastX = e.clientX
     lastY = e.clientY
     try { container.setPointerCapture(e.pointerId) } catch {}
+    try { document.body.classList.add('dsh-middle-panning') } catch {}
+    try { window.dispatchEvent(new CustomEvent('dsh-middle-pan-state', { detail: true })) } catch {}
   }
   const movePan = (e: PointerEvent) => {
     if (!panning) return
@@ -155,6 +157,8 @@ function setupMiddlePan(editor: Editor): () => void {
       try { container.releasePointerCapture(activePointerId) } catch {}
     }
     activePointerId = null
+    try { document.body.classList.remove('dsh-middle-panning') } catch {}
+    try { window.dispatchEvent(new CustomEvent('dsh-middle-pan-state', { detail: false })) } catch {}
   }
   const onDown = (e: PointerEvent) => {
     if (e.button === 1 && (e.pointerType === 'mouse' || e.pointerType === 'pen')) {
@@ -507,26 +511,47 @@ function setupEraserCursor(editor: Editor): () => void {
   ring.style.display = 'none'
   document.body.appendChild(ring)
   let inside = false
+  let panning = false
   let raf = 0
+  let clientX = 0
+  let clientY = 0
   const update = () => {
-    const active = editor.getCurrentToolId() === 'eraser' && inside
+    const active = editor.getCurrentToolId() === 'eraser' && inside && !panning
     ring.style.display = active ? 'block' : 'none'
     if (active) {
-      const rect = container.getBoundingClientRect()
-      const p = editor.inputs.currentScreenPoint
       const d = getEraserScreenRadius() * 2
       ring.style.width = d.toFixed(1) + 'px'
       ring.style.height = d.toFixed(1) + 'px'
-      ring.style.transform = `translate(${(rect.left + p.x - d / 2).toFixed(1)}px, ${(rect.top + p.y - d / 2).toFixed(1)}px)`
+      // 用原始 clientX/clientY 定位（position:fixed 光圈直接跟随真实鼠标），不依赖 tldraw 的 currentScreenPoint：
+      // 中键平移期间自定义 pan 会拦截 pointer 事件，tldraw 的输入点不会更新，旧实现会让光圈停在原地。
+      ring.style.transform = `translate(${(clientX - d / 2).toFixed(1)}px, ${(clientY - d / 2).toFixed(1)}px)`
     }
   }
   const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; update() }) }
+  const insideContainer = (ev: PointerEvent) => {
+    const rect = container.getBoundingClientRect()
+    return ev.clientX >= rect.left && ev.clientX <= rect.right && ev.clientY >= rect.top && ev.clientY <= rect.bottom
+  }
+  const onMove = (ev: PointerEvent) => {
+    clientX = ev.clientX
+    clientY = ev.clientY
+    inside = insideContainer(ev)
+    schedule()
+  }
+  const onUp = (ev: PointerEvent) => {
+    clientX = ev.clientX
+    clientY = ev.clientY
+    schedule()
+  }
   const onEnter = () => { inside = true; schedule() }
   const onLeave = () => { inside = false; schedule() }
-  const onMove = () => { schedule() }
+  const onPanState = (ev: Event) => { panning = !!(ev as CustomEvent).detail; schedule() }
   container.addEventListener('pointerenter', onEnter)
   container.addEventListener('pointerleave', onLeave)
-  container.addEventListener('pointermove', onMove, { passive: true })
+  // 窗口捕获阶段监听 pointermove：即使中键平移在 container 捕获阶段 stopImmediatePropagation，光圈坐标也始终是真实鼠标位置
+  window.addEventListener('pointermove', onMove, { capture: true, passive: true })
+  window.addEventListener('pointerup', onUp, { capture: true, passive: true })
+  window.addEventListener('dsh-middle-pan-state', onPanState as EventListener)
   const unsub = editor.store.listen(() => schedule(), { scope: 'session' })
   schedule()
   return () => {
@@ -534,7 +559,9 @@ function setupEraserCursor(editor: Editor): () => void {
     unsub()
     container.removeEventListener('pointerenter', onEnter)
     container.removeEventListener('pointerleave', onLeave)
-    container.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointermove', onMove, true)
+    window.removeEventListener('pointerup', onUp, true)
+    window.removeEventListener('dsh-middle-pan-state', onPanState as EventListener)
     ring.remove()
   }
 }

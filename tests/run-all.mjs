@@ -44,6 +44,7 @@ const ALL_SUITES = [
   { file: 'verify-import-data.mjs', label: '数据目录隔离与旧白板导入（多格式解析/串行去重/IndexedDB落盘）' },
   { file: 'verify-browser-migrate.mjs', label: '旧 HTML 浏览器数据提取辅助页（真实 IndexedDB 读取/中文名保留）' },
   { file: 'verify-band-zorder.mjs', label: '墨迹与形状 z 序（band 空间过滤/重叠合并与整数 z-index）' },
+  { file: 'verify-middlepan-cursor.mjs', label: '中键平移与橡皮光圈（平移中隐藏、松开按真实光标位置恢复）' },
 ]
 
 function parseOnly(args) {
@@ -131,7 +132,8 @@ async function recoverAfterFailure(before) {
     } catch {}
     // 恢复运行前白板列表并刷新页面回到干净基线（清掉中断遗留的临时板选中态/工具锁）
     if (before && before.boards != null) {
-      await ctx.ev(`localStorage.setItem('dsh-boards-v1', ${JSON.stringify(JSON.stringify(before.boards))})`).catch(() => {})
+      // before.boards 本身已是 localStorage 的原始字符串，直接原样写回；再包一层 JSON.stringify 会双重编码，导致恢复后白板列表变成字符串
+      await ctx.ev(`localStorage.setItem('dsh-boards-v1', ${JSON.stringify(before.boards)})`).catch(() => {})
     }
     await ctx.ev(`location.reload(); 1`).catch(() => {})
     try { await ctx.close() } catch {}

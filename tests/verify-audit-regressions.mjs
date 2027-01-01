@@ -278,10 +278,27 @@ try {
         const all = e.getCurrentPageShapes()
         const rend = typeof e.getCurrentPageRenderingShapesSorted === 'function' ? e.getCurrentPageRenderingShapesSorted() : []
         const rids = new Set(rend.map(s => s.id))
-        return JSON.stringify({ all: all.length, rend: rend.length, drawCulled: !rids.has('shape:reg-l4far'), eraseCulled: !rids.has(${JSON.stringify(eraseId)}) })
+        const dom = typeof e.getRenderingShapes === 'function' ? e.getRenderingShapes() : []
+        const dids = new Set(dom.map(s => s.id))
+        const isInk = typeof globalThis.__dshIsCanvasInkShape === 'function' ? globalThis.__dshIsCanvasInkShape : null
+        const mode = typeof window.__getRenderMode === 'function' ? window.__getRenderMode() : 'canvas'
+        return JSON.stringify({
+          mode, all: all.length, rend: rend.length, dom: dom.length,
+          drawCulled: !rids.has('shape:reg-l4far'),
+          eraseCulled: !rids.has(${JSON.stringify(eraseId)}),
+          drawInDom: dids.has('shape:reg-l4far'),
+          inkDomCount: isInk ? dom.filter(s => s.shape && isInk(s.shape)).length : -1,
+        })
       })()`))
       console.log('   视口外裁剪情况:', JSON.stringify(cull))
-      expect('笔迹与擦痕都已被视口裁剪（渲染列表不含它们）', `${cull.drawCulled}/${cull.eraseCulled}`, 'true/true')
+      if (cull.mode === 'canvas') {
+        // Canvas 模式：笔迹由自定义瓦片引擎绘制，不进入 DOM 渲染列表（getRenderingShapes / getUnorderedRenderingShapes(true) 均跳过墨迹）；
+        // 视口裁剪由 Canvas 引擎按瓦片完成，tldraw 的 notVisibleShapes 不再为墨迹计算裁剪集合（否则落笔每帧要为全部笔迹算包围盒）。
+        expect('Canvas 模式：墨迹不进入 DOM 渲染列表（由 Canvas 引擎绘制）', `${cull.drawInDom}/${cull.inkDomCount}`, 'false/0')
+        expect('非墨迹擦痕对象仍被视口裁剪（渲染列表不含擦痕）', cull.eraseCulled, true)
+      } else {
+        expect('笔迹与擦痕都已被视口裁剪（渲染列表不含它们）', `${cull.drawCulled}/${cull.eraseCulled}`, 'true/true')
+      }
       expect('裁剪后渲染形状数少于页面全部形状数', cull.rend < cull.all, true)
 
       const rep = await svgMaskReport()

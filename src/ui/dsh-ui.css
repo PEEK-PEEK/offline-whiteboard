@@ -469,3 +469,6 @@
 .dsh-modal-body::-webkit-scrollbar-track, .dsh-cmd-list::-webkit-scrollbar-track, .dsh-board-list::-webkit-scrollbar-track { background: transparent; }
 .dsh-modal-body::-webkit-scrollbar-thumb, .dsh-cmd-list::-webkit-scrollbar-thumb, .dsh-board-list::-webkit-scrollbar-thumb { background: var(--wb-border-strong); border-radius: 999px; border: 2px solid var(--wb-bg); }
 .dsh-modal-body::-webkit-scrollbar-thumb:hover, .dsh-cmd-list::-webkit-scrollbar-thumb:hover { background: var(--wb-muted); }
+
+/* 中键平移期间统一显示抓取光标，松开后立即恢复当前工具光标 */
+body.dsh-middle-panning, body.dsh-middle-panning * { cursor: grabbing !important; }

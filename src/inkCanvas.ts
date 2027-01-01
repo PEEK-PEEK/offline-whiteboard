@@ -10,7 +10,7 @@
 //    矢量层共用同一变换矩阵——缩放不抖、拼接无白线。
 // 4. 擦除按目标隔离：每条 draw 只被「作用于它的适用擦痕」擦除（在 scratch 里单独 destination-out 后合成），
 //    绝不整张共享瓦片统一打洞穿透下层其它笔迹。
-import { getDefaultColorTheme, rng, type Editor, type TLShape, type TLShapeId } from 'tldraw'
+import { atom, getDefaultColorTheme, rng, type Editor, type TLShape, type TLShapeId } from 'tldraw'
 // @ts-ignore tldraw internal ESM build (与 DrawShapeUtil 同源模块)
 import { getDrawShapeStrokeDashArray, getFreehandOptions, getPointsFromSegments } from '../node_modules/tldraw/dist-esm/lib/shapes/draw/getPath.mjs'
 // @ts-ignore
@@ -28,12 +28,21 @@ type RenderModeInternal = 'canvas' | 'svg'
 const RENDER_MODE_KEY = 'dsh-render-mode-v1'
 export type RenderMode = RenderModeInternal
 
+// 通知 tldraw 渲染层（经 patch-tldraw 的 DefaultCanvas/Editor 补丁）：当前是否由 Canvas 瓦片引擎接管 draw 形状。
+// 为 true 时 tldraw 的 DOM 渲染列表跳过笔迹形状——不创建它们的 .tl-shape 包装层与逐形状 Reactor，
+// 大幅降低大板平移/缩放/落笔时在 tldraw 渲染层上的遍历、culling 与 React 更新开销；SVG 模式 atom=false，
+// 笔迹 DOM 立即恢复（导出/协同/AI/选择框等仍基于 store 与独立 overlay，不受影响）。
+const canvasInkActiveAtom = atom('dsh canvas ink active', false)
+;(globalThis as Record<string, unknown>).__dshCanvasModeAtom = canvasInkActiveAtom
+;(globalThis as Record<string, unknown>).__dshIsCanvasInkShape = (shape: TLShape) => isCanvasInkSupported(shape)
+
 export function getRenderMode(): RenderMode {
   try { return localStorage.getItem(RENDER_MODE_KEY) === 'svg' ? 'svg' : 'canvas' } catch { return 'canvas' }
 }
 export function isInkCanvasEnabled(): boolean { return getRenderMode() === 'canvas' }
 export function setRenderMode(mode: RenderMode): void {
   try { localStorage.setItem(RENDER_MODE_KEY, mode === 'svg' ? 'svg' : 'canvas') } catch {}
+  syncCanvasModeAtom()
   try { window.dispatchEvent(new CustomEvent('dsh-ink-canvas-change', { detail: { enabled: mode === 'canvas' } })) } catch {}
 }
 export function setInkCanvasEnabled(v: boolean): void { setRenderMode(v ? 'canvas' : 'svg') }
@@ -282,6 +291,11 @@ function resetStats() {
 let mounted = false
 let active: InkEngine | null = null
 
+/** 同步通知 tldraw 渲染层是否隐藏笔迹 DOM 包装层（仅在引擎已挂载且 Canvas 启用时） */
+function syncCanvasModeAtom(): void {
+  try { canvasInkActiveAtom.set(mounted && isInkCanvasEnabled()) } catch {}
+}
+
 export function getInkCanvasStats(): Stats {
   return { ...stats, pathCacheHits: pathHits, pathCacheMisses: pathMisses, tiles: active ? active.tileCount() : 0, bitmapBytes: active ? active.tileByteCount() : 0 }
 }
@@ -456,8 +470,26 @@ class InkEngine {
    * 避免几十上百个便签把墨迹切成一堆整屏 canvas（现实大板的头号卡顿源）。
    * 一旦便签被拖到墨迹上方/下方产生重叠，形状记录变化 → 本函数立即重新切分，z 顺序依然精确。
    */
+  private getPageShapesInBandOrder(): TLShape[] {
+    const ed = this.editor
+    const shapes = ed.getCurrentPageShapes()
+    if (shapes.length < 2) return shapes
+    const pageId = ed.getCurrentPageId()
+    let flat = true
+    for (let i = 0; i < shapes.length; i++) {
+      if (shapes[i].parentId !== pageId) { flat = false; break }
+    }
+    if (flat) {
+      // 扁平页：IndexKey 是可直接字符串比较的 fractional index，等价于 tldraw sortByIndex；
+      // 避免 getCurrentPageShapesSorted() 逐形状 getShape + 递归构造（2400 笔大板每帧省 ~1ms）。
+      shapes.sort((a, b) => (a.index < b.index ? -1 : a.index > b.index ? 1 : 0))
+      return shapes
+    }
+    return ed.getCurrentPageShapesSorted()
+  }
+
   private computeBands(vpB: Bounds): BandGroup[] {
-    const all = this.editor.getCurrentPageShapesSorted()
+    const all = this.getPageShapesInBandOrder()
     if (all !== this.bandInfoSource) {
       if (!this.bandInfoRefsMatch(all)) this.rebuildBandBoundaryInfo(all)
       else this.bandInfoSource = all
@@ -1293,6 +1325,7 @@ export function mountInkCanvas(editor: Editor): () => void {
   const engine = new InkEngine(editor)
   active = engine
   mounted = true
+  syncCanvasModeAtom()
 
   try { window.dispatchEvent(new CustomEvent('dsh-ink-canvas-change', { detail: { enabled: true } })) } catch {}
 
@@ -1346,6 +1379,7 @@ export function mountInkCanvas(editor: Editor): () => void {
   engine.schedule()
   return () => {
     mounted = false
+    syncCanvasModeAtom()
     if (active === engine) active = null
     unsubStore()
     window.removeEventListener('resize', onResize)
