@@ -60,3 +60,11 @@
 - 画面中的白板、便签、墨迹、橡皮擦除示意均为本片原创绘制，**不含** CLANNAD 角色、桌面壁纸、微软 UI 截图或第三方图片素材。
 - 旁白使用本机 `D:\tools\dfy-voice` 中的「大肥鱼」IndexTTS2 音色合成。该音色数据集（`YinZilu/da-fei-yu-girl-voice-zh`）标注为 **CC-BY-NC-4.0（非商业）**，且音色涉及第三方角色/声音；因此本片**仅适用于非商业发布**。如需商业宣发，请替换为有明确商用授权的配音（或使用 explainroo 自带 Kokoro 免费音色重新生成），并确认音色权利。
 - 背景音乐为 explainroo 内置免版税音乐（默认 `music: true`）。
+
+## 8. 可选下载组件：本地离线识字（默认安装包不包含）
+
+为满足不同网络与隐私偏好，本地离线识字**不随软件绿色包默认打包**（保持安装包体积零增加）。用户在设置面板主动点击「下载本地识字组件」后，软件从固定公开源将以下组件下载到用户数据目录（`<userData>/agent/local-ocr/`）：
+
+- **PP-OCRv4 中文文字识别模型**（`ch_PP-OCRv4_rec_infer.onnx` 与 `ppocr_keys_v1.txt`）：来自 PaddlePaddle 开源 OCR 体系（PaddleOCR），许可 **Apache-2.0**（镜像源：HuggingFace `SWHL/RapidOCR` / `pitapo/rapidocr` 经 hf-mirror 分发）。
+- **ONNX Runtime Web（`onnxruntime-web@1.17.3` 与 `onnxruntime-common@1.17.3`，WASM 运行时）**：来自 Microsoft，许可 **MIT**（经 npm 镜像 registry.npmmirror.com 分发）。
+- 上述组件在用户点击下载后运行于本机独立子进程（WASM 推理），识别不上传任何内容，空闲 3 分钟自动回收进程释放内存；用户可随时在面板点击「卸载释放空间」删除。

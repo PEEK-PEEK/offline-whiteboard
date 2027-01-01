@@ -1,19 +1,17 @@
-// Canvas 瓦片墨迹渲染引擎 v2 (v1.3.1)
+// Canvas 瓦片墨迹渲染引擎（默认引擎；原生菜单可切换 SVG 矢量双模式）
 //
-// 设计目标（密集交织笔迹下的擦除与稳态性能）：
-//  1. 所有 draw 笔迹统一由 Canvas 渲染（不再有 Canvas/SVG 切换开关；SVG 只作导出与回退）。
-//  2. 瓦片缓存：按半倍频程 raster bucket 把页面切成 768px 瓦片，tile 内绘制该区域的全部墨迹
-//     （复用 tldraw 同源 freehand/path 生成模块，含 patch-tldraw 的 streamline 调优）。
-//     平移/缩放只重画视口内几块 tile → 空闲/平移/缩放与笔迹数量解耦。
-//  3. 擦除不再给每条笔迹挂遮罩：橡皮手势在拖动中直接对 tile 位图做 destination-out，
-//     完全不写 tldraw store、不触发 React 重渲染；松手时把手势提交为一个页面坐标的
-//     「擦除痕」形状 (dsh-erase)，撤销/重做/导出/备份都由它完成。
-//  4. 新增/完成一条笔迹时增量烘焙进相交 tile，不需要整块重建；删除/移动/撤销等才失效相关 tile。
-//  5. 带旧版 meta.dshMasks 的笔迹在启动时迁移为擦除痕形状；未迁移前瓦片构建也能正确渲染。
-// 归因: freehand/svg 生成逻辑来自 tldraw 3.15.6 内部 ESM 模块(与原先的实现一致)。
-
+// 核心不变量（改这里时务必保留）：
+// 1. 本帧瓦片实际绘制的集合兜底：每张瓦片记录 tile.shapeIds；drawFrame 以「本帧瓦片里画了哪些 id」为准，
+//    凡本帧没被瓦片画出的笔迹（正在写的、热矢量层、或刚改 isComplete 但异步 store.listen 尚未执行的）一律在矢量层补画。
+//    绝不依赖异步 store.listen 与 rAF 的先后时序决定「画不画某笔」。
+// 2. 热矢量层 hotSet 防抖：新完成笔段暂由矢量直绘（上限 HOT_VEC_CAP），buildTile 跳过 hotSet 成员；
+//    热段出队或被 liveEraseBegin 收回瓦片时只精确失效其自身包围盒相交的瓦片并立即补齐位图。
+// 3. band 画布整数瓦片网格对齐：同一 bucket 内 backing 像素与 CSS 尺寸恒定，瓦片 1:1 drawImage 直贴（不做二次插值），
+//    矢量层共用同一变换矩阵——缩放不抖、拼接无白线。
+// 4. 擦除按目标隔离：每条 draw 只被「作用于它的适用擦痕」擦除（在 scratch 里单独 destination-out 后合成），
+//    绝不整张共享瓦片统一打洞穿透下层其它笔迹。
 import { getDefaultColorTheme, rng, type Editor, type TLShape, type TLShapeId } from 'tldraw'
-// @ts-ignore tldraw internal ESM build (same modules used by DrawShapeUtil)
+// @ts-ignore tldraw internal ESM build (与 DrawShapeUtil 同源模块)
 import { getDrawShapeStrokeDashArray, getFreehandOptions, getPointsFromSegments } from '../node_modules/tldraw/dist-esm/lib/shapes/draw/getPath.mjs'
 // @ts-ignore
 import { svgInk } from '../node_modules/tldraw/dist-esm/lib/shapes/shared/freehand/svgInk.mjs'
@@ -23,24 +21,34 @@ import { getSvgPathFromStrokePoints } from '../node_modules/tldraw/dist-esm/lib/
 import { getStrokePoints } from '../node_modules/tldraw/dist-esm/lib/shapes/shared/freehand/getStrokePoints.mjs'
 // @ts-ignore
 import { STROKE_SIZES } from '../node_modules/tldraw/dist-esm/lib/shapes/shared/default-shape-constants.mjs'
-import { getEraseStrokes, isEraseShape, type EraseStroke } from './eraseShape'
+import { boundsOfEraseStrokes, eraseMasksForDrawShape, getEraseStrokes, isEraseShape, type EraseStroke } from './eraseShape'
+import { unionBounds, type Aabb } from './geometry'
 
-const MASK_KEY = 'dshMasks'
+type RenderModeInternal = 'canvas' | 'svg'
+const RENDER_MODE_KEY = 'dsh-render-mode-v1'
+export type RenderMode = RenderModeInternal
 
-/** 兼容旧调用：Canvas 墨迹引擎现在始终启用（移除 Canvas/SVG 切换开关） */
-export function isInkCanvasEnabled(): boolean { return true }
-export function setInkCanvasEnabled(_v: boolean): void { /* 永远 Canvas */ }
+export function getRenderMode(): RenderMode {
+  try { return localStorage.getItem(RENDER_MODE_KEY) === 'svg' ? 'svg' : 'canvas' } catch { return 'canvas' }
+}
+export function isInkCanvasEnabled(): boolean { return getRenderMode() === 'canvas' }
+export function setRenderMode(mode: RenderMode): void {
+  try { localStorage.setItem(RENDER_MODE_KEY, mode === 'svg' ? 'svg' : 'canvas') } catch {}
+  try { window.dispatchEvent(new CustomEvent('dsh-ink-canvas-change', { detail: { enabled: mode === 'canvas' } })) } catch {}
+}
+export function setInkCanvasEnabled(v: boolean): void { setRenderMode(v ? 'canvas' : 'svg') }
 
 type MaskStroke = { w: number; pts: number[] }
 const EMPTY_MASKS: MaskStroke[] = []
 const maskArrCache = new WeakMap<object, MaskStroke[]>()
 
-function getMasksOf(shape: TLShape): MaskStroke[] {
+/** 迁移完成前极短暂使用的旧 meta.dshMasks 本地遮罩 */
+function getLegacyMasksOf(shape: TLShape): MaskStroke[] {
   const meta = shape.meta as Record<string, unknown> | undefined
   if (!meta || typeof meta !== 'object') return EMPTY_MASKS
   const cached = maskArrCache.get(meta)
   if (cached) return cached
-  const arr = meta[MASK_KEY]
+  const arr = meta.dshMasks
   if (!Array.isArray(arr)) { maskArrCache.set(meta, EMPTY_MASKS); return EMPTY_MASKS }
   const out: MaskStroke[] = []
   for (const m of arr) {
@@ -49,12 +57,7 @@ function getMasksOf(shape: TLShape): MaskStroke[] {
     const pts = (m as { pts?: unknown }).pts
     if (typeof w !== 'number' || !Number.isFinite(w) || w <= 0) continue
     if (!Array.isArray(pts) || pts.length < 4 || pts.length % 2 !== 0) continue
-    let ok = true
-    for (let i = 0; i < pts.length; i++) {
-      const v = pts[i]
-      if (typeof v !== 'number' || !Number.isFinite(v)) { ok = false; break }
-    }
-    if (ok) out.push({ w, pts: pts as number[] })
+    if (pts.every((v) => typeof v === 'number' && Number.isFinite(v))) out.push({ w, pts: pts as number[] })
   }
   maskArrCache.set(meta, out)
   return out
@@ -69,7 +72,6 @@ type InkPaths = {
   strokeWidth: number
   lineDash: number[] | null
   isFilledDot: boolean
-  alpha?: number
 }
 
 const pathCache = new WeakMap<object, Map<string, InkPaths>>()
@@ -87,7 +89,13 @@ function getDot(point: { x: number; y: number }, sw: number): string {
   return `M ${point.x} ${point.y} m -${r}, 0 a ${r},${r} 0 1,0 ${r * 2},0 a ${r},${r} 0 1,0 -${r * 2},0`
 }
 
-/** 与 DrawShapeSvg 等价地构建 Path2D (按 props 引用 + zoom 状态缓存) */
+type ThemeColor = ReturnType<typeof getDefaultColorTheme>[keyof ReturnType<typeof getDefaultColorTheme>]
+function themeColorPart(c: ThemeColor | string | undefined, key: 'solid' | 'semi' | 'fill', fallback: string): string {
+  if (c && typeof c === 'object' && key in (c as unknown as Record<string, unknown>)) return String((c as unknown as Record<string, unknown>)[key])
+  return fallback
+}
+
+/** 构建与 DrawShapeSvg 等价的 Path2D（按 props 引用 + zoom/dark 状态缓存） */
 function getInkPaths(shape: TLShape, zoomLevel: number, dark: boolean): InkPaths | null {
   const props = shape.props as unknown as {
     segments?: { type: string; points: { x: number; y: number; z?: number }[] }[]
@@ -99,10 +107,8 @@ function getInkPaths(shape: TLShape, zoomLevel: number, dark: boolean): InkPaths
     isPen?: boolean
     isComplete?: boolean
     isClosed?: boolean
-    pattern?: unknown
   }
   if (!props?.segments?.length) return null
-  // pattern 填充不参与瓦片缓存（回退 DOM，避免重复绘制）
   if (props.fill === 'pattern') return null
   const allPoints = getPointsFromSegments(props.segments)
   if (!allPoints.length) return null
@@ -123,7 +129,8 @@ function getInkPaths(shape: TLShape, zoomLevel: number, dark: boolean): InkPaths
 
   const theme = getDefaultColorTheme({ isDarkMode: dark })
   const colorKey = (props.color || 'black') as keyof typeof theme
-  const inkColor = theme[colorKey]?.solid ?? '#000'
+  const themeCol = theme[colorKey]
+  const inkColor = themeColorPart(themeCol, 'solid', '#000')
   const options = getFreehandOptions(props, sw, showAsComplete, forceSolid)
   let result: InkPaths
 
@@ -133,16 +140,16 @@ function getInkPaths(shape: TLShape, zoomLevel: number, dark: boolean): InkPaths
     let fillColor: string | undefined
     if (props.isClosed && props.fill && props.fill !== 'none' && allPoints.length > 1) {
       fill = new Path2D(getSvgPathFromStrokePoints(getStrokePoints(allPoints, options), props.isClosed))
-      fillColor = fillStyleFor(props.fill, colorKey, theme)
+      fillColor = fillStyleFor(props.fill, themeCol)
     }
-    result = { ink, inkMode: 'fill', fill, fillColor, inkColor, strokeWidth: sw, lineDash: null, isFilledDot: false, alpha: (props as unknown as { opacity?: number }).opacity }
+    result = { ink, inkMode: 'fill', fill, fillColor, inkColor, strokeWidth: sw, lineDash: null, isFilledDot: false }
   } else {
     const strokePoints = getStrokePoints(allPoints, options)
     const isDot = strokePoints.length < 2
     const d = isDot ? getDot(allPoints[0], 0) : getSvgPathFromStrokePoints(strokePoints, props.isClosed)
     const path = new Path2D(d)
     const fillKind = isDot || props.isClosed ? props.fill || 'none' : 'none'
-    const fillColor = fillKind === 'none' ? undefined : fillStyleFor(fillKind, colorKey, theme)
+    const fillColor = fillKind === 'none' ? undefined : fillStyleFor(fillKind, themeCol)
     const dashStr = isDot ? 'none' : getDrawShapeStrokeDashArray(shape, sw, dotAdjustment)
     result = {
       ink: path,
@@ -153,22 +160,20 @@ function getInkPaths(shape: TLShape, zoomLevel: number, dark: boolean): InkPaths
       strokeWidth: sw,
       lineDash: parseDash(dashStr),
       isFilledDot: isDot,
-      alpha: (props as unknown as { opacity?: number }).opacity,
     }
   }
   propMap.set(propKey, result)
   return result
 }
 
-function fillStyleFor(fill: string, colorKey: keyof ReturnType<typeof getDefaultColorTheme>, theme: ReturnType<typeof getDefaultColorTheme>): string {
-  const c = theme[colorKey]
-  if (fill === 'solid') return c?.semi ?? '#000'
-  if (fill === 'semi') return theme.solid ?? '#000'
-  if (fill === 'fill') return c?.fill ?? '#000'
-  return c?.semi ?? '#000'
+function fillStyleFor(fill: string, themeCol: ThemeColor | string | undefined): string {
+  if (fill === 'solid') return themeColorPart(themeCol, 'semi', '#000')
+  if (fill === 'semi') return themeColorPart(themeCol, 'solid', '#000')
+  if (fill === 'fill') return themeColorPart(themeCol, 'fill', '#000')
+  return themeColorPart(themeCol, 'semi', '#000')
 }
 
-function paintPaths(ctx: CanvasRenderingContext2D, p: InkPaths & { alpha?: number }, alpha: number, erasing: boolean): void {
+function paintPaths(ctx: CanvasRenderingContext2D, p: InkPaths, alpha: number, erasing: boolean): void {
   ctx.globalAlpha = alpha
   if (p.fill && p.fillColor) {
     ctx.fillStyle = erasing ? '#8b8b8b' : p.fillColor
@@ -190,29 +195,28 @@ function paintPaths(ctx: CanvasRenderingContext2D, p: InkPaths & { alpha?: numbe
   ctx.globalAlpha = 1
 }
 
-/** 白名单: 不支持的形状/填充回退给 DOM 渲染,避免重复绘制或失真 */
+/** 白名单：不支持的形状/填充回退给 DOM 渲染 */
 export function isCanvasInkSupported(shape: TLShape): boolean {
   if (shape.type !== 'draw') return false
-  const p = shape.props as unknown as { fill?: string; dash?: string; opacity?: number }
+  const p = shape.props as unknown as { fill?: string; dash?: string; segments?: unknown }
   if (!p || !p.segments) return false
   if (p.fill === 'pattern') return false
   if (p.dash && !['draw', 'solid', 'dashed', 'dotted'].includes(p.dash)) return false
   return true
 }
 
-/** 供 PartialDrawShapeUtil.component 调用: Canvas 引擎接管受支持的 draw 形状 */
 export function isCanvasShapeHidden(shape: TLShape): boolean {
-  return mounted && isCanvasInkSupported(shape)
+  return mounted && isInkCanvasEnabled() && isCanvasInkSupported(shape)
 }
-/** Canvas 引擎是否已挂载（用于 React 订阅：挂载后隐藏 DOM 版笔迹） */
 export function isInkCanvasActive(): boolean { return mounted }
 
-// ======================= 瓦片引擎 =======================
+/* ================= 瓦片引擎 ================= */
 
 const TILE_PX = 768
-const MAX_TILE_BYTES = 96 * 1024 * 1024
-const BUCKETS = [0.125, 0.177, 0.25, 0.354, 0.5, 0.707, 1, 1.414, 2, 2.5]
-const TILE_PAD = 12 // 页面坐标下的额外裁剪余量
+const MAX_TILE_BYTES = 128 * 1024 * 1024
+const GRID_CELL = 512
+const BUCKETS = [0.125, 0.177, 0.25, 0.354, 0.5, 0.707, 1, 1.414, 2, 2.5, 3, 4]
+const TILE_PAD = 12
 
 function pickBucket(zoom: number, dpr: number): number {
   const want = Math.max(0.01, zoom * dpr)
@@ -223,8 +227,10 @@ function pickBucket(zoom: number, dpr: number): number {
 type Tile = {
   canvas: HTMLCanvasElement
   ctx: CanvasRenderingContext2D
+  shapeIds: Set<string>
+  shapeProps: Map<string, object>
   key: string
-  band: number
+  bandKey: string
   tx: number
   ty: number
   tilePage: number
@@ -233,8 +239,9 @@ type Tile = {
   bytes: number
 }
 
-type Bounds = { minX: number; minY: number; maxX: number; maxY: number }
-type BandGroup = { shapes: TLShape[]; afterId: TLShapeId | null; beforeId: TLShapeId | null; rank: number }
+type Bounds = Aabb
+type BandGroup = { key: string; shapes: TLShape[]; afterId: TLShapeId | null; beforeId: TLShapeId | null }
+type BandGrid = { cells: Map<string, TLShape[]>; oversized: TLShape[]; sourceRefs: TLShape[] }
 
 type Stats = {
   enabled: boolean
@@ -272,32 +279,17 @@ function resetStats() {
   stats.tileHits = 0; stats.tileBuilds = 0
 }
 
+let mounted = false
+let active: InkEngine | null = null
+
 export function getInkCanvasStats(): Stats {
   return { ...stats, pathCacheHits: pathHits, pathCacheMisses: pathMisses, tiles: active ? active.tileCount() : 0, bitmapBytes: active ? active.tileByteCount() : 0 }
 }
 
-let mounted = false
-let active: InkEngine | null = null
-
-export function liveEraseBegin(): void { active?.liveEraseBegin() }
-export function liveEraseSegment(ax: number, ay: number, bx: number, by: number, widthPage: number): void { active?.liveEraseSegment(ax, ay, bx, by, widthPage) }
+export function liveEraseBegin(): void { if (isInkCanvasEnabled()) active?.liveEraseBegin() }
+export function liveEraseSegment(ax: number, ay: number, bx: number, by: number, widthPage: number): void { if (isInkCanvasEnabled()) active?.liveEraseSegment(ax, ay, bx, by, widthPage) }
 export function liveEraseEnd(commit: boolean): void { active?.liveEraseEnd(commit) }
 export function clearInkTiles(): void { active?.clearTiles() }
-
-function boundsOfStrokes(strokes: EraseStroke[]): Bounds | null {
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-  for (const s of strokes) {
-    const r = s.w / 2
-    for (let i = 0; i + 1 < s.pts.length; i += 2) {
-      const x = s.pts[i], y = s.pts[i + 1]
-      if (x - r < minX) minX = x - r
-      if (y - r < minY) minY = y - r
-      if (x + r > maxX) maxX = x + r
-      if (y + r > maxY) maxY = y + r
-    }
-  }
-  return minX <= maxX ? { minX, minY, maxX, maxY } : null
-}
 
 class InkEngine {
   private editor: Editor
@@ -307,17 +299,26 @@ class InkEngine {
   private scratch: HTMLCanvasElement
   private scratchCtx: CanvasRenderingContext2D | null
   private boundsCache = new Map<string, Bounds | null>()
-  private bands: BandGroup[] = []
-  private bandOf = new Map<string, number>()
   private bucket = 1
   private dark = false
   private tilePage = TILE_PX / 1
-  private eraseStrokes: EraseStroke[] = []
-  // live erase (during a partial erase gesture)
+
   private liveActive = false
   private liveStrokes: EraseStroke[] = []
   private liveBounds: Bounds | null = null
   private visibleKeys = new Set<string>()
+  private bandGrids = new Map<string, BandGrid>()
+  private zCache = new Map<string, number>()
+  private zDirty = true
+
+  private hotVecIds: string[] = []
+  private hotSet = new Set<string>()
+  private readonly HOT_VEC_CAP = 40
+
+  private rafId = 0
+  private dirty = true
+  private bandCanvases: HTMLCanvasElement[] = []
+  private renderTimes: number[] = []
 
   constructor(editor: Editor) {
     this.editor = editor
@@ -334,10 +335,10 @@ class InkEngine {
   clearTiles() {
     this.tiles.clear()
     this.tileBytes = 0
+    this.boundsCache.clear()
     stats.tileHits = 0; stats.tileBuilds = 0
   }
 
-  /** shapes 在页面坐标系中的 AABB；按 id 缓存，存储变化时由 diff 失效 */
   private getBounds(id: string): Bounds | null {
     if (this.boundsCache.has(id)) return this.boundsCache.get(id) ?? null
     const b = this.editor.getShapePageBounds(id as TLShapeId)
@@ -347,45 +348,31 @@ class InkEngine {
   }
 
   private computeBands(): BandGroup[] {
-    const all = this.editor.getCurrentPageRenderingShapesSorted()
+    // 使用不裁剪视口的完整顺序：视口边缘外的笔迹不会从 band 列表中消失，平移/缩放也不会引起 band 重组
+    const all = this.editor.getCurrentPageShapesSorted()
     const bands: BandGroup[] = []
     let cur: TLShape[] = []
     let prevNon: TLShapeId | null = null
-    let startRank = 0
     for (let i = 0; i < all.length; i++) {
       const s = all[i]
-      if (isEraseShape(s)) continue
+      if (isEraseShape(s)) continue // 擦痕不单独分层（按目标挖洞）
       if (isCanvasInkSupported(s)) {
-        if (!cur.length) startRank = i
         cur.push(s)
       } else {
         if (cur.length) {
-          bands.push({ shapes: cur, afterId: prevNon, beforeId: s.id, rank: startRank })
+          const key = (prevNon || 'start') + '>' + s.id
+          bands.push({ key, shapes: cur, afterId: prevNon, beforeId: s.id })
           cur = []
         }
         prevNon = s.id
       }
     }
-    if (cur.length) bands.push({ shapes: cur, afterId: prevNon, beforeId: null, rank: startRank })
-    this.bands = bands
-    this.bandOf.clear()
-    for (let bi = 0; bi < bands.length; bi++) for (const s of bands[bi].shapes) this.bandOf.set(s.id, bi)
+    if (cur.length) bands.push({ key: (prevNon || 'start') + '>end', shapes: cur, afterId: prevNon, beforeId: null })
     return bands
   }
 
-  private collectEraseStrokes(): EraseStroke[] {
-    const out: EraseStroke[] = []
-    for (const s of this.editor.getCurrentPageShapes()) {
-      if (s.type === 'dsh-erase') {
-        for (const st of getEraseStrokes(s)) out.push(st)
-      }
-    }
-    if (this.liveActive) for (const st of this.liveStrokes) out.push(st)
-    return out
-  }
-
-  private tileKey(band: number, tx: number, ty: number, bucket: number) {
-    return band + '|' + tx + ',' + ty + '|' + bucket
+  private tileKey(bandKey: string, tx: number, ty: number, bucket: number): string {
+    return bandKey + '|' + tx + ',' + ty + '|' + bucket
   }
 
   private invalidateTilesInBounds(b: Bounds | null) {
@@ -402,8 +389,10 @@ class InkEngine {
   }
 
   private evictIfNeeded() {
-    while (this.tileBytes > MAX_TILE_BYTES && this.tiles.size > 1) {
-      // 淘汰最久未用的非当前可见 tile
+    if (this.tileBytes <= MAX_TILE_BYTES) return
+    // 只淘汰当前帧不可见的旧瓦片；若可见瓦片总量本身就超过上限，宁可短暂超出也绝不在帧内把
+    // 刚画好的可见瓦片丢掉再重建（那会形成每帧全量重建 + 疯狂分配 canvas 的 4fps 死循环）。
+    while (this.tileBytes > MAX_TILE_BYTES && this.tiles.size > 0) {
       let victimKey: string | null = null
       let victim: Tile | null = null
       for (const [key, t] of this.tiles) {
@@ -416,213 +405,342 @@ class InkEngine {
     }
   }
 
-  /** 把一个完整 draw 形状绘制到指定 tile（保持该形状当前样式/透明度；不处理旧版遮罩——那种情况调用方应改用重建） */
-  private drawShapeIntoTile(t: Tile, shape: TLShape, zoom: number, dark: boolean, eraseStrokes: EraseStroke[][] | null) {
-    const ctx = t.ctx
-    const x0 = t.tx * t.tilePage, y0 = t.ty * t.tilePage
-    const b = t.bucket
+  /** 该笔迹在本帧是否只由矢量层绘制（未完成 / hot 热层） */
+  private isVectorOnlyShape(shape: TLShape, vectorOnly: Set<string>): boolean {
+    if (vectorOnly.has(shape.id)) return true
+    const p = shape.props as unknown as { isComplete?: boolean } | undefined
+    return p?.isComplete === false
+  }
+
+  /**
+   * 构建/复用某 band 的空间网格。
+   * 正确性铁律：不能依赖异步 store.listen / handleDiff 的时序（长笔自动分段那一帧可能先于监听回调到达，
+   * 会让「刚完成的笔迹」既不在旧网格瓦片、又不在 hotSet 矢量层而整帧消失）。这里每帧同步比对
+   * band.shapes 中可烘焙笔迹的记录引用序列（TL 记录不可变，任何 props/位置/完成状态变化都是新对象），
+   * 一有变化当帧立即重建，既保住 O(1) 瓦片查询又绝不出现空窗帧。
+   */
+  private ensureBandGrid(band: BandGroup, vectorOnly: Set<string>): BandGrid {
+    const existing = this.bandGrids.get(band.key)
+    if (existing) {
+      let idx = 0
+      let same = true
+      for (const s of band.shapes) {
+        if (this.isVectorOnlyShape(s, vectorOnly)) continue
+        if (idx >= existing.sourceRefs.length || existing.sourceRefs[idx] !== s) { same = false; break }
+        idx++
+      }
+      if (same && idx === existing.sourceRefs.length) return existing
+    }
+    const cells = new Map<string, TLShape[]>()
+    const oversized: TLShape[] = []
+    const sourceRefs: TLShape[] = []
+    for (const shape of band.shapes) {
+      if (this.isVectorOnlyShape(shape, vectorOnly)) continue
+      const bd = this.getBounds(shape.id)
+      if (!bd) continue
+      sourceRefs.push(shape)
+      const x0 = bd.minX - TILE_PAD, y0 = bd.minY - TILE_PAD, x1 = bd.maxX + TILE_PAD, y1 = bd.maxY + TILE_PAD
+      const cx0 = Math.floor(x0 / GRID_CELL), cy0 = Math.floor(y0 / GRID_CELL)
+      const cx1 = Math.floor(x1 / GRID_CELL), cy1 = Math.floor(y1 / GRID_CELL)
+      if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 64) { oversized.push(shape); continue }
+      for (let cy = cy0; cy <= cy1; cy++) {
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const k = cx + ',' + cy
+          let arr = cells.get(k)
+          if (!arr) { arr = []; cells.set(k, arr) }
+          arr.push(shape)
+        }
+      }
+    }
+    const g: BandGrid = { cells, oversized, sourceRefs }
+    this.bandGrids.set(band.key, g)
+    return g
+  }
+
+  /** 只返回可能与该瓦片相交的烘焙笔迹候选（网格已排除本帧矢量层笔迹） */
+  private queryBandGrid(g: BandGrid, x0: number, y0: number, x1: number, y1: number): TLShape[] {
+    const out: TLShape[] = []
+    if (!g.cells.size && !g.oversized.length) return out
+    const seen = new Set<TLShape>()
+    const cx0 = Math.floor(x0 / GRID_CELL), cy0 = Math.floor(y0 / GRID_CELL)
+    const cx1 = Math.floor(x1 / GRID_CELL), cy1 = Math.floor(y1 / GRID_CELL)
+    for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const arr = g.cells.get(cx + ',' + cy)
+        if (!arr) continue
+        for (const sh of arr) {
+          if (!seen.has(sh)) { seen.add(sh); out.push(sh) }
+        }
+      }
+    }
+    for (const sh of g.oversized) {
+      if (!seen.has(sh)) { seen.add(sh); out.push(sh) }
+    }
+    return out
+  }
+
+  /** 绘制一条带擦除遮罩的笔迹到 scratch 再合成（只擦自身，不穿透其它笔迹）；无遮罩直接画到目标 ctx */
+  private drawShapeWithOptionalMasks(ctx: CanvasRenderingContext2D, shape: TLShape, zoom: number, dark: boolean, tileX0: number, tileY0: number, bucket: number) {
     const paths = getInkPaths(shape, zoom, dark)
     if (!paths) return
     const m = this.editor.getShapePageTransform(shape.id)
     if (!m) return
-    const alpha = typeof paths.alpha === 'number' ? paths.alpha : 1
-    const legacy = getMasksOf(shape)
-    if (legacy.length && this.scratchCtx) {
-      // 旧版 per-shape mask：先在 scratch 里绘制并擦除，再合成到 tile（仅在迁移前短暂使用）
-      const sc = this.scratchCtx
-      sc.setTransform(1, 0, 0, 1, 0, 0)
-      sc.globalCompositeOperation = 'source-over'
-      sc.globalAlpha = 1
-      sc.clearRect(0, 0, TILE_PX, TILE_PX)
-      sc.setTransform(b * m.a, b * m.b, b * m.c, b * m.d, -x0 * b + b * m.e, -y0 * b + b * m.f)
-      paintPaths(sc, paths, alpha, false)
-      sc.globalCompositeOperation = 'destination-out'
-      sc.strokeStyle = '#000'
-      sc.lineCap = 'round'
-      sc.lineJoin = 'round'
-      for (const mm of legacy) {
-        sc.lineWidth = mm.w
-        sc.beginPath()
-        sc.moveTo(mm.pts[0], mm.pts[1])
-        for (let i = 2; i + 1 < mm.pts.length; i += 2) sc.lineTo(mm.pts[i], mm.pts[i + 1])
-        sc.stroke()
-      }
-      sc.globalCompositeOperation = 'source-over'
-      ctx.save()
-      ctx.setTransform(1, 0, 0, 1, 0, 0)
-      ctx.globalAlpha = 1
-      ctx.drawImage(this.scratch, 0, 0)
-      ctx.restore()
+    const alpha = typeof (shape as unknown as { opacity?: number }).opacity === 'number'
+      ? (shape as unknown as { opacity: number }).opacity
+      : 1
+
+    const legacy = getLegacyMasksOf(shape)
+    const pageMasksLocal = legacy.length ? [] : eraseMasksForDrawShape(this.editor, shape)
+    const masks = legacy.length ? legacy : pageMasksLocal
+    if (!masks.length) {
+      ctx.setTransform(bucket * m.a, bucket * m.b, bucket * m.c, bucket * m.d, (m.e - tileX0) * bucket, (m.f - tileY0) * bucket)
+      paintPaths(ctx, paths, alpha, false)
       return
     }
-    ctx.setTransform(b * m.a, b * m.b, b * m.c, b * m.d, -x0 * b + b * m.e, -y0 * b + b * m.f)
-    paintPaths(ctx, paths, alpha, false)
+    if (!this.scratchCtx) return
+    const sc = this.scratchCtx
+    sc.setTransform(1, 0, 0, 1, 0, 0)
+    sc.globalCompositeOperation = 'source-over'
+    sc.globalAlpha = 1
+    sc.clearRect(0, 0, TILE_PX, TILE_PX)
+    sc.setTransform(bucket * m.a, bucket * m.b, bucket * m.c, bucket * m.d, (m.e - tileX0) * bucket, (m.f - tileY0) * bucket)
+    paintPaths(sc, paths, alpha, false)
+    sc.globalCompositeOperation = 'destination-out'
+    sc.strokeStyle = '#000'
+    sc.lineCap = 'round'
+    sc.lineJoin = 'round'
+    for (const mm of masks) {
+      sc.lineWidth = mm.w
+      sc.beginPath()
+      sc.moveTo(mm.pts[0], mm.pts[1])
+      for (let i = 2; i + 1 < mm.pts.length; i += 2) sc.lineTo(mm.pts[i], mm.pts[i + 1])
+      sc.stroke()
+    }
+    sc.globalCompositeOperation = 'source-over'
+    ctx.save()
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.globalAlpha = 1
+    ctx.drawImage(this.scratch, 0, 0)
+    ctx.restore()
   }
 
-  private buildTile(bandIdx: number, tx: number, ty: number, bucket: number, tilePage: number, zoom: number, dark: boolean): Tile {
-    const key = this.tileKey(bandIdx, tx, ty, bucket)
-    const existing = this.tiles.get(key)
-    const now = performance.now()
-    if (existing) {
-      existing.lastUsed = now
-      this.tiles.delete(key); this.tiles.set(key, existing)
-      stats.tileHits++
-      return existing
+  private drawShapeIntoTile(t: Tile, shape: TLShape, zoom: number, dark: boolean) {
+    const x0 = t.tx * t.tilePage, y0 = t.ty * t.tilePage
+    this.drawShapeWithOptionalMasks(t.ctx, shape, zoom, dark, x0, y0, t.bucket)
+  }
+
+  private applyLiveStrokesToCtx(ctx: CanvasRenderingContext2D, x0: number, y0: number, bt: number) {
+    ctx.setTransform(bt, 0, 0, bt, -x0 * bt, -y0 * bt)
+    ctx.globalCompositeOperation = 'destination-out'
+    ctx.strokeStyle = '#000'
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    ctx.globalAlpha = 1
+    for (const st of this.liveStrokes) {
+      if (st.pts.length < 4) continue
+      ctx.lineWidth = st.w
+      ctx.beginPath()
+      ctx.moveTo(st.pts[0], st.pts[1])
+      for (let i = 2; i + 1 < st.pts.length; i += 2) ctx.lineTo(st.pts[i], st.pts[i + 1])
+      ctx.stroke()
     }
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+  }
+
+  private drawShapeVectorOnBand(ctx: CanvasRenderingContext2D, shape: TLShape, zoom: number, dark: boolean, grey: boolean) {
+    const m = this.editor.getShapePageTransform(shape.id)
+    if (!m) return
+    const paths = getInkPaths(shape, zoom, dark)
+    if (!paths) return
+    const shapeAlpha = typeof (shape as unknown as { opacity?: number }).opacity === 'number'
+      ? (shape as unknown as { opacity: number }).opacity
+      : 1
+    ctx.save()
+    ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f)
+    paintPaths(ctx, paths, grey ? 1 : shapeAlpha, grey)
+    ctx.restore()
+  }
+
+  private buildTile(band: BandGroup, grid: BandGrid, tx: number, ty: number, bucket: number, tilePage: number, zoom: number, dark: boolean, vectorOnly: Set<string>): Tile | null {
+    const key = this.tileKey(band.key, tx, ty, bucket)
+    const x0 = tx * tilePage, y0 = ty * tilePage, x1 = x0 + tilePage, y1 = y0 + tilePage
+    const tileShapes: TLShape[] = []
+    const candidates = this.queryBandGrid(grid, x0, y0, x1, y1)
+    for (const shape of candidates) {
+      if (vectorOnly.has(shape.id)) continue
+      if (!shape.props || (shape.props as unknown as { isComplete?: boolean }).isComplete === false) continue
+      const bd = this.getBounds(shape.id)
+      if (!bd) continue
+      if (bd.maxX + TILE_PAD < x0 || bd.minX - TILE_PAD > x1 || bd.maxY + TILE_PAD < y0 || bd.minY - TILE_PAD > y1) continue
+      tileShapes.push(shape)
+    }
+    if (!tileShapes.length) {
+      const stale = this.tiles.get(key)
+      if (stale) { this.tileBytes -= stale.bytes; this.tiles.delete(key) }
+      return null
+    }
+
+    const now = performance.now()
+    const existing = this.tiles.get(key)
+    if (existing) {
+      let valid = existing.shapeProps.size === tileShapes.length
+      if (valid) {
+        for (const s of tileShapes) {
+          if (existing.shapeProps.get(s.id) !== (s.props as object)) { valid = false; break }
+        }
+      }
+      if (valid) {
+        existing.lastUsed = now
+        this.tiles.delete(key); this.tiles.set(key, existing)
+        stats.tileHits++
+        return existing
+      }
+      // 失效旧瓦片并释放字节计数，下面立即重建
+      this.tileBytes -= existing.bytes
+      this.tiles.delete(key)
+    }
+
     stats.tileBuilds++
     const canvas = document.createElement('canvas')
     canvas.width = TILE_PX
     canvas.height = TILE_PX
     const ctx = canvas.getContext('2d')!
-    const tile: Tile = { canvas, ctx, key, band: bandIdx, tx, ty, tilePage, bucket, lastUsed: now, bytes: TILE_PX * TILE_PX * 4 }
-    const x0 = tx * tilePage, y0 = ty * tilePage, x1 = x0 + tilePage, y1 = y0 + tilePage
-    const band = this.bands[bandIdx]
-    if (band) {
-      for (const shape of band.shapes) {
-        const props = shape.props as unknown as { isComplete?: boolean }
-        if (props.isComplete === false) continue // 正在书写的笔迹由主循环直接叠加
-        const bd = this.getBounds(shape.id)
-        if (!bd) continue
-        const pad = TILE_PAD
-        if (bd.maxX + pad < x0 || bd.minX - pad > x1 || bd.maxY + pad < y0 || bd.minY - pad > y1) continue
-        this.drawShapeIntoTile(tile, shape, zoom, dark, null)
-      }
-      // 所有墨迹画完后统一施加擦除痕 (destination-out)
-      ctx.setTransform(bucket, 0, 0, bucket, -x0 * bucket, -y0 * bucket)
-      ctx.globalAlpha = 1
-      ctx.globalCompositeOperation = 'destination-out'
-      ctx.strokeStyle = '#000'
-      ctx.lineCap = 'round'
-      ctx.lineJoin = 'round'
-      const strokes = this.eraseStrokes
-      for (const s of strokes) {
-        const r = s.w / 2
-        // 擦除痕 bbox 粗筛
-        let sminX = Infinity, sminY = Infinity, smaxX = -Infinity, smaxY = -Infinity
-        for (let i = 0; i + 1 < s.pts.length; i += 2) {
-          const px = s.pts[i], py = s.pts[i + 1]
-          if (px - r < sminX) sminX = px - r
-          if (py - r < sminY) sminY = py - r
-          if (px + r > smaxX) smaxX = px + r
-          if (py + r > smaxY) smaxY = py + r
-        }
-        if (smaxX < x0 || sminX > x1 || smaxY < y0 || sminY > y1) continue
-        ctx.lineWidth = s.w
-        ctx.beginPath()
-        ctx.moveTo(s.pts[0], s.pts[1])
-        for (let i = 2; i + 1 < s.pts.length; i += 2) ctx.lineTo(s.pts[i], s.pts[i + 1])
-        ctx.stroke()
-      }
-      ctx.globalCompositeOperation = 'source-over'
-      ctx.setTransform(1, 0, 0, 1, 0, 0)
+    const tile: Tile = {
+      canvas, ctx, key, bandKey: band.key, tx, ty, tilePage, bucket,
+      lastUsed: now, bytes: TILE_PX * TILE_PX * 4, shapeIds: new Set<string>(), shapeProps: new Map<string, object>(),
     }
+    for (const shape of tileShapes) {
+      this.drawShapeIntoTile(tile, shape, zoom, dark)
+      tile.shapeIds.add(shape.id)
+      tile.shapeProps.set(shape.id, shape.props as object)
+    }
+    if (this.liveActive && this.liveStrokes.length) this.applyLiveStrokesToCtx(ctx, x0, y0, bucket)
     this.tiles.set(key, tile)
     this.tileBytes += tile.bytes
     return tile
   }
 
-  /** 增量烘焙：一条完整的新笔迹（无旧版 mask）直接叠加到已存在的相交 tile 上 */
-  private bakeShapeIntoTiles(shape: TLShape, zoom: number, dark: boolean) {
-    if (getMasksOf(shape).length) {
-      const b = this.getBounds(shape.id)
-      this.invalidateTilesInBounds(b)
-      return
+  /** 失效某擦痕影响的笔迹瓦片（目标绑定只失效目标笔迹当前位置；旧擦痕退化为擦痕轨迹包围盒） */
+  private invalidateEraseBounds(s: TLShape) {
+    const meta = s.meta as { dshTargets?: unknown } | undefined
+    const targets = Array.isArray(meta?.dshTargets) ? (meta!.dshTargets as string[]) : null
+    let any = false
+    if (targets) {
+      for (const id of targets) {
+        const b = this.editor.getShapePageBounds(id as TLShapeId)
+        if (b) {
+          any = true
+          this.invalidateTilesInBounds({ minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY })
+        }
+      }
+      if (any) return
+      // 目标可能已被删除：退化按旧缓存/轨迹范围失效
     }
-    const bandIdx = this.bandOf.get(shape.id)
-    if (bandIdx == null) return
-    const b = this.getBounds(shape.id)
-    if (!b) return
-    for (const t of this.tiles.values()) {
-      if (t.band !== bandIdx) continue
-      const px0 = t.tx * t.tilePage, py0 = t.ty * t.tilePage
-      if (px0 + t.tilePage < b.minX - TILE_PAD || px0 > b.maxX + TILE_PAD || py0 + t.tilePage < b.minY - TILE_PAD || py0 > b.maxY + TILE_PAD) continue
-      this.drawShapeIntoTile(t, shape, zoom, dark, null)
-    }
+    const eb = boundsOfEraseStrokes(getEraseStrokes(s))
+    this.invalidateTilesInBounds(eb)
   }
 
-  // ---------- store diff handling ----------
+  /* ---------- store diff handling ---------- */
   private handleDiff(entry: { changes?: { added?: Record<string, TLShape>; updated?: Record<string, [TLShape, TLShape]>; removed?: Record<string, TLShape> } }) {
-    const changes = entry?.changes as
-      | { added?: Record<string, TLShape>; updated?: Record<string, [TLShape, TLShape]>; removed?: Record<string, TLShape> }
-      | undefined
+    const changes = entry?.changes
     if (!changes) return
-    const ed = this.editor
-    let structuralClear = false
-    let needBands = false
-    const invalidateBounds: (Bounds | null)[] = []
-    const bakeIds: string[] = []
+    const invalidateBounds: Array<Bounds | null> = []
 
     const handleAdded = (s: TLShape) => {
       if (!s || s.typeName !== 'shape') return
       this.boundsCache.delete(s.id)
+      this.zDirty = true
       if (isEraseShape(s)) {
-        // 自己的局部擦除提交时(手势仍处于 live 状态)瓦片已经打过洞，不需失效
-        if (!this.liveActive) {
-          needBands = true
-          invalidateBounds.push(boundsOfStrokes(getEraseStrokes(s)))
-        }
+        this.invalidateEraseBounds(s)
         return
       }
       if (isCanvasInkSupported(s)) {
-        needBands = true
         const p = s.props as unknown as { isComplete?: boolean }
-        if (p.isComplete === false) return // 正在书写，直接绘制
-        bakeIds.push(s.id)
+        if (p.isComplete === false) return
+        this.addHotVec(String(s.id))
       } else {
-        structuralClear = true
-      }
+        // 新增非笔迹对象会拆分 band（band.key 变化），其 z 顺序也可能改变
+        }
+      // 非笔迹新增由 drawFrame 实时 computeBands 自动换 band 锚点键，瓦片零清理
     }
+
     const handleRemoved = (s: TLShape) => {
       if (!s || s.typeName !== 'shape') return
+      this.removeHotVec(String(s.id))
       const oldB = this.boundsCache.get(s.id)
       this.boundsCache.delete(s.id)
+      this.zDirty = true
       if (isEraseShape(s)) {
-        if (!this.liveActive) {
-          needBands = true
-          invalidateBounds.push(boundsOfStrokes(getEraseStrokes(s)))
-        }
+        this.invalidateEraseBounds(s)
         return
       }
       if (isCanvasInkSupported(s)) {
-        needBands = true
-        if (this.liveActive) return // 擦除手势中整条擦光删除：洞已在瓦片里
-        // 旧边界取删除前缓存；没有缓存则保守清空瓦片
-        invalidateBounds.push(oldB === undefined ? null : oldB)
+          invalidateBounds.push(oldB === undefined ? this.boundsOfRawShape(s) : oldB)
       } else {
-        structuralClear = true
+        // Frame/Group 删除可能改变后代笔迹 parentId → 仅清 boundsCache 并失效其原范围（不清全库）
+        this.boundsCache.clear()
+          if (oldB) invalidateBounds.push(oldB)
       }
     }
+
     const handleUpdated = (from: TLShape, to: TLShape) => {
       if (!to || to.typeName !== 'shape') return
-      const cachedOld: Bounds | null | undefined = this.boundsCache.get(to.id)
-      this.boundsCache.delete(to.id)
+      if (from && from.index !== to.index) this.zDirty = true
       if (isEraseShape(to)) {
-        needBands = true
-        if (!this.liveActive) {
-          invalidateBounds.push(cachedOld === undefined ? null : cachedOld)
-          invalidateBounds.push(boundsOfStrokes(getEraseStrokes(to)))
-        }
+        this.invalidateEraseBounds(to)
         return
       }
-      if (isCanvasInkSupported(to)) {
-        needBands = true
-        const f = from?.props as unknown as { isComplete?: boolean } | undefined
-        const t = to.props as unknown as { isComplete?: boolean } | undefined
+      const nowSupported = isCanvasInkSupported(to)
+      const wasSupported = isCanvasInkSupported(from)
+      if (nowSupported) {
+        // 纯 meta 更新（例如后台补打 dshSeq）不改变像素也不改变 band：直接忽略，避免无谓重建
+        if (wasSupported &&
+          from.props === to.props && from.x === to.x && from.y === to.y &&
+          from.rotation === to.rotation && from.parentId === to.parentId &&
+          from.opacity === to.opacity && from.index === to.index
+        ) return
+
+        const cachedOld: Bounds | null | undefined = this.boundsCache.get(to.id)
+        this.boundsCache.delete(to.id)
+        const f = from.props as unknown as { isComplete?: boolean }
+        const t = to.props as unknown as { isComplete?: boolean }
         const wasComplete = f?.isComplete !== false
         const nowComplete = t?.isComplete !== false
-        if (!wasComplete && nowComplete) {
-          // 刚写完的一笔：增量烘焙
-          bakeIds.push(to.id)
-        } else if (wasComplete && nowComplete) {
-          // 已有形状的属性/几何/位置变化：失效旧+新范围
-          // 旧边界优先取缓存（最后一次绘制时算过）；没有缓存则保守清空全部瓦片
-          invalidateBounds.push(cachedOld === undefined ? null : cachedOld)
+        if (!wasSupported || !wasComplete) {
+          if (wasSupported && !wasComplete && nowComplete) {
+            this.addHotVec(String(to.id))
+          } else {
+            // 从 DOM 回退状态变为瓦片支持态：失效旧/新位置瓦片
+            if (cachedOld) invalidateBounds.push(cachedOld)
+          }
+        return
+        }
+        if (wasComplete && nowComplete && !this.hotSet.has(String(to.id))) {
+          // 已烘焙笔迹的位置/属性/擦除相关更新：只失效旧+新范围瓦片
+          invalidateBounds.push(cachedOld === undefined ? this.boundsOfRawShape(from) : cachedOld)
           const bp = this.editor.getShapePageBounds(to.id)
           if (bp) invalidateBounds.push({ minX: bp.minX, minY: bp.minY, maxX: bp.maxX, maxY: bp.maxY })
         }
-        // incomplete -> incomplete: 只是新增采样点，直接绘制路径更新即可
-      } else {
-        structuralClear = true
+        return
+      }
+
+      // 非 draw 非擦痕形状更新：拖动便签/打字绝不全清瓦片
+      if (!wasSupported) {
+        if (from.x !== to.x || from.y !== to.y || from.rotation !== to.rotation) {
+          // 若移动的是容器（Frame/Group 含子笔迹），只失效其移动前后覆盖范围；普通便签/文字无瓦片像素依赖
+          const hasDrawChildren = this.hasInkDescendant(to.id)
+          this.boundsCache.clear()
+              if (hasDrawChildren) {
+            const nb = this.editor.getShapePageBounds(to.id)
+            if (nb) {
+              const dx = (from.x as number) - (to.x as number)
+              const dy = (from.y as number) - (to.y as number)
+              const ob = { minX: nb.minX + dx, minY: nb.minY + dy, maxX: nb.maxX + dx, maxY: nb.maxY + dy }
+              invalidateBounds.push(unionBounds(ob, { minX: nb.minX, minY: nb.minY, maxX: nb.maxX, maxY: nb.maxY }))
+            }
+          }
+        }
       }
     }
 
@@ -632,40 +750,82 @@ class InkEngine {
       const pair = (changes.updated as Record<string, [TLShape, TLShape]>)[id]
       if (Array.isArray(pair)) handleUpdated(pair[0], pair[1])
     }
-    if (structuralClear) {
-      this.clearTiles()
-      return
-    }
-    // 形状 z 顺序/类型变化时 bands 可能变化；重算 bands 映射
-    const bandsChanged = needBands
-    if (bandsChanged) this.computeBands()
     for (const b of invalidateBounds) {
       if (!b) { this.clearTiles(); break }
       this.invalidateTilesInBounds(b)
     }
-    if (bakeIds.length) {
-      const zoom = this.editor.getZoomLevel()
-      const dark = this.editor.user.getIsDarkMode()
-      for (const id of bakeIds) {
-        const s = this.editor.getShape(id as TLShapeId)
-        if (!s) continue
-        // 只有位于所在 band 最顶端的完整笔迹才可直接叠加；否则失效相交瓦片重建
-        const bi = this.bandOf.get(id)
-        const band = bi != null ? this.bands[bi] : null
-        if (band && band.shapes[band.shapes.length - 1]?.id === id) this.bakeShapeIntoTiles(s, zoom, dark)
-        else {
-          const b = this.getBounds(id)
-          if (b) this.invalidateTilesInBounds(b)
-        }
+  }
+
+  private boundsOfRawShape(s: TLShape): Bounds | null {
+    const p = s.props as unknown as { segments?: Array<{ points?: Array<{ x: number; y: number }> }> }
+    if (!p?.segments) return null
+    const tf = this.editor.getShapePageTransform(s.id)
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (const seg of p.segments) {
+      for (const pt of seg.points || []) {
+        const q = tf ? tf.applyToPoint(pt) : pt
+        if (q.x < minX) minX = q.x
+        if (q.y < minY) minY = q.y
+        if (q.x > maxX) maxX = q.x
+        if (q.y > maxY) maxY = q.y
       }
+    }
+    return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null
+  }
+
+  private hasInkDescendant(id: TLShapeId): boolean {
+    try {
+      for (const childId of this.editor.getSortedChildIdsForParent(id)) {
+        const c = this.editor.getShape(childId)
+        if (!c) continue
+        if (isCanvasInkSupported(c)) return true
+        if (this.hasInkDescendant(childId)) return true
+      }
+    } catch {}
+    return false
+  }
+
+  /* ---------- 热矢量笔段层 ---------- */
+  private addHotVec(id: string) {
+    if (this.hotSet.has(id)) return
+    this.hotSet.add(id)
+    this.hotVecIds.push(id)
+    while (this.hotVecIds.length > this.HOT_VEC_CAP) {
+      const oldId = this.hotVecIds.shift()!
+      this.hotSet.delete(oldId)
+      // 热层笔迹交还瓦片烘焙时必须刷新空间网格，否则新笔迹不在网格里会漏画
+      const b = this.getBounds(oldId)
+      this.invalidateTilesInBounds(b || null)
     }
   }
 
-  // ---------- live erase ----------
+  private removeHotVec(id: string) {
+    if (!this.hotSet.delete(id)) return
+    const i = this.hotVecIds.indexOf(id)
+    if (i >= 0) this.hotVecIds.splice(i, 1)
+  }
+
+  /** 把热层笔迹精确交还瓦片并立即补齐对应瓦片（不全库清瓦片） */
+  private flushHotVecToTilesNow() {
+    if (!this.hotVecIds.length) return
+    const hotIds = this.hotVecIds.slice()
+    this.hotVecIds.length = 0
+    this.hotSet.clear()
+    for (const id of hotIds) {
+      const b = this.getBounds(id)
+      this.invalidateTilesInBounds(b || null)
+    }
+    // 立即同步重画一帧确保瓦片已含全部热笔段（随后实时打洞才能正确打在已完成的墨迹上）
+    this.drawFrame()
+  }
+
+  /* ---------- live erase ---------- */
   liveEraseBegin() {
+    this.flushHotVecToTilesNow()
     this.liveActive = true
     this.liveStrokes = []
     this.liveBounds = null
+    this.schedule()
   }
 
   liveEraseSegment(ax: number, ay: number, bx: number, by: number, wPage: number) {
@@ -688,7 +848,7 @@ class InkEngine {
       this.liveBounds.maxX = Math.max(this.liveBounds.maxX, b.maxX)
       this.liveBounds.maxY = Math.max(this.liveBounds.maxY, b.maxY)
     }
-    // 直接在当前瓦片上打洞（不写 store，不重建瓦片）
+    // 直接在已烘焙瓦片上打洞；热层若本帧有补画矢量，也在 band 矢量层用 liveStrokes 打洞保证实时视觉一致
     for (const t of this.tiles.values()) {
       const px0 = t.tx * t.tilePage, py0 = t.ty * t.tilePage
       if (px0 + t.tilePage < b.minX || px0 > b.maxX || py0 + t.tilePage < b.minY || py0 > b.maxY) continue
@@ -708,28 +868,22 @@ class InkEngine {
       ctx.globalCompositeOperation = 'source-over'
       t.lastUsed = performance.now()
     }
+    this.schedule()
   }
 
-  liveEraseEnd(commit: boolean) {
+  liveEraseEnd(_commit: boolean) {
     if (!this.liveActive) return
     this.liveActive = false
     this.liveStrokes = []
     const bounds = this.liveBounds
     this.liveBounds = null
-    if (!commit) {
-      // 取消：把打洞过的瓦片作废重建
-      this.invalidateTilesInBounds(bounds)
-    }
-    // commit: 打洞保留；调用方随后创建擦除痕形状，瓦片与之一致
+    // 统一作废打洞覆盖到的瓦片并按提交后的正式 store（已更新的 dsh-erase/删除笔迹）重建，
+    // 使 live 预览洞与最终目标绑定遮罩精确对齐（只重建局部瓦片，不清全库）
+    this.invalidateTilesInBounds(bounds)
+    this.schedule()
   }
 
-  // ---------- drawing ----------
-  private rafId = 0
-  private dirty = true
-  private bandCanvases: HTMLCanvasElement[] = []
-  private renderTimes: number[] = []
-  private lastFrameAt = 0
-
+  /* ---------- drawing ---------- */
   schedule() {
     this.dirty = true
     if (!this.rafId) this.rafId = requestAnimationFrame(() => this.tick())
@@ -737,12 +891,18 @@ class InkEngine {
 
   tick() {
     this.rafId = 0
+    if (!isInkCanvasEnabled()) {
+      this.liveActive = false
+      this.liveStrokes = []
+      for (const c of this.bandCanvases) c.style.display = 'none'
+      this.dirty = false
+      return
+    }
     if (!this.dirty) return
     this.dirty = false
     const t0 = performance.now()
     try { this.drawFrame() } catch (err) {
       console.warn('[inkCanvas] draw error', err)
-      // 极端情况下清空缓存，保证下一帧可恢复
       this.clearTiles()
     }
     const ms = performance.now() - t0
@@ -789,19 +949,35 @@ class InkEngine {
     return host
   }
 
-  private syncCanvasSize(c: HTMLCanvasElement, vp: Bounds, zoom: number, dpr: number, zIndex: number) {
-    const pad = 16 / Math.max(0.05, zoom)
-    const x = vp.minX - pad, y = vp.minY - pad, w = vp.maxX - vp.minX + pad * 2, h = vp.maxY - vp.minY + pad * 2
-    const scale = Math.min(3, zoom * dpr)
-    const pw = Math.max(1, Math.min(4096, Math.round(w * scale)))
-    const ph = Math.max(1, Math.min(4096, Math.round(h * scale)))
+  private syncBandTileCanvas(
+    c: HTMLCanvasElement, tx0: number, ty0: number, tilePage: number,
+    txCount: number, tyCount: number, zIndex: number,
+  ) {
+    const pw = txCount * TILE_PX
+    const ph = tyCount * TILE_PX
+    const bwPage = txCount * tilePage
+    const bhPage = tyCount * tilePage
     if (c.width !== pw || c.height !== ph) { c.width = pw; c.height = ph }
-    c.style.left = x + 'px'
-    c.style.top = y + 'px'
-    c.style.width = w + 'px'
-    c.style.height = h + 'px'
-    c.style.zIndex = String(zIndex)
-    return { x, y, scaleX: pw / w, scaleY: ph / h }
+    const sl = (tx0 * tilePage) + 'px', st = (ty0 * tilePage) + 'px', sw = bwPage + 'px', sh = bhPage + 'px', sz = String(zIndex)
+    if (c.style.left !== sl) c.style.left = sl
+    if (c.style.top !== st) c.style.top = st
+    if (c.style.width !== sw) c.style.width = sw
+    if (c.style.height !== sh) c.style.height = sh
+    if (c.style.zIndex !== sz) c.style.zIndex = sz
+  }
+
+  /** 按需查询并缓存形状 DOM 的 z-index（只为 band 边界对象查询，不再每帧扫全页 4000+ DOM 节点） */
+  private lookupShapeZ(host: HTMLElement, id: string): number | undefined {
+    if (this.zCache.has(id)) return this.zCache.get(id)
+    try {
+      const esc = id.replace(/["\\]/g, '\\$&')
+      const el = host.querySelector('[data-shape-id="' + esc + '"]') as HTMLElement | null
+      if (el) {
+        const z = Number.parseFloat(el.style.zIndex)
+        if (Number.isFinite(z)) { this.zCache.set(id, z); return z }
+      }
+    } catch {}
+    return undefined
   }
 
   drawFrame() {
@@ -816,42 +992,90 @@ class InkEngine {
       this.dark = dark
       this.tilePage = TILE_PX / bucket
     }
-    this.eraseStrokes = this.collectEraseStrokes()
+    // 空间网格由 ensureBandGrid 每帧按记录引用序列同步校验，不依赖 handleDiff 的异步时序
+    if (this.zDirty) { this.zCache.clear(); this.zDirty = false }
+    // 每次真正绘制帧同步读取 store 计算当前 bands（与 drawFrame 处于同一 store 时刻，增删笔迹/重排绝不落后一帧）
     const bands = this.computeBands()
     const vpB = ed.getViewportPageBounds()
-    const vp: Bounds = { minX: vpB.minX, minY: vpB.minY, maxX: vpB.maxX, maxY: vpB.maxY }
+    const tilePage = this.tilePage
     const host = this.ensureBands(bands.length)
     if (!host) return
-    // CSS z-index 与 DOM 形状交错：只有存在多个 band 或非 draw 形状时才需要查 DOM
-    const zById = new Map<string, number>()
-    for (const el of host.querySelectorAll('[data-shape-id]')) {
-      const id = el.getAttribute('data-shape-id')
-      if (id && !zById.has(id)) {
-        const z = Number.parseFloat((el as HTMLElement).style.zIndex)
-        if (Number.isFinite(z)) zById.set(id, z)
+
+    // 只为 band 边界（非笔迹）对象按需读取并缓存 z-index
+    let minZ = Infinity, maxZ = -Infinity
+    for (const bg of bands) {
+      for (const anchor of [bg.afterId, bg.beforeId]) {
+        if (!anchor) continue
+        const z = this.lookupShapeZ(host, String(anchor))
+        if (z !== undefined) {
+          if (z < minZ) minZ = z
+          if (z > maxZ) maxZ = z
+        }
       }
     }
-    const allZ = [...zById.values()]
-    const minZ = allZ.length ? Math.min(...allZ) - 1 : 0
-    const maxZ = allZ.length ? Math.max(...allZ) + 1 : 1000
-    const zOf = (id: TLShapeId | null, fallback: number) => (id ? zById.get(id) : undefined) ?? fallback
+    if (Number.isFinite(minZ)) { minZ -= 1; maxZ += 1 } else { minZ = 0; maxZ = 1000 }
+    const zOf = (id: TLShapeId | null, fallback: number) => {
+      if (!id) return fallback
+      const z = this.zCache.get(String(id))
+      return z !== undefined ? z : fallback
+    }
 
     const erasing = new Set<string>(ed.getErasingShapeIds() as string[])
-    const tilePage = this.tilePage
-    const padPage = 8 / Math.max(0.05, zoom)
-    const visB = { minX: vp.minX - padPage, minY: vp.minY - padPage, maxX: vp.maxX + padPage, maxY: vp.maxY + padPage }
-    const tx0 = Math.floor((visB.minX - TILE_PAD) / tilePage)
-    const tx1 = Math.floor((visB.maxX + TILE_PAD) / tilePage)
-    const ty0 = Math.floor((visB.minY - TILE_PAD) / tilePage)
-    const ty1 = Math.floor((visB.maxY + TILE_PAD) / tilePage)
+    const txGrid0 = Math.floor(vpB.minX / tilePage) - 1
+    const tyGrid0 = Math.floor(vpB.minY / tilePage) - 1
+    const txCountGrid = Math.max(1, Math.min(20, (Math.floor(vpB.maxX / tilePage) + 2) - txGrid0))
+    const tyCountGrid = Math.max(1, Math.min(20, (Math.floor(vpB.maxY / tilePage) + 2) - tyGrid0))
+    const txGrid1 = txGrid0 + txCountGrid - 1
+    const tyGrid1 = tyGrid0 + tyCountGrid - 1
+    const padPage = tilePage
+    const visB = { minX: vpB.minX - padPage, minY: vpB.minY - padPage, maxX: vpB.maxX + padPage, maxY: vpB.maxY + padPage }
     this.visibleKeys.clear()
 
     let drawn = 0, culled = 0
     for (let bi = 0; bi < bands.length; bi++) {
       const bg = bands[bi]
       const c = this.bandCanvases[bi]
+
+      // 本 band 本帧由矢量层直绘的笔段集合（未完成 + 热层）；瓦片严格不画它们，二者互补无交集
+      const vectorOnly = new Set<string>()
+      for (const s of bg.shapes) {
+        if (this.isVectorOnlyShape(s, vectorOnly)) vectorOnly.add(s.id)
+      }
+      // 同步校验/重建本 band 的空间网格（仅含本帧要烘焙进瓦片的完整非热笔迹）
+      const grid = this.ensureBandGrid(bg, vectorOnly)
+
+      // 计算该 band 在本帧视口内实际有墨迹的瓦片范围：画布只覆盖这些瓦片，不再每个 band 铺满整屏网格
+      let bMinTx = Infinity, bMinTy = Infinity, bMaxTx = -Infinity, bMaxTy = -Infinity
+      let hasNullBounds = false
+      for (const s of bg.shapes) {
+        const bd = this.getBounds(s.id)
+        if (!bd) { hasNullBounds = true; continue }
+        if (bd.maxX + TILE_PAD < visB.minX || bd.minX - TILE_PAD > visB.maxX || bd.maxY + TILE_PAD < visB.minY || bd.minY - TILE_PAD > visB.maxY) continue
+        const sx0 = Math.max(bd.minX - TILE_PAD, visB.minX)
+        const sy0 = Math.max(bd.minY - TILE_PAD, visB.minY)
+        const sx1 = Math.min(bd.maxX + TILE_PAD, visB.maxX)
+        const sy1 = Math.min(bd.maxY + TILE_PAD, visB.maxY)
+        const txA = Math.max(txGrid0, Math.floor(sx0 / tilePage))
+        const txB = Math.min(txGrid1, Math.floor(sx1 / tilePage))
+        const tyA = Math.max(tyGrid0, Math.floor(sy0 / tilePage))
+        const tyB = Math.min(tyGrid1, Math.floor(sy1 / tilePage))
+        if (txA > txB || tyA > tyB) continue
+        if (txA < bMinTx) bMinTx = txA
+        if (txB > bMaxTx) bMaxTx = txB
+        if (tyA < bMinTy) bMinTy = tyA
+        if (tyB > bMaxTy) bMaxTy = tyB
+      }
+      if (hasNullBounds) {
+        // 极少数无包围盒的形状兜底：退回整屏网格，保证不漏画
+        bMinTx = txGrid0; bMinTy = tyGrid0; bMaxTx = txGrid1; bMaxTy = tyGrid1
+      }
+      if (bMinTx === Infinity || bMinTx > bMaxTx || bMinTy > bMaxTy) {
+        c.style.display = 'none'
+        continue
+      }
+      const bx0 = bMinTx, by0 = bMinTy, bTxCount = bMaxTx - bMinTx + 1, bTyCount = bMaxTy - bMinTy + 1
       const zLo = zOf(bg.afterId, minZ), zHi = zOf(bg.beforeId, maxZ)
-      const geom = this.syncCanvasSize(c, vp, zoom, dpr, (zLo + zHi) / 2)
+      this.syncBandTileCanvas(c, bx0, by0, tilePage, bTxCount, bTyCount, (zLo + zHi) / 2)
       const ctx = c.getContext('2d')
       if (!ctx) continue
       ctx.setTransform(1, 0, 0, 1, 0, 0)
@@ -859,51 +1083,40 @@ class InkEngine {
       ctx.globalCompositeOperation = 'source-over'
       ctx.clearRect(0, 0, c.width, c.height)
 
-      // 1) 瓦片：只把视口内的 768px 瓦片贴上来
-      for (let ty = ty0; ty <= ty1; ty++) {
-        for (let tx = tx0; tx <= tx1; tx++) {
-          const key = this.tileKey(bi, tx, ty, bucket)
+      // 1) 瓦片 1:1 原图像素直贴（无二次插值）；buildTile 会逐张校验缓存内容与本帧应烘焙集合完全一致
+      for (let iy = 0; iy < bTyCount; iy++) {
+        for (let ix = 0; ix < bTxCount; ix++) {
+          const tx = bx0 + ix, ty = by0 + iy
+          const key = this.tileKey(bg.key, tx, ty, bucket)
           this.visibleKeys.add(key)
-          const tile = this.buildTile(bi, tx, ty, bucket, tilePage, zoom, dark)
-          ctx.setTransform(geom.scaleX, 0, 0, geom.scaleY, -geom.x * geom.scaleX, -geom.y * geom.scaleY)
-          ctx.drawImage(tile.canvas, tx * tilePage, ty * tilePage, tilePage, tilePage)
+          const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly)
+          if (tile) ctx.drawImage(tile.canvas, ix * TILE_PX, iy * TILE_PX)
         }
       }
-      // 2) 正在书写的未完成笔迹（不进瓦片）：按页坐标直接叠加在最上面
-      ctx.setTransform(geom.scaleX, 0, 0, geom.scaleY, -geom.x * geom.scaleX, -geom.y * geom.scaleY)
-      for (const s of bg.shapes) {
-        const p = s.props as unknown as { isComplete?: boolean }
-        if (p.isComplete !== false) continue
-        const m = ed.getShapePageTransform(s.id)
-        if (!m) continue
-        const paths = getInkPaths(s, zoom, dark)
-        if (!paths) continue
-        ctx.save()
-        ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f)
-        paintPaths(ctx, paths, typeof paths.alpha === 'number' ? paths.alpha : 1, false)
-        ctx.restore()
-      }
-      // 3) 整笔擦除的灰色提示覆盖在彩色墨迹之上（不透明灰，完全遮住原墨迹轮廓）
-      if (erasing.size) {
-        for (const s of bg.shapes) {
-          if (!erasing.has(s.id)) continue
-          const m = ed.getShapePageTransform(s.id)
-          if (!m) continue
-          const paths = getInkPaths(s, zoom, dark)
-          if (!paths) continue
-          ctx.save()
-          ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f)
-          paintPaths(ctx, paths, 1, true)
-          ctx.restore()
-        }
-        // 非 draw 形状的灰色提示由 tldraw DOM 自己画（erasing 样式）
-      }
-      // 统计
+
+      // 2) 矢量层：只画 vectorOnly 中的笔段（它们在 buildTile 中已全部排除，故既不漏画也不会重复叠墨）
+      ctx.setTransform(bucket, 0, 0, bucket, -bx0 * TILE_PX, -by0 * TILE_PX)
       for (const s of bg.shapes) {
         const bd = this.getBounds(s.id)
-        if (!bd || bd.maxX < visB.minX || bd.minX > visB.maxX || bd.maxY < visB.minY || bd.minY > visB.maxY) culled++
-        else drawn++
+        const outside = bd && (bd.maxX < visB.minX || bd.minX > visB.maxX || bd.maxY < visB.minY || bd.minY > visB.maxY)
+        if (outside) { culled++; continue }
+        drawn++
+        if (!vectorOnly.has(s.id)) continue
+        this.drawShapeVectorOnBand(ctx, s, zoom, dark, erasing.has(s.id))
       }
+
+      // 3) 整笔擦除的灰色提示覆盖在彩色墨迹之上（瓦片已画的笔迹）
+      if (erasing.size) {
+        for (const s of bg.shapes) {
+          if (!erasing.has(s.id) || vectorOnly.has(s.id)) continue
+          this.drawShapeVectorOnBand(ctx, s, zoom, dark, true)
+        }
+      }
+    }
+    // 清理已不存在的 band 网格缓存，避免增删便签后无限增长
+    if (this.bandGrids.size > bands.length * 2 + 8) {
+      const liveKeys = new Set(bands.map((b) => b.key))
+      for (const key of [...this.bandGrids.keys()]) if (!liveKeys.has(key)) this.bandGrids.delete(key)
     }
     stats.bands = bands.length
     stats.drawnShapes = drawn
@@ -915,6 +1128,8 @@ class InkEngine {
     if (this.rafId) cancelAnimationFrame(this.rafId)
     for (const c of this.bandCanvases) c.remove()
     this.bandCanvases.length = 0
+    this.bandGrids.clear()
+    this.zCache.clear()
     this.clearTiles()
   }
 }
@@ -924,7 +1139,6 @@ export function mountInkCanvas(editor: Editor): () => void {
   active = engine
   mounted = true
 
-  // 初次挂载时让 draw 形状重新渲染以隐藏 DOM 版本
   try { window.dispatchEvent(new CustomEvent('dsh-ink-canvas-change', { detail: { enabled: true } })) } catch {}
 
   const unsubStore = editor.store.listen((entry) => {
@@ -935,8 +1149,18 @@ export function mountInkCanvas(editor: Editor): () => void {
   let mutationObs: MutationObserver | null = null
   const host = engine['findHost']()
   if (host && typeof MutationObserver !== 'undefined') {
-    // 只关心 host 的子节点变化（React 重排 DOM 后确保 canvas 仍挂载）
     mutationObs = new MutationObserver((records) => {
+      if (!isInkCanvasEnabled()) return
+      // 若 React 重排 DOM 把我们的 band <canvas> 摘下，在浏览器绘制前的微任务里立即插回并重画
+      let detached = false
+      const curHost = engine['findHost']()
+      for (const c of engine['bandCanvases']) {
+        if (!c.isConnected || !curHost || c.parentNode !== curHost) { detached = true; break }
+      }
+      if (detached) {
+        try { engine.drawFrame() } catch { engine.schedule() }
+        return
+      }
       let relevant = false
       for (const r of records) {
         for (const n of Array.from(r.addedNodes)) if (!(n as HTMLElement).classList?.contains('dsh-ink-canvas')) { relevant = true; break }
@@ -946,19 +1170,23 @@ export function mountInkCanvas(editor: Editor): () => void {
       }
       if (relevant) engine.schedule()
     })
-    mutationObs.observe(host, { childList: true })
+    mutationObs.observe(editor.getContainer(), { childList: true, subtree: true })
   }
-  const onResize = () => engine.schedule()
+  const onResize = () => { engine.clearTiles(); engine.schedule() }
   const onVis = () => { if (!document.hidden) engine.schedule() }
   window.addEventListener('resize', onResize)
   window.addEventListener('dsh-ink-canvas-change', onResize as EventListener)
   document.addEventListener('visibilitychange', onVis)
 
-  ;(globalThis as Record<string, unknown>).__inkCanvasStats = getInkCanvasStats
-  ;(globalThis as Record<string, unknown>).__inkCanvasResetStats = () => { resetStats(); engine['renderTimes'].length = 0 }
-  ;(globalThis as Record<string, unknown>).__inkCanvasSetEnabled = setInkCanvasEnabled
-  ;(globalThis as Record<string, unknown>).__inkCanvasIsEnabled = isInkCanvasEnabled
-  ;(globalThis as Record<string, unknown>).__inkEngine = engine
+  const g = globalThis as Record<string, unknown>
+  g.__inkCanvasStats = getInkCanvasStats
+  g.__inkCanvasResetStats = () => { resetStats(); engine['renderTimes'].length = 0 }
+  g.__inkCanvasSetEnabled = setInkCanvasEnabled
+  g.__inkCanvasIsEnabled = isInkCanvasEnabled
+  g.__clearInkTiles = clearInkTiles
+  g.__setRenderMode = setRenderMode
+  g.__getRenderMode = getRenderMode
+  g.__inkEngine = engine
 
   engine.schedule()
   return () => {
@@ -970,6 +1198,10 @@ export function mountInkCanvas(editor: Editor): () => void {
     document.removeEventListener('visibilitychange', onVis)
     mutationObs?.disconnect()
     engine.dispose()
+    // 卸载时清理调试引用（避免旧 engine/editor 被全局闭包持有无法 GC）
+    for (const k of ['__inkCanvasResetStats', '__inkEngine']) {
+      try { if (g[k]) delete g[k] } catch {}
+    }
     try { window.dispatchEvent(new CustomEvent('dsh-ink-canvas-change', { detail: { enabled: false } })) } catch {}
   }
 }

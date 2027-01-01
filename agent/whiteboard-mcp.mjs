@@ -6,8 +6,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 
-const SERVER_VERSION = '1.2.0'
+const SERVER_VERSION = '1.3.0'
 const APP_NAME = '离线白板'
 const MAX_PROMPT_ITEMS = 80
 const MAX_TEXT_CHARS = 180
@@ -71,14 +73,43 @@ function loadRevisionState() {
 function saveRevisionState(state) {
   try {
     const file = revisionStateFile()
-    const tmp = file + '.tmp'
+    const tmp = file + '.' + process.pid + '.' + Math.random().toString(36).slice(2) + '.tmp'
     fs.writeFileSync(tmp, JSON.stringify(state), 'utf8')
     fs.renameSync(tmp, file)
   } catch {}
 }
 
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {}
+}
+
+// best-effort 文件锁:多个 MCP 进程同时 computeChanges 时串行化 revision 状态读写;
+// 重试最多 3 次(每次 40ms),拿不到锁也继续执行,不阻塞死锁
+function withRevisionLock(fn) {
+  const lock = path.join(agentDir, 'mcp-revision.lock')
+  let fd = null
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      fd = fs.openSync(lock, 'wx')
+      break
+    } catch {
+      if (attempt < 3) sleepSync(40)
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd) } catch {}
+      try { fs.unlinkSync(lock) } catch {}
+    }
+  }
+}
+
 // 返回递增整数 revision 与相对上一次 read 的变更集合(同一份导出重复读不会递增)
-function computeChanges(data) {
+function computeChangesUnlocked(data) {
   const boardId = String(data.board?.id || '')
   const shapeEntries = Array.isArray(data.shapes) ? data.shapes.map((s) => {
     const { order: _order, ...rest } = s || {}
@@ -134,6 +165,10 @@ function computeChanges(data) {
   }
   saveRevisionState(nextState)
   return { revision, changesSinceLastRead, hash, fingerprints, prev }
+}
+
+function computeChanges(data) {
+  return withRevisionLock(() => computeChangesUnlocked(data))
 }
 
 function readCurrent() {
@@ -315,11 +350,12 @@ function readBoardIndex() {
 const TOOLS = [
   {
     name: 'whiteboard_canvas',
-    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；mode:"outline" 只按空间位置（y 行分组、行内 x 排序）生成确定性 Markdown 大纲并返回 {outline, shapeCount, textCount}；include_image:true 同时返回渲染图（视觉模型用）。\n变更感知：顶层 revision 是画布内容指纹（内容与视口变化才变）；_mcp.revision 是相对上次 read 递增的整数版本；_mcp.changesSinceLastRead 给出 {previousRevision, deletedShapeIds, changedShapeIds, addedShapeIds, unchanged?} —— 即用户在上次读之后删了/改了/新增了哪些形状（首次读标记 bootstrap:true）。同一份导出重复读不会递增 revision。\n当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销；需先在白板面板底部开启「AI 协作」开关，默认关闭）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "stroke": 任意自由笔迹/矢量绘制 {points: [[x,y]|[x,y,pressure]|{x,y,p?}], color?, size?("s"|"m"|"l"|"xl"), strokeScale?(默认1.5)} —— points 为页面坐标，含压力时开启真实压感变粗细；适合高质量手绘/插画/曲线\n- "update": 修改已有形状 {id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?}；不改变归属标记，不删除\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 字体骨架化 + 粗细压感 → 多条 freehand draw 笔迹（不是图片）\n- "art_text": 艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（一般用 brush_text 更自然）\n- "delete": 删除形状 {ids:[...]}\n- "clear_agent": 删除所有之前由 AI 写入的形状（所有 meta.dshAgent 形状，用户自己的笔迹/形状不受影响；谨慎使用）\n坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头、画图或整理版式时调用。\n另见 MCP prompts（whiteboard_review / whiteboard_organize / whiteboard_outline / whiteboard_continue）与 resources（whiteboard://current/summary 等），可在 DSH 中作为工作流模板与只读上下文使用。',
+    description: '读取或写入用户在「离线白板」桌面软件里的当前画布（一个工具搞定）。\n\n【读】action 省略/"read"：返回结构化 JSON（白板名、视口、所有形状/便签/文本/图形/图片/箭头的页面坐标包围盒、文字内容、颜色、箭头连线绑定、手绘笔迹简化路径、区域聚类、选中 id）以及可选的画布渲染图（PNG）。mode:"summary" 只取文字摘要；mode:"outline" 只按空间位置（y 行分组、行内 x 排序）生成确定性 Markdown 大纲并返回 {outline, shapeCount, textCount}；include_image:true 同时返回渲染图（视觉模型用）。\n变更感知：顶层 revision 是画布内容指纹（内容与视口变化才变）；_mcp.revision 是相对上次 read 递增的整数版本；_mcp.changesSinceLastRead 给出 {previousRevision, deletedShapeIds, changedShapeIds, addedShapeIds, unchanged?} —— 即用户在上次读之后删了/改了/新增了哪些形状（首次读标记 bootstrap:true）。同一份导出重复读不会递增 revision。\n当用户提到“看我的白板/画布/我画的图/我做的草图/这个界面长什么样”，或要基于白板内容分析、总结、复述时调用。\n\n【写】action:"write" + items 数组，把内容写到用户当前画布（与用户共用同一块画布，用户可随时继续画/编辑/删除，AI 写入可一步 Ctrl+Z 撤销；需先在「左上角三横杠 → 白板与备份…」面板底部开启「AI 协作」开关，默认关闭）。支持的操作 op：\n- "note": 便签 {text, x, y, color? , size?"s"|"m"|"l"|"xl"}\n- "text": 文字 {text, x, y, color?, size?}\n- "shape": 图形 {shape:"rectangle"|"ellipse"|"triangle"|"diamond"|"cloud"|"star"|..., x, y, w, h, text?(标签), color?, fill?:"none"|"semi"|"solid", size?}\n- "arrow": 箭头 {x1,y1,x2,y2, text?(标签), color?} 或 {from:[x,y], to:[x,y]}\n- "stroke": 任意自由笔迹/矢量绘制 {points: [[x,y]|[x,y,pressure]|{x,y,p?}], color?, size?("s"|"m"|"l"|"xl"), strokeScale?(默认1.5)} —— points 为页面坐标，含压力时开启真实压感变粗细；适合高质量手绘/插画/曲线\n- "update": 修改已有形状 {id, x?, y?, text?, color?, size?, w?, h?, fill?, dash?, rotation?, opacity?, allowUserShapes?}；默认只允许修改 AI 自建（meta.dshAgent）的形状，锁定形状一律拒绝；确需修改用户形状时必须先征得用户明确同意并在该项传 allowUserShapes:true；不改变归属标记，不删除\n- "brush_text": 用真实画笔手写书法/文字 {text, x, y, fontSize?(默认260), fontFamily?(默认华文行楷), color?(默认black), size?(默认xl), strokeScale?(默认1.5)} —— 字体骨架化 + 粗细压感 → 多条 freehand draw 笔迹（不是图片）\n- "art_text": 艺术字图片 {text, x, y, fontSize?, fontFamily?, color?} 渲染为透明 PNG 图像插入（一般用 brush_text 更自然）\n- "delete": 删除形状 {ids:[...], allowUserShapes?}；默认只允许删除 AI 自建（meta.dshAgent）的形状，锁定形状一律拒绝；确需删除用户形状时必须先征得用户明确同意并在该项传 allowUserShapes:true\n- "clear_agent": 删除所有之前由 AI 写入的形状（所有 meta.dshAgent 形状，用户自己的笔迹/形状不受影响；谨慎使用）\n写入会绑定入队时的当前白板 id（或显式 boardId），执行时若用户已切到别的白板会拒绝执行并返回 BOARD_MISMATCH。坐标用页面坐标（x 向右、y 向下，单位像素）。用户正在落笔时，写入会等到落笔间隙自动执行，不会打断笔画。想让 AI 给用户的草图加标注、便签、说明、箭头、画图或整理版式时调用。\n【AI 实时共画 action:"live_draw"】开启「AI 协作」后，用 strokes:[{points:[[x,y]...],color?,size?}] 通过本机 127.0.0.1 实时通道流式写出笔迹——用户正在画画时 AI 也能同时落笔，互不等待；AI 实时笔迹不进用户 Ctrl+Z，clear_first:true 只清 AI 实时笔迹。\n【实时一起用画板 action:"companion_start"】当用户说「跟我一起用这个画板」「我们边写边聊」时：①调 companion_start 启动（会提示用户开「AI 协作」则转告用户开一下即可）；②循环调 companion_next 长轮询拿用户手写内容（返回的 text 已帮你识别好，直接据此想回答，不需要你有视觉模型）；③调 companion_reply 传 text 把回答逐字写到画布上（不用传坐标，会自动选在用户附近可见处；回答播放期间可立刻继续调 companion_next 听下一轮，用户一落笔会自动打断你上轮打字）；④用户说「停」或不用了时调 companion_stop 收掉光标和后台桥。全程用这一个工具即可。\n另见 MCP prompts（whiteboard_review / whiteboard_organize / whiteboard_outline / whiteboard_continue）与 resources（whiteboard://current/summary 等），可在 DSH 中作为工作流模板与只读上下文使用。',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['read', 'write'], description: 'read(默认):读取画布; write:向画布写入(items 必填)。' },
+        action: { type: 'string', enum: ['read', 'write', 'live_draw', 'companion_start', 'companion_next', 'companion_reply', 'companion_stop', 'companion_status'], description: 'read(默认):读取画布; write:队列写入; live_draw:实时流式共画; companion_start/next/reply/stop/status:实时白板手写对话（用户在白板上写字，你直接回，带 AI 光标，用户自己的 Agent 无需视觉模型也能用）。' },
+        boardId: { type: 'string', description: '可选（write）：指定目标白板 id。默认取软件当前活跃白板 id；若指定且与当前活跃白板不同，写入会被拒绝（请先切换到目标白板）' },
         mode: { type: 'string', enum: ['full', 'summary', 'outline'], description: 'full(默认):完整结构与笔迹; summary:仅白板名/文字清单/区域聚类/视口/选中; outline:确定性 Markdown 大纲，返回 {outline, shapeCount, textCount}。' },
         include_ink: { type: 'boolean', description: 'full 模式下是否包含笔迹简化路径(默认 true)；设 false 可减少输出体积。' },
         include_connections: { type: 'boolean', description: 'full 模式下是否包含箭头连线绑定关系(默认 true)。' },
@@ -351,10 +387,32 @@ const TOOLS = [
               from: { type: 'array', items: { type: 'number' } },
               to: { type: 'array', items: { type: 'number' } },
               ids: { type: 'array', items: { type: 'string' } },
+              allowUserShapes: { type: 'boolean', description: '仅 update/delete 用：默认只允许修改/删除 AI 自己创建（meta.dshAgent）的形状；确需改动用户形状时必须先征得用户同意并传 true' },
             },
           },
         },
-        timeout_ms: { type: 'number', description: 'action:"write" 时等待软件执行的最长时间，默认 15000ms（2s~60s）。' },
+        timeout_ms: { type: 'number', description: 'write 时等待软件执行的最长时间(默认 15000ms)；companion_next 时长轮询等待毫秒(默认 25000ms，上限 55000ms，安全兼容 MCP 客户端 60s 默认超时)。' },
+        strokes: {
+          type: 'array',
+          description: '仅 action:"live_draw"：实时书写的笔画数组（每条含 points 页面坐标数组，元素 [x,y] 或 [x,y,压感0~1]，可选 color/size/scale）',
+          items: {
+            type: 'object',
+            properties: {
+              points: { type: 'array' },
+              color: { type: 'string' },
+              size: { type: 'string' },
+              scale: { type: 'number' },
+            },
+            required: ['points'],
+          },
+        },
+        pace_ms: { type: 'number', description: '仅 live_draw：每笔书写的目标时长毫秒（默认按点数自动，范围 200~20000）' },
+        step_ms: { type: 'number', description: '仅 live_draw：点组推送间隔毫秒（默认 28，范围 8~150）' },
+        stroke_gap_ms: { type: 'number', description: '仅 live_draw：顺序书写时两笔之间的间隔毫秒（默认 100）' },
+        parallel: { type: 'boolean', description: '仅 live_draw：true 时多笔同时并发落笔，默认 false 一笔接一笔像手写' },
+        clear_first: { type: 'boolean', description: '仅 live_draw：开始前先清除之前由 live_draw 画的 AI 笔迹（绝不动用户笔迹）' },
+        text: { type: 'string', description: '仅 action:"companion_reply"：要写到白板上的回答文本（会逐字实时打出，光标跟随）' },
+        quiet_ms: { type: 'number', description: '仅 companion_next：用户停笔多久算写完一轮（默认 1400ms，范围 350~3000）' },
       },
       additionalProperties: false,
     },
@@ -390,7 +448,7 @@ const PROMPTS = [
     steps: [
       '1. 先调用 mcp__whiteboard__whiteboard_canvas：{ "action": "read", "mode": "summary" }（必要时 { "action": "read", "include_image": true, "include_ink": false }），核对 _mcp.revision 与 _mcp.changesSinceLastRead。',
       '2. 把便签/文字按主题聚类，给出每组标题、组内形状 id 与文字、组间关系，以及建议的新布局（页面坐标）；遵守「先读后写、只新增/update、不删用户内容」。',
-      '3. 用户同意写回后，一次 action:"write" 批次新增 shape(rectangle, fill:"none") 分组框与 text 组标题，必要时用 update 移动/改色；不 delete、不 clear_agent；写完说明改了什么与 Ctrl+Z 撤销。',
+      '3. 用户同意写回后，一次 action:"write" 批次新增 shape(rectangle, fill:"none") 分组框与 text 组标题，必要时用 update 移动/改色；不 delete、不 clear_agent；写完说明改了什么与 Ctrl+Z 撤销。update/delete 默认只能操作 AI 自建（meta.dshAgent）形状；如确需改用户形状必须先征得用户明确同意并在该项传 allowUserShapes:true。',
       '4. 全部数据在本机，不联网、不上传。',
     ],
     goal: '把便签/文字聚类，给出分组标题、关系和建议的新布局。',
@@ -443,6 +501,7 @@ function getPrompt(name, args = {}) {
     `目标：${spec.goal}`,
     focusLine.trimEnd(),
     '执行步骤（保持精简、一次批次写回、可撤销、不删除用户内容）：',
+    '权限提醒：update/delete 默认只能操作 AI 自建（meta.dshAgent）形状；如确需改用户形状必须先征得用户明确同意并在该项传 allowUserShapes:true。',
     ...spec.steps,
     '',
     contextNote,
@@ -596,8 +655,373 @@ function textResult(text, isError = false) {
   return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) }
 }
 
+const MAX_WRITE_ITEM_TEXT = 10000
+// MCP 侧入队前输入尺寸校验:超限直接返回错误,不发请求
+function validateWriteItems(items) {
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i]
+    if (!it || typeof it !== 'object' || Array.isArray(it)) return `参数错误：items[${i}] 不是对象`
+    if (typeof it.text === 'string' && it.text.length > MAX_WRITE_ITEM_TEXT) {
+      return `参数错误：items[${i}] text 过长（最多 ${MAX_WRITE_ITEM_TEXT} 字符）`
+    }
+    if (typeof it.label === 'string' && it.label.length > MAX_WRITE_ITEM_TEXT) {
+      return `参数错误：items[${i}] label 过长（最多 ${MAX_WRITE_ITEM_TEXT} 字符）`
+    }
+    if (typeof it.fontFamily === 'string' && it.fontFamily.length > 120) {
+      return `参数错误：items[${i}] fontFamily 过长（最多 120 字符）`
+    }
+    for (const k of ['w', 'h']) {
+      const raw = it[k]
+      if (raw === undefined || raw === null || raw === '') continue
+      const v = Number(raw)
+      if (!Number.isFinite(v) || v < 1 || v > 20000) return `参数错误：items[${i}] ${k} 超出范围（1~20000）`
+    }
+    if (it.fontSize !== undefined && it.fontSize !== null && it.fontSize !== '') {
+      const v = Number(it.fontSize)
+      if (!Number.isFinite(v) || v < 12 || v > 600) return `参数错误：items[${i}] fontSize 超出范围（12~600）`
+    }
+    if (Array.isArray(it.ids) && it.ids.length > 200) return `参数错误：items[${i}] ids 过多（最多 200 个）`
+    if (Array.isArray(it.points) && it.points.length > 5000) return `参数错误：items[${i}] points 过多（最多 5000）`
+  }
+  return null
+}
+
+// ---------- AI 实时流式共画（loopback HTTP 直达渲染层） ----------
+function readAiLiveEndpoint() {
+  try {
+    const f = path.join(agentDir, 'ai-live-endpoint.json')
+    const o = JSON.parse(fs.readFileSync(f, 'utf8'))
+    if (o && Number.isInteger(o.port) && o.port > 0 && typeof o.token === 'string' && o.token.length >= 16) return o
+  } catch {}
+  return null
+}
+
+async function aiLiveRequest(ep, isPing, bodyObj) {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 6000)
+  try {
+    const res = await fetch(`http://127.0.0.1:${ep.port}/ai-live${isPing ? '/ping' : ''}`, {
+      method: isPing ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json', 'x-dsh-ai-token': ep.token },
+      ...(bodyObj ? { body: JSON.stringify(bodyObj) } : {}),
+      signal: ctrl.signal,
+    })
+    const j = await res.json().catch(() => null)
+    return { status: res.status, body: j }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function normalizeLivePoint(pt) {
+  if (Array.isArray(pt)) {
+    const x = Number(pt[0]), y = Number(pt[1])
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    const p = pt.length > 2 && Number.isFinite(Number(pt[2])) ? Math.max(0.05, Math.min(1, Number(pt[2]))) : undefined
+    return p !== undefined ? [x, y, p] : [x, y]
+  }
+  if (pt && typeof pt === 'object') {
+    const x = Number(pt.x), y = Number(pt.y)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    const rawP = pt.p ?? pt.z
+    return Number.isFinite(Number(rawP)) ? [x, y, Math.max(0.05, Math.min(1, Number(rawP)))] : [x, y]
+  }
+  return null
+}
+
+async function callLiveDraw(args) {
+  const ep = readAiLiveEndpoint()
+  if (!ep) {
+    return textResult('AI 实时共画通道未开启（未找到本机实时端口文件）：请先打开「离线白板」，在左上角三横杠 →「白板与备份…」面板底部把「AI 协作」切到「开」，然后再试。AI 协作关闭时本通道不开放。', true)
+  }
+  try {
+    const ping = await aiLiveRequest(ep, true)
+    if (!ping || ping.status !== 200 || !ping.body?.ok) {
+      return textResult('AI 实时共画端口未响应（软件可能已退出或刚关闭 AI 协作），请确认软件正在运行且「AI 协作」为「开」后重试。', true)
+    }
+  } catch {
+    return textResult('AI 实时共画通道连接失败，请确认软件正在运行且「AI 协作」为「开」。', true)
+  }
+
+  if (!Array.isArray(args.strokes) || args.strokes.length === 0) {
+    return textResult('action:"live_draw" 需要非空 strokes 数组（每项 { points: [[x,y] 或 [x,y,p], ...], color?, size?, scale? }）。', true)
+  }
+  if (args.strokes.length > 40) return textResult('单次 live_draw 最多 40 笔（避免一次调用过长），请分批调用。', true)
+
+  const strokes = []
+  for (let i = 0; i < args.strokes.length; i++) {
+    const s = args.strokes[i]
+    if (!s || !Array.isArray(s.points) || s.points.length < 2) {
+      return textResult(`strokes[${i}] 需要至少 2 个点的 points 数组`, true)
+    }
+    if (s.points.length > 5000) return textResult(`strokes[${i}] 点数过多（最多 5000）`, true)
+    const pts = []
+    for (const p of s.points) {
+      const np = normalizeLivePoint(p)
+      if (!np) return textResult(`strokes[${i}].points 含非法坐标点（需有限数字）`, true)
+      pts.push(np)
+    }
+    strokes.push({
+      points: pts,
+      ...(s.color ? { color: String(s.color).slice(0, 24) } : {}),
+      ...(s.size ? { size: String(s.size).slice(0, 8) } : {}),
+      ...(s.scale != null ? { scale: Math.max(0.25, Math.min(6, Number(s.scale) || 1)) } : {}),
+    })
+  }
+
+  const basePaceMs = Number(args.pace_ms)
+  const baseStepMs = Number(args.step_ms)
+  const stepMs = Number.isFinite(baseStepMs) ? Math.max(8, Math.min(150, baseStepMs)) : 28
+  const gapMs = Number.isFinite(Number(args.stroke_gap_ms)) ? Math.max(0, Math.min(3000, Number(args.stroke_gap_ms))) : 100
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+  try {
+    if (args.clear_first === true) {
+      await aiLiveRequest(ep, false, { events: [{ type: 'clear_ai_live' }] })
+      await sleep(80)
+    }
+
+    let totalPoints = 0
+    const runStroke = async (st, idx) => {
+      const strokeId = `mcp-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`
+      const n = st.points.length
+      const defaultPace = Math.max(250, Math.min(6000, n * 15))
+      const paceMs = Number.isFinite(basePaceMs) ? Math.max(200, Math.min(20000, basePaceMs)) : defaultPace
+      const batches = Math.max(1, Math.min(200, Math.round(paceMs / stepMs)))
+      const perBatch = Math.max(1, Math.ceil((n - 1) / batches))
+      const delayPerBatch = (n - 1) / perBatch >= 1 ? paceMs / Math.ceil((n - 1) / perBatch) : paceMs
+
+      const first = await aiLiveRequest(ep, false, {
+        events: [{ type: 'begin', strokeId, pts: [st.points[0]], color: st.color, size: st.size, scale: st.scale }],
+      })
+      if (first.status !== 200 || !first.body?.ok) throw new Error('实时通道拒绝了开始事件（可能 AI 协作刚被关闭）')
+
+      for (let start = 1; start < n; start += perBatch) {
+        const chunk = st.points.slice(start, start + perBatch)
+        await aiLiveRequest(ep, false, { events: [{ type: 'points', strokeId, pts: chunk }] })
+        if (start + perBatch < n) await sleep(delayPerBatch)
+      }
+      await aiLiveRequest(ep, false, { events: [{ type: 'end', strokeId }] })
+      totalPoints += n
+    }
+
+    if (args.parallel === true) {
+      await Promise.all(strokes.map((st, idx) => runStroke(st, idx)))
+    } else {
+      for (let i = 0; i < strokes.length; i++) {
+        await runStroke(strokes[i], i)
+        if (i < strokes.length - 1 && gapMs > 0) await sleep(gapMs)
+      }
+    }
+
+    return textResult(JSON.stringify({
+      ok: true,
+      action: 'live_draw',
+      strokesDrawn: strokes.length,
+      totalPoints,
+      note: '已通过本机实时通道与用户并发落笔完成（AI 笔迹不进入用户 Ctrl+Z，带 meta.dshAgent 标记；clear_first:true 可只清除 AI 实时笔迹不动用户笔迹）。',
+    }, null, 2))
+  } catch (err) {
+    return textResult('实时共画过程中断：' + String(err?.message || err) + '（已写入的笔迹已保留在画布上，可重试剩余部分）。', true)
+  }
+}
+
+// ---------- 实时白板手写对话（companion_*）：把桥守护进程封装成标准 MCP 动作，任何 Agent 开箱即用 ----------
+const MCP_SELF_DIR = path.dirname(fileURLToPath(import.meta.url))
+
+function findCompanionDaemonScript() {
+  const candidates = [
+    process.env.WB_COMPANION_SCRIPT || '',
+    path.join(MCP_SELF_DIR, '..', 'scripts', 'ai-companion-daemon.mjs'),
+    path.join(MCP_SELF_DIR, '..', '..', '..', 'scripts', 'ai-companion-daemon.mjs'),
+  ].filter(Boolean)
+  for (const p of candidates) { if (fs.existsSync(p)) return path.resolve(p) }
+  return ''
+}
+
+async function bridgeHttp(method, endpoint, bodyObj, timeoutMs = 10000) {
+  const infoFile = path.join(agentDir, 'ai-companion-bridge.json')
+  let info = null
+  try { info = JSON.parse(fs.readFileSync(infoFile, 'utf8')) } catch {}
+  if (!info || !info.port || !info.token) throw new Error('bridge-not-running')
+  const sep = endpoint.includes('?') ? '&' : '?'
+  const res = await fetch(`http://127.0.0.1:${info.port}${endpoint}${sep}t=${encodeURIComponent(info.token)}`, {
+    method,
+    headers: bodyObj !== undefined ? { 'content-type': 'application/json' } : undefined,
+    body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  const j = await res.json().catch(() => ({}))
+  return { status: res.status, body: j }
+}
+
+function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)) }
+
+async function getHealthyBridgeForThisInstance() {
+  try {
+    const { body } = await bridgeHttp('GET', '/health', undefined, 1800)
+    if (!body || !body.ok) return null
+    const expectedEp = path.resolve(agentDir, 'ai-live-endpoint.json')
+    if (body.appEndpointFile && path.resolve(String(body.appEndpointFile)) !== expectedEp) return null
+    if (!body.appEndpointFile) return null // 旧版本桥不支持自检归属，重启为新版本
+    return body
+  } catch { return null }
+}
+
+async function callCompanion(args) {
+  const action = String(args.action || '')
+  const infoFile = path.join(agentDir, 'ai-companion-bridge.json')
+  const epFile = path.join(agentDir, 'ai-live-endpoint.json')
+
+  const doRegister = async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { body } = await bridgeHttp('POST', '/register', {}, 8000)
+        if (body && body.ok) return true
+      } catch {}
+      if (attempt === 0) await sleepMs(600)
+    }
+    return false
+  }
+
+  const startBridge = async () => {
+    const ep = readAiLiveEndpoint()
+    if (!ep) {
+      return { errorJson: { ok: false, needUserToggle: true, message: '实时一起用画板需要「AI 协作」开启：请告诉用户在白板左上角三横杠 →「白板与备份…」底部把「AI 协作」切到「开」，切好后你再调用一次 companion_start 就行。' } }
+    }
+    try { await aiLiveRequest(ep, true) } catch {
+      return { errorJson: { ok: false, needUserToggle: true, message: '离线白板实时端口暂时没响应（软件可能刚退出或刚关了「AI 协作」）。请确认软件正在运行且「AI 协作」为「开」，然后重试 companion_start。' } }
+    }
+
+    let health = await getHealthyBridgeForThisInstance()
+    if (health) {
+      if (await doRegister()) return { health }
+      // 复用桥 register 失败时停掉旧桥走全新拉起
+      try { await bridgeHttp('POST', '/stop', {}, 1500) } catch {}
+      await sleepMs(300)
+    }
+
+    // 有残留旧桥信息文件时先温和通知其停止，避免两个守护进程抢同一块画布
+    if (fs.existsSync(infoFile)) {
+      try { await bridgeHttp('POST', '/stop', {}, 1500) } catch {}
+      await sleepMs(300)
+    }
+
+    const script = findCompanionDaemonScript()
+    if (!script) return { errorJson: { ok: false, message: '未找到实时桥组件 scripts/ai-companion-daemon.mjs（软件安装不完整或版本过旧）' } }
+    const child = spawn(process.execPath, [script, '--app-endpoint', epFile, '--info-file', infoFile], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      cwd: path.dirname(script),
+    })
+    child.unref()
+
+    const t0 = Date.now()
+    health = null
+    while (Date.now() - t0 < 15000) {
+      await sleepMs(250)
+      health = await getHealthyBridgeForThisInstance()
+      if (health) break
+    }
+    if (!health) return { errorJson: { ok: false, message: '实时桥守护进程启动超时，请确认「AI 协作」仍为开启状态后重试。' } }
+    if (!(await doRegister())) {
+      return { errorJson: { ok: false, registerFailed: true, message: '桥已启动，但 AI 光标/实时通道注册未成功（白板实时端口可能瞬断），请重试一次 companion_start。' } }
+    }
+    return { health }
+  }
+
+  if (action === 'companion_start') {
+    const r = await startBridge()
+    if (r.errorJson) return textResult(JSON.stringify(r.errorJson))
+    const h = r.health || {}
+    return textResult(JSON.stringify({
+      ok: true,
+      active: true,
+      perception: {
+        fastLocalVision: !!h.visionConfigured,
+        localOcr: !!h.ocrReady,
+        note: '文字识别在桥内自动完成（有可用视觉接口走亚秒级视觉识别，否则走本地 OCR + 直接文本框读取）；你的 Agent 本身不需要有视觉模型。',
+      },
+      workflow: '按以下循环与用户实时聊天：1) 调 whiteboard_canvas({ action: "companion_next", timeout_ms: 25000 }) 拿用户刚写的话（返回的 text 就是识别好的内容）；若返回 timeout:true 立即再次调用 companion_next 继续听（25s 一轮兼容 MCP 客户端 60s 默认超时，两次调用之间不要做耗时思考或长任务，也不要把 timeout_ms 调到 55000 以上）；2) 根据 text 现场组织 2~4 句自然简短的中文回答，调 whiteboard_canvas({ action: "companion_reply", text: "你的回答" })（无需坐标，自动放到用户附近的可见位置；也可选传 strokes 画简单示意/圈选）；3) companion_reply 返回后【立即】再次调 companion_next 等下一轮（回答还在逐字打的同时你就可以开始等用户了；用户一落笔会自动打断你上轮打字）。用户说「停」或不想玩了就调 action:"companion_stop"。注意同一时间只保留一个 companion_next，不要并发开多个。',
+    }))
+  }
+
+  if (action === 'companion_status') {
+    const h = await getHealthyBridgeForThisInstance()
+    return textResult(JSON.stringify({ ok: true, active: !!h, bridge: h ? { turnSeq: h.turnSeq, pendingCount: h.pendingCount, replyPhase: h.replyPhase, visionConfigured: h.visionConfigured } : null }))
+  }
+
+  if (action === 'companion_stop') {
+    try {
+      await bridgeHttp('POST', '/stop', {}, 4000)
+      await sleepMs(300)
+    } catch {}
+    try { if (fs.existsSync(infoFile)) fs.unlinkSync(infoFile) } catch {}
+    // 双保险：直接给渲染层发关闭光标指令（即使桥已退出但光标残留时也能立刻清掉）
+    try {
+      const ep = readAiLiveEndpoint()
+      if (ep) await aiLiveRequest(ep, false, { events: [{ type: 'companion_config', active: false }] })
+    } catch {}
+    return textResult(JSON.stringify({ ok: true, stopped: true, message: '已结束实时白板对话，AI 光标已隐藏，后台桥与临时文件已清理。' }))
+  }
+
+  if (action === 'companion_next') {
+    const timeoutMs = Math.max(1000, Math.min(55000, Number(args.timeout_ms) || 25000))
+    const quietMs = Math.max(350, Math.min(3000, Number(args.quiet_ms) || 1400))
+    let h = await getHealthyBridgeForThisInstance()
+    if (!h) {
+      const sr = await startBridge()
+      if (sr.errorJson) return textResult(JSON.stringify(sr.errorJson))
+    }
+    try {
+      const { status, body: j } = await bridgeHttp('GET', `/next-turn?timeoutMs=${timeoutMs}&quietMs=${quietMs}`, undefined, timeoutMs + 8000)
+      if (!j || !j.ok) return textResult(JSON.stringify({ ok: false, status, error: j?.error || 'next-turn failed', message: j?.message || '' }))
+      const text = String(j.text || '').trim()
+      const payload = {
+        ok: true,
+        timeout: !!j.timeout,
+        turnSeq: j.turnSeq || 0,
+        text,
+        kind: text.startsWith('[画：') ? 'drawing' : 'text',
+        bounds: j.bounds || null,
+        viewportBounds: j.viewportBounds || null,
+        ...(text ? {} : { imagePaths: Array.isArray(j.imagePaths) ? j.imagePaths : [] }),
+      }
+      return textResult(JSON.stringify(payload))
+    } catch (e) {
+      return textResult(JSON.stringify({ ok: false, timeout: false, error: String(e?.message || e).slice(0, 200), hint: '如桥异常退出，可直接再次调用 companion_next 或 companion_start 自动拉起。' }))
+    }
+  }
+
+  if (action === 'companion_reply') {
+    const text = typeof args.text === 'string' ? args.text : ''
+    const strokes = Array.isArray(args.strokes) ? args.strokes : []
+    if (!text.trim() && !strokes.length) return textResult(JSON.stringify({ ok: false, message: 'companion_reply 需要非空 text 或 strokes 数组' }))
+    const h = await getHealthyBridgeForThisInstance()
+    if (!h) return textResult(JSON.stringify({ ok: false, notActive: true, message: '实时对话尚未启动，请先调 action:"companion_start"。' }))
+    const body = {
+      ...(text.trim() ? { text } : {}),
+      ...(strokes.length ? { strokes: strokes.slice(0, 20).map((s) => ({ pts: s.points || s.pts || [], ...(s.color ? { color: s.color } : {}), ...(s.size ? { size: s.size } : {}), ...(s.stepDelay ? { stepDelay: s.stepDelay } : {}) })) } : {}),
+      ...(args.x !== undefined ? { x: Number(args.x) } : {}),
+      ...(args.y !== undefined ? { y: Number(args.y) } : {}),
+      ...(args.color ? { color: String(args.color) } : {}),
+    }
+    try {
+      const { body: j } = await bridgeHttp('POST', '/reply', body, 15000)
+      return textResult(JSON.stringify({ ok: !!j.ok, reqId: j.reqId || null, phase: j.phase || 'writing' }))
+    } catch (e) {
+      return textResult(JSON.stringify({ ok: false, error: String(e?.message || e).slice(0, 160) }))
+    }
+  }
+
+  return textResult(JSON.stringify({ ok: false, message: '未知 companion 动作: ' + action }))
+}
+
 async function callTool(name, args = {}) {
   if (name !== 'whiteboard_canvas') return textResult(`未知工具: ${name}`, true)
+  if (args.action === 'live_draw') return await callLiveDraw(args)
+  if (String(args.action || '').startsWith('companion_')) return await callCompanion(args)
   if (args.action === 'write') {
     if (!Array.isArray(args.items) || args.items.length === 0) {
       return textResult('action:"write" 需要非空 items 数组（操作列表，每项含 op 等字段）', true)
@@ -610,18 +1034,39 @@ async function callTool(name, args = {}) {
       hbAge = Date.now() - new Date(hb.at).getTime()
     } catch {}
     if (!(hbAge < 15000)) {
-      return textResult(`无法写入：离线白板软件未运行，或「AI 协作」开关未开启（心跳年龄 ${Number.isFinite(hbAge) ? Math.round(hbAge / 1000) + 's' : '无'}）。请先打开「离线白板」软件，在「▦ 我的白板」面板底部把「AI 协作」切到「开」后重试。`, true)
+      return textResult(`无法写入：离线白板软件未运行，或「AI 协作」开关未开启（心跳年龄 ${Number.isFinite(hbAge) ? Math.round(hbAge / 1000) + 's' : '无'}）。请先打开「离线白板」软件，在「左上角三横杠 → 白板与备份…」面板底部把「AI 协作」切到「开」后重试。`, true)
+    }
+    const validationError = validateWriteItems(args.items)
+    if (validationError) return textResult(validationError, true)
+    // 绑定目标白板:显式 boardId 优先,否则取软件当前活跃白板 id(未导出过 current.json 时为空)
+    const curForBoard = readCurrent()
+    const activeBoardId = curForBoard.ok ? String(curForBoard.data?.board?.id || '') : ''
+    let targetBoardId = activeBoardId
+    if (args.boardId !== undefined && args.boardId !== null && args.boardId !== '') {
+      if (typeof args.boardId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(args.boardId)) {
+        return textResult('参数错误：boardId 不合法（只允许字母、数字、_、-，长度 1~64）', true)
+      }
+      targetBoardId = args.boardId
+    }
+    if (!targetBoardId) {
+      return textResult('无法确定目标白板：请先打开软件开启 AI 协作等待导出后再写，或显式指定 boardId', true)
     }
     const commandsDir = path.join(agentDir, 'commands')
     const resultsDir = path.join(agentDir, 'results')
-    try { fs.mkdirSync(commandsDir, { recursive: true }); fs.mkdirSync(resultsDir, { recursive: true }) } catch {}
+    const cancelledDir = path.join(agentDir, 'cancelled')
+    try {
+      fs.mkdirSync(commandsDir, { recursive: true })
+      fs.mkdirSync(resultsDir, { recursive: true })
+      fs.mkdirSync(cancelledDir, { recursive: true })
+    } catch {}
     const id = 'cmd-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
     const cmdFile = path.join(commandsDir, id + '.json')
-    const tmp = cmdFile + '.tmp'
+    const tmp = cmdFile + '.' + process.pid + '.tmp'
     try {
-      fs.writeFileSync(tmp, JSON.stringify({ id, createdAt: new Date().toISOString(), action: 'write', items: args.items }), 'utf8')
+      fs.writeFileSync(tmp, JSON.stringify({ id, createdAt: new Date().toISOString(), boardId: targetBoardId, action: 'write', items: args.items }), 'utf8')
       fs.renameSync(tmp, cmdFile)
     } catch (err) {
+      try { fs.unlinkSync(tmp) } catch {}
       return textResult(`写入命令队列失败: ${String(err)}`, true)
     }
     const timeout = Math.max(2000, Math.min(60000, Number(args.timeout_ms) || 15000))
@@ -640,8 +1085,16 @@ async function callTool(name, args = {}) {
       }
       await new Promise((r) => setTimeout(r, 120))
     }
+    // 超时:先发送撤回标记(已认领但尚未开始的命令在执行前会检查 cancelled/<id> 并放弃),再尝试撤回仍在队列中的命令
+    try {
+      fs.mkdirSync(cancelledDir, { recursive: true })
+      const markerFile = path.join(cancelledDir, id)
+      const markerTmp = markerFile + '.' + process.pid + '.tmp'
+      fs.writeFileSync(markerTmp, new Date().toISOString(), 'utf8')
+      fs.renameSync(markerTmp, markerFile)
+    } catch {}
     try { fs.unlinkSync(cmdFile) } catch {}
-    return textResult(`等待离线白板响应超时（${timeout}ms）。命令已撤回；请确认软件窗口正常后重试。`, true)
+    return textResult(`等待离线白板响应超时（${timeout}ms）。已发送撤回标记并撤回队列命令；若命令已恰好在执行中，软件内写入支持一步 Ctrl+Z 撤销。请确认窗口状态后重试。`, true)
   }
   const cur = readCurrent()
   if (!cur.ok) return textResult(cur.error, true)
@@ -731,7 +1184,7 @@ rl.on('line', (line) => {
       protocolVersion: msg.params?.protocolVersion || '2024-11-05',
       capabilities: { tools: {}, prompts: {}, resources: {} },
       serverInfo: { name: 'offline-whiteboard', version: SERVER_VERSION },
-      instructions: '离线白板画布读写服务：用户正在使用「离线白板」桌面软件时，用单工具 whiteboard_canvas 读取结构化画布/渲染图/Markdown 大纲(mode:"outline")或写回便签、文字、图形、箭头与笔迹；另提供 4 个中文工作流 prompts（whiteboard_review / whiteboard_organize / whiteboard_outline / whiteboard_continue，自动附精简画布上下文）与只读 resources（whiteboard://current/summary、whiteboard://current/json、whiteboard://current/image、whiteboard://boards/index、whiteboard://board/{id}）。写入需先在白板面板底部开启「AI 协作」开关（默认关）。_mcp.revision 与 changesSinceLastRead 反映上次读之后的增删改。数据由软件自动导出到本机 agent 目录，纯本地、不联网。',
+      instructions: '离线白板画布读写服务：用户正在使用「离线白板」桌面软件时，用单工具 whiteboard_canvas 读取结构化画布/渲染图/Markdown 大纲(mode:"outline")或写回便签、文字、图形、箭头与笔迹；另提供 4 个中文工作流 prompts（whiteboard_review / whiteboard_organize / whiteboard_outline / whiteboard_continue，自动附精简画布上下文）与只读 resources（whiteboard://current/summary、whiteboard://current/json、whiteboard://current/image、whiteboard://boards/index、whiteboard://board/{id}）。写入需先在「左上角三横杠 → 白板与备份…」面板底部开启「AI 协作」开关（默认关）；写入会绑定目标白板 id，切换白板后旧命令会被拒绝（BOARD_MISMATCH）。_mcp.revision 与 changesSinceLastRead 反映上次读之后的增删改。数据由软件自动导出到本机 agent 目录，纯本地、不联网。',
     })
     return
   }

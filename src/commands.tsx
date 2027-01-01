@@ -7,8 +7,10 @@ import {
   TldrawUiMenuItem,
   type TLUiMainMenuProps,
 } from 'tldraw'
+import { useEditor, useValue } from 'tldraw'
 import { pluginRuntime } from './plugins/runtime'
 import type { CommandDefinition } from './plugins/types'
+import { getRenderMode, setRenderMode, type RenderMode } from './inkCanvas'
 
 export type DshUiAction =
   | 'boards'
@@ -17,6 +19,7 @@ export type DshUiAction =
   | 'focus-toggle'
   | 'bg-cycle'
   | 'help'
+  | 'collab'
 
 /** 从 tldraw 原生汉堡菜单气泡派发 UI 动作；App 监听后打开对应面板 */
 export function dispatchUiAction(action: DshUiAction): void {
@@ -26,7 +29,32 @@ export function dispatchUiAction(action: DshUiAction): void {
 /** 自定义 tldraw MainMenu：完整保留原生菜单，再追加白板功能分组 */
 export function DshMainMenu(props: TLUiMainMenuProps) {
   useRuntimeVersion()
-  const focusOn = pluginRuntime.isFocusMode()
+  const editor = useEditor()
+  const focusOn = useValue('menuFocusMode', () => editor.getInstanceState().isFocusMode, [editor])
+  const isGridMode = useValue('menuIsGridMode', () => editor.getInstanceState().isGridMode, [editor])
+  const [renderMode, setRenderModeState] = useState<RenderMode>(() => getRenderMode())
+  const [bgMode, setBgModeState] = useState<string>(() => {
+    try { return localStorage.getItem('dsh-bg-mode-v1') || 'dots' } catch { return 'dots' }
+  })
+  useEffect(() => {
+    const sync = () => setRenderModeState(getRenderMode())
+    window.addEventListener('dsh-ink-canvas-change', sync)
+    return () => window.removeEventListener('dsh-ink-canvas-change', sync)
+  }, [])
+  useEffect(() => {
+    const syncBg = (e: Event) => {
+      const detail = (e as CustomEvent<string>)?.detail
+      if (detail === 'dots' || detail === 'grid' || detail === 'plain') setBgModeState(detail)
+    }
+    window.addEventListener('dsh-bg-change', syncBg)
+    return () => window.removeEventListener('dsh-bg-change', syncBg)
+  }, [])
+  const bgLabel = isGridMode ? '网格' : bgMode === 'grid' ? '素白' : bgMode === 'plain' ? '素白' : '点阵'
+  const toggleRenderMode = () => {
+    const next: RenderMode = getRenderMode() === 'canvas' ? 'svg' : 'canvas'
+    setRenderMode(next)
+    setRenderModeState(next)
+  }
   return (
     <DefaultMainMenu {...props}>
       <DefaultMainMenuContent />
@@ -41,15 +69,21 @@ export function DshMainMenu(props: TLUiMainMenuProps) {
         />
         <TldrawUiMenuItem
           id="dsh-focus"
-          label={focusOn ? '专注模式：开（点击退出）' : '专注模式'}
+          label={focusOn ? '专注模式：开（点击退出）' : '专注模式：关（点击开启）'}
           kbd="ctrl+shift+f"
           onSelect={() => dispatchUiAction('focus-toggle')}
         />
         <TldrawUiMenuItem
           id="dsh-bg"
-          label="切换背景（点阵 / 网格 / 素白）"
+          label={`背景样式：${bgLabel}（点击切换）`}
           onSelect={() => dispatchUiAction('bg-cycle')}
         />
+        <TldrawUiMenuItem
+          id="dsh-render-mode"
+          label={renderMode === 'canvas' ? '墨迹引擎：瓦片（点击切矢量）' : '墨迹引擎：矢量（点击切瓦片）'}
+          onSelect={toggleRenderMode}
+        />
+        <TldrawUiMenuItem id="dsh-collab" label="多人协同…" onSelect={() => dispatchUiAction('collab')} />
         <TldrawUiMenuItem id="dsh-help" label="帮助…" onSelect={() => dispatchUiAction('help')} />
       </TldrawUiMenuGroup>
     </DefaultMainMenu>
@@ -114,15 +148,6 @@ export function CommandPalette(props: {
     const el = listRef.current?.querySelector<HTMLElement>(`[data-cmd-index="${active}"]`)
     el?.scrollIntoView({ block: 'nearest' })
   }, [active])
-
-  useEffect(() => {
-    if (!open) return
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.stopPropagation(); onClose() }
-    }
-    window.addEventListener('keydown', onEsc)
-    return () => window.removeEventListener('keydown', onEsc)
-  }, [open, onClose])
 
   if (!open) return null
 
@@ -242,15 +267,6 @@ export function PluginPanelHost() {
     // 面板 id 变化时重新渲染；命令/插件列表变化不重建已打开面板的 DOM
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [panel?.id])
-
-  useEffect(() => {
-    if (!panel) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.preventDefault(); pluginRuntime.closePanel() }
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [panel])
 
   if (!panel) return null
   return (

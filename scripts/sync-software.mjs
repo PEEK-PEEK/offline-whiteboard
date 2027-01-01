@@ -14,6 +14,10 @@ fs.copyFileSync(path.join(root, 'main.js'), path.join(appDir, 'main.js'))
 fs.copyFileSync(path.join(root, 'preload.js'), path.join(appDir, 'preload.js'))
 fs.mkdirSync(path.join(appDir, 'agent'), { recursive: true })
 fs.copyFileSync(path.join(root, 'agent', 'whiteboard-mcp.mjs'), path.join(appDir, 'agent', 'whiteboard-mcp.mjs'))
+fs.mkdirSync(path.join(appDir, 'scripts'), { recursive: true })
+for (const f of ['ai-companion-daemon.mjs', 'win-ocr-worker.ps1', 'ai-companion.mjs', 'local-ocr-installer.mjs', 'local-ocr-worker.mjs', 'browser-migrate-page.mjs', 'import-parser.cjs']) {
+  fs.copyFileSync(path.join(root, 'scripts', f), path.join(appDir, 'scripts', f))
+}
 // 发布合规与用户文档(软件目录内保留一份,便于直接出库)
 const swDir = path.join(root, 'software', '离线白板')
 for (const [src, dst] of [
@@ -23,4 +27,4 @@ for (const [src, dst] of [
 ]) {
   if (fs.existsSync(src)) fs.copyFileSync(src, dst)
 }
-console.log('[sync-software] 已同步 index.html / main.js / preload.js / agent/whiteboard-mcp.mjs 到', appDir)
+console.log('[sync-software] 已同步 index.html / main.js / preload.js / agent/whiteboard-mcp.mjs 与 scripts/ai-companion*、win-ocr-worker.ps1 到', appDir)

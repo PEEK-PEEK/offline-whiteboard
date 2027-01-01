@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "离线白板画布",
-    "description": "连接本机「离线白板」软件，提供单工具 whiteboard_canvas（读取结构化形状/文本/笔迹/区域/PNG 渲染图、只读 outline 大纲模式，写回便签/文字/图形/箭头/自由笔迹/书法/删除）、4 个中文工作流 prompts（挑毛病/整理/收尾大纲/接着想，自动附精简画布上下文）与只读 resources（当前摘要/JSON/PNG、白板列表、board/{id} 副本）。使用前需在「▦ 我的白板」底部把「AI 协作」切到开（默认关，关闭时零后台开销）；数据纯本机、不联网，写回仅作用于当前活跃白板，每次 AI 写入可 Ctrl+Z 一步撤销。",
+    "description": "连接本机「离线白板」软件，提供单工具 whiteboard_canvas（读取结构化形状/文本/笔迹/区域/PNG 渲染图、只读 outline 大纲模式，写回便签/文字/图形/箭头/自由笔迹/书法/删除）、4 个中文工作流 prompts（挑毛病/整理/收尾大纲/接着想，自动附精简画布上下文）与只读 resources（当前摘要/JSON/PNG、白板列表、board/{id} 副本）。使用前需在「左上角三横杠 → 白板与备份…」面板底部把「AI 协作」切到开（默认关，关闭时零后台开销）；update/delete 默认只能操作 AI 自建形状，用户形状需先征得用户同意并传 allowUserShapes:true，锁定形状禁动；数据纯本机、不联网，写回绑定目标白板（切换后拒绝，返回 BOARD_MISMATCH），每次 AI 写入可 Ctrl+Z 一步撤销。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

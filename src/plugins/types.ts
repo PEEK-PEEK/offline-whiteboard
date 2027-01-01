@@ -36,6 +36,7 @@ export interface CommandDefinition {
   run: (ctx: PluginContext) => void | Promise<void>
 }
 
+/** @deprecated 当前版本未接入工具栏按钮渲染，保留仅为兼容旧插件注册不报错；如需工具入口请使用 registerCommand（Ctrl+K 命令面板） */
 export interface ToolbarButtonDefinition {
   id: string
   title: string
@@ -90,12 +91,15 @@ export interface PluginAPI {
   version: string
   registerPlugin: (plugin: PluginDefinition) => void
   registerCommand: (command: CommandDefinition) => void
+  /** @deprecated 当前版本未接入工具栏按钮渲染，保留仅为兼容旧插件注册不报错；如需工具入口请使用 registerCommand（Ctrl+K 命令面板） */
   registerToolbarButton: (button: ToolbarButtonDefinition) => void
   registerPanel: (panel: PanelDefinition) => void
   registerTemplate: (template: TemplateDefinition) => void
   on: (event: PluginEvent, handler: EventHandler) => () => void
   emit: (event: string, payload?: unknown) => void
   getEditor: () => Editor | null
+  /** 获取 App 能力桥（App 尚未挂载完成时返回 null） */
+  getBridge: () => AppBridge | null
   getContext: () => PluginContext
   toast: (message: string) => void
   openPanel: (id: string) => void
@@ -124,6 +128,7 @@ export interface AppBridge {
   setFocusMode?: (on: boolean) => void
   isFocusMode?: () => boolean
   openPluginsFolder?: () => void
+  reloadLocalPlugins?: () => Promise<{ loaded: number; errors: number }>
   cycleBg?: () => void
   openHelp?: () => void
 }

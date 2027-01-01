@@ -1,11 +1,12 @@
 // 把 tldraw 画布转换为 AI / agent 友好的结构化信息
 // 输出:形状(带页面坐标包围盒、文本、样式、连线)、笔迹简化路径、区域聚类、视口与选中状态
-import type { Editor } from 'tldraw'
+import type { Editor, TLShape, TLShapeId } from 'tldraw'
+import { eraseMasksForDrawShape } from './eraseShape'
 
 type Bounds = { x: number; y: number; w: number; h: number }
 type Pt = { x: number; y: number }
 type RawShape = {
-  id: string
+  id: TLShapeId
   type: string
   x: number
   y: number
@@ -91,6 +92,45 @@ function samplePoints(points: Pt[], maxPoints: number): Pt[] {
   return out
 }
 
+function distPointToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax
+  const dy = by - ay
+  const len2 = dx * dx + dy * dy
+  let t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0
+  t = Math.max(0, Math.min(1, t))
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+}
+
+// 局部坐标点是否落在任一擦除遮罩胶囊内(点到折线最短距离 <= w/2)
+function pointInEraseMasks(x: number, y: number, masks: { w: number; pts: number[] }[]): boolean {
+  for (const m of masks) {
+    const pts = m.pts
+    if (!pts || pts.length < 2) continue
+    const half = m.w / 2
+    if (pts.length === 2) {
+      if (Math.hypot(x - pts[0], y - pts[1]) <= half) return true
+      continue
+    }
+    for (let k = 0; k + 3 < pts.length; k += 2) {
+      if (distPointToSegment(x, y, pts[k], pts[k + 1], pts[k + 2], pts[k + 3]) <= half) return true
+    }
+  }
+  return false
+}
+
+function visibleBoundsOf(points: Pt[]): Bounds | null {
+  if (!points.length) return null
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const p of points) {
+    if (p.x < minX) minX = p.x
+    if (p.y < minY) minY = p.y
+    if (p.x > maxX) maxX = p.x
+    if (p.y > maxY) maxY = p.y
+  }
+  if (!Number.isFinite(minX)) return null
+  return { x: r2(minX), y: r2(minY), w: r2(maxX - minX), h: r2(maxY - minY) }
+}
+
 function clusterRegions(items: { id: string; type: string; bounds: Bounds; text?: string }[], margin = 16) {
   const n = items.length
   if (n === 0 || n > 800) return []
@@ -133,7 +173,14 @@ function clusterRegions(items: { id: string; type: string; bounds: Bounds; text?
 }
 
 export function buildCanvasExport(editor: Editor, opts: { boardId: string; boardName: string }) {
-  const shapes = editor.getCurrentPageShapesSorted() as unknown as RawShape[]
+  const allShapes = editor.getCurrentPageShapesSorted() as unknown as RawShape[]
+  // 局部擦痕形状(dsh-erase)不是可见内容:不计入 counts/totalShapes/totalBounds/shapes/texts/regions
+  let eraseMarkCount = 0
+  const shapes: RawShape[] = []
+  for (const s of allShapes) {
+    if (s.type === 'dsh-erase') eraseMarkCount++
+    else shapes.push(s)
+  }
   const snapshot = editor.store.getStoreSnapshot() as unknown as { store: Record<string, { typeName?: string; [k: string]: unknown }> }
   const records = Object.values(snapshot.store || {})
   const bindings = records.filter((r) => r.typeName === 'binding') as unknown as Array<{
@@ -143,7 +190,7 @@ export function buildCanvasExport(editor: Editor, opts: { boardId: string; board
   for (const r of records) {
     if (r.typeName === 'asset') assets.set((r as { id: string }).id, r as { type?: string; props?: Record<string, unknown> })
   }
-  const shapeIds = new Set(shapes.map((s) => s.id))
+  const shapeIds = new Set<string>(shapes.map((s) => s.id))
   const frames = new Map<string, string>()
   for (const s of shapes) if (s.type === 'frame') frames.set(s.id, String(s.props.name || 'Frame'))
 
@@ -157,37 +204,61 @@ export function buildCanvasExport(editor: Editor, opts: { boardId: string; board
 
   for (const shape of shapes) {
     const p = shape.props || {}
-    const b = boxToBounds(editor.getShapePageBounds(shape.id))
     const type = shape.type
     counts[type] = (counts[type] || 0) + 1
-    totalBounds = unionBounds(totalBounds, b)
     order++
 
     if (type === 'draw') {
       const tf = editor.getShapePageTransform(shape.id)
       const segments = (p.segments as Array<{ points?: Array<{ x: number; y: number }> }> | undefined) ?? []
+      // 当前生效的局部擦除遮罩(形状局部坐标,已按目标绑定与时间序过滤;不读旧的 meta.dshMasks)
+      const masks = eraseMasksForDrawShape(editor, shape as unknown as TLShape)
       const pagePts: Pt[] = []
+      const alivePagePts: Pt[] = []
       let pointCount = 0
+      let coveredCount = 0
       for (const seg of segments) {
         const pts = seg.points || []
         pointCount += pts.length
         for (const pt of pts) {
+          const covered = masks.length > 0 && pointInEraseMasks(pt.x, pt.y, masks)
           const q = tf.applyToPoint({ x: pt.x, y: pt.y })
-          pagePts.push({ x: r2(q.x), y: r2(q.y) })
+          const pagePt = { x: r2(q.x), y: r2(q.y) }
+          pagePts.push(pagePt)
+          if (covered) coveredCount++
+          else alivePagePts.push(pagePt)
         }
       }
-      const simplified = samplePoints(pagePts, 16).map((pt) => [pt.x, pt.y])
-      const maskCount = Array.isArray((shape.meta as { dshMasks?: unknown } | undefined)?.dshMasks)
-        ? ((shape.meta as { dshMasks?: unknown[] }).dshMasks?.length ?? 0)
-        : 0
+      let b: Bounds | null
+      let sampledPoints: number[][]
+      let maskedInfo: Record<string, unknown> = {}
+      let fullyErased = false
+      if (masks.length > 0) {
+        const erasedFraction = pointCount > 0 ? Math.round((coveredCount / pointCount) * 100) / 100 : 0
+        fullyErased = pointCount > 0 && alivePagePts.length === 0
+        maskedInfo = { masked: true, maskCount: masks.length, erasedFraction }
+        if (fullyErased) {
+          // 整笔采样点全部落在擦除遮罩内:没有可见墨迹
+          b = null
+          sampledPoints = []
+        } else {
+          b = visibleBoundsOf(alivePagePts)
+          sampledPoints = samplePoints(alivePagePts, 16).map((pt) => [pt.x, pt.y])
+        }
+      } else {
+        b = boxToBounds(editor.getShapePageBounds(shape.id))
+        sampledPoints = samplePoints(pagePts, 16).map((pt) => [pt.x, pt.y])
+      }
+      totalBounds = unionBounds(totalBounds, b)
       const item = {
         id: shape.id,
         bounds: b,
         color: p.color ?? 'black',
         size: p.size ?? 'm',
         pointCount,
-        sampledPoints: simplified, // 简化路径(最多16点,页面坐标)
-        ...(maskCount > 0 ? { masked: true, maskCount } : {}),
+        sampledPoints, // 简化路径(最多16点,页面坐标);有擦除遮罩时只取未被擦掉的采样点
+        ...maskedInfo,
+        ...(fullyErased ? { fullyErased: true } : {}),
         ...(b ? { _type: type } : {}),
       }
       ink.push(item)
@@ -195,6 +266,8 @@ export function buildCanvasExport(editor: Editor, opts: { boardId: string; board
       continue
     }
 
+    const b = boxToBounds(editor.getShapePageBounds(shape.id))
+    totalBounds = unionBounds(totalBounds, b)
     const text = plainTextOf(p)
     const info: Record<string, unknown> = {
       id: shape.id,
@@ -301,7 +374,7 @@ export function buildCanvasExport(editor: Editor, opts: { boardId: string; board
     board: { id: opts.boardId, name: opts.boardName },
     units: {
       coordinateSystem: 'page coordinates, origin at page origin, x→right, y→down; bounds are [x,y,w,h] AABB',
-      note: 'shapes bounds are absolute page coordinates; ink sampledPoints are simplified polylines in page coordinates; ink.masked=true means the stroke was partially erased by the user (maskCount = number of eraser passes) — pointCount/sampledPoints still describe the original stroke while rendered PNG/SVG reflect the masks',
+      note: 'shapes bounds are absolute page coordinates; ink.bounds is the visible-ink AABB (null with fullyErased:true when every sampled point is covered); ink.masked=true / maskCount / erasedFraction are computed from the currently effective local erase masks (not legacy meta); ink.sampledPoints only includes surviving (not erased) points in page coordinates; dsh-erase eraser-mark objects are excluded from totalShapes/counts/regions/bounds (eraseMarkCount reports how many exist)',
     },
     viewport: {
       camera: { x: r2(cam.x), y: r2(cam.y), z: r2(cam.z) },
@@ -311,6 +384,7 @@ export function buildCanvasExport(editor: Editor, opts: { boardId: string; board
     selectedShapeIds: selected,
     summary: {
       totalShapes: shapes.length,
+      eraseMarkCount,
       counts,
       inkCount: ink.length,
       textCount: texts.filter((t) => t.text).length,
@@ -338,9 +412,12 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 export async function renderCanvasArtifacts(editor: Editor) {
-  const shapes = editor.getCurrentPageShapes()
-  if (shapes.length === 0) return { pngBase64: null as string | null, svg: null as string | null, width: 0, height: 0 }
-  const bounds = boxToBounds(editor.getCurrentPageBounds())
+  // 渲染只传非擦痕形状(dsh-erase 不属于可见内容)
+  const drawables = editor.getCurrentPageShapes().filter((s) => s.type !== 'dsh-erase')
+  if (drawables.length === 0) return { pngBase64: null as string | null, svg: null as string | null, width: 0, height: 0 }
+  // 包围盒只合并这些 drawables 的页面包围盒(不能用包含擦痕包围盒的 getCurrentPageBounds())
+  let bounds: Bounds | null = null
+  for (const s of drawables) bounds = unionBounds(bounds, boxToBounds(editor.getShapePageBounds(s)))
   const maxSide = bounds ? Math.max(bounds.w, bounds.h) : 0
   const MAX_DIM = 1600
   const scale = maxSide > MAX_DIM ? MAX_DIM / maxSide : 1
@@ -348,7 +425,7 @@ export async function renderCanvasArtifacts(editor: Editor) {
   let width = 0
   let height = 0
   try {
-    const img = await editor.toImage(shapes, {
+    const img = await editor.toImage(drawables, {
       format: 'png',
       background: true,
       padding: 16,
@@ -364,7 +441,7 @@ export async function renderCanvasArtifacts(editor: Editor) {
   }
   let svg: string | null = null
   try {
-    const res = await editor.getSvgString(shapes, { background: true, padding: 16, scale: 1 })
+    const res = await editor.getSvgString(drawables, { background: true, padding: 16, scale: 1 })
     svg = res?.svg ?? null
   } catch (err) {
     console.warn('[agent-export] SVG render failed:', err)

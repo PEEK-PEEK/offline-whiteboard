@@ -1,5 +1,147 @@
 # 更新记录
 
+
+## 本地未发布 · 大板性能优化（修复重载双份渲染与多 band 瓦片风暴）
+- **修复重载后 SVG DOM 残留双份渲染**：`useCanvasMode` 快照恢复为 `isInkCanvasActive() && isInkCanvasEnabled()`（引擎挂载后才隐藏 DOM 笔迹）；此前重载恢复的大白板每条笔迹 SVG 永久残留在 DOM 中与瓦片叠加，1000 笔实测 svgPaths 7→1008、帧耗时约翻倍。修复后 1000 笔重载帧耗时 10.9ms→8.2ms。
+- **修复交错便签多 band 的瓦片风暴（4fps → 120fps+）**：band 画布改为按实际可见墨迹范围裁剪（空 band 隐藏），空白瓦片不创建 canvas；1000 笔+20 交错便签（20 band）从平均 252ms/帧（30 帧建 10748 张瓦片、GC 21.8%）降至 ~8ms/帧（建 57 张瓦片）。
+- **网格/索引/缓存优化**：band 空间网格按记录引用每帧同步校验（不依赖异步 `handleDiff` 时序，修复长笔自动分段瞬间的空窗闪帧）；z-index 按需查询缓存替代每帧全页 DOM 扫描；缓存淘汰不再丢当帧可见瓦片；`MAX_TILE_BYTES` 96MB→128MB。
+- 压测（1440×900 隔离）：3000 笔纯墨迹 51.8→85 fps、3000 笔+300 擦痕 58.7→75 fps、1000 笔+20 交错便签 4→126 fps；重载冷打开 3000 笔约 2.0~2.6s（含页面加载），缩放平均 12~15ms/帧。
+
+
+## 本地未发布 · 便携数据目录与旧 HTML 白板便捷导入
+- **默认数据目录改为软件目录便携模式**：打包版默认 `userData` / `sessionData` 重定向至 `<exeDir>/data`，IndexedDB、白板列表、自动备份与插件全部离开 C 盘、跟随软件目录；首次启动自动从旧 `%APPDATA%/离线白板` 非破坏复制旧数据（原文件完整保留），识别 `--user-data-dir` / `WB_USER_DATA_DIR` 测试隔离最高优先级不覆盖。
+- **数据位置可视化与可调**：设置面板新增「数据存放位置」分区，支持更改目录（原生选文件夹对话框 + 刷盘 + 自动迁移 + `relaunch/quit` 正常重启）、恢复默认软件目录、打开数据/旧目录与回退原因提示。
+- **便捷导入旧白板**：支持多选导入本软件 `.json` 备份、纯画布快照、tldraw `.tldr` 与多板合并迁移包（`scripts/import-parser.cjs`），严格串行挂载落盘、同名自动加 `（2）`、只新建不覆盖、失败自动清理残缺板；内置「一键提取迁移」辅助页（`scripts/browser-migrate-page.mjs`）直接从浏览器 IndexedDB 读取旧 HTML 版白板并保留中文板名导出单个合并 JSON。
+- **修复快照载入稳定性**：快照载入与备份恢复统一改用官方 `editor.loadSnapshot`（外层 atomic 保存回填会话与相机状态），彻底解决裸 `store.loadStoreSnapshot` 清空相机记录导致的 `getZoomLevel` 崩溃与画布卸载问题。
+- 新增测试 `tests/verify-import-data.mjs`（16 项）与 `tests/verify-browser-migrate.mjs`（5 项），默认回归套件扩至 13 套。
+
+## 本地未发布 · GUI 去重、一致性整理、双主题与可选本地离线识字
+- **GUI 去重**：移除「白板与备份」中重复的橡皮加速开关，橡皮属性（模式/大小/快速滑动放大）只留在橡皮工具悬浮面板；合并双套互不相通的专注模式（与 tldraw 原生 `isFocusMode` 同步，单退出按钮）；背景与原生 `isGridMode` 双向同步。
+- **弹窗一致性与互斥**：白板设置、帮助、协同、插件、命令面板统一为同一套居中弹窗语言与层级；打开任一面板自动关闭其它全部面板，Esc 由单一监听统一关闭；帮助文档重写为结构化小节并同步最新功能。
+- **双主题体系**：修复 tldraw 主题类/变量只在 `.tl-container` 导致自定义面板深色补丁失效的根因，`.dsh-app` 同步挂 `tl-theme__light/dark`；新增「浅色 / 深色 / 跟随系统」分段选择器（与原生偏好主题同源）。
+- **本地离线识字（可选下载）**：绿色包零膨胀；设置面板新增本地离线识字组件下载/进度/卸载/启用开关与外部 OpenAI 兼容视觉接口配置；本地组件纯离线 WASM 识别中文文字（空闲 3 分钟自动释放内存），识别配置由桥实时读取。
+- **代码与测试卫生**：8 个根目录临时调试脚本归档至 `tests/legacy-quarantine/`；同步更新 `verify-plugins`（58 项）并新增 `tests/verify-local-ocr.mjs`（9 项）。
+
+
+## 未发布 · 多代理联合代码审查整改（P2P 协同 + AI 实时接口）
+- P2P：邀请码换行/空格容错与中文报错；快照载入窗口暂存增量防丢开局笔迹；全链路 sessionGen 防取消后复活；UTF-8 字节 16KB 分块与重组超时/合法性保护；结束释放旧 editor 引用；快照创建失败 reject 与超时；runMaintain 不误完成在画笔迹。
+- 主进程/AI：启动清理残留端点令牌；`/ai-live` UTF-8 跨包解码与 413 顺序修复；关 AI 协作主动广播收光标；AI 事件 boardId 归属防串板；live 超时收尾与 clear 先收尾；capture 串行超时与尺寸上限。
+- 桥/MCP：修复客户端断开孤儿长轮询丢用户消息（断连不消费 + 未认领缓存回放 + 单飞保护）；`companion_next` 默认 25s（上限 55s）兼容 MCP 60s 超时；OCR 退出即释放挂起请求与防双发；鉴权前移到读 body 前；测试总入口默认 fail-fast 与失败恢复。
+
+
+## 本地未发布：全面代码质量审计整改（待用户本地体验确认后再发布）
+
+> 状态：本地完成，**未 push、未打 tag、未发布**；待用户本地体验确认后再按发布流程处理。
+
+### 新增：AI 实时白板对话伙伴（在白板上直接跟 AI 聊天，AI 有光标、实时回答）
+- 用户在白板上直接手写/打字给 AI 看：AI 光标（P2P 同款紫色箭头 +「AI 伙伴」名牌）常驻画布，用户停笔约 0.65 秒本地立即滑到字迹处扫视（「AI 正在看…」）；后台桥接在停笔静默 0.85 秒后回传高清笔迹 PNG 并用常驻 Windows `zh-Hans-CN` OCR（约百毫秒）识别手写，画图时走视觉模型看图，全程实测抬笔到感知完成约 **1.1~1.5 秒**。
+- AI 的回答**现场生成、逐字打出**在画布上（光标紧跟刚打出的字后面移动），也可附带自由手绘圈选/箭头/简图；回答期间用户一落笔立即停笔转头看用户新写的内容；AI 回答与笔迹不进用户 `Ctrl+Z` 且自动持久化到本地。CLI 工具 `scripts/ai-companion.mjs`（`start/next/reply/state/status/stop`）供 DSH Agent 驱动对话。
+- 新增 `tests/verify-ai-companion.mjs`（19 项端到端断言），纳入 `tests/run-all.mjs`。
+
+### 新增：AI 实时共画（live_draw，AI 与用户真正同时落笔，本地验证通过未发布）
+- 新增本机 127.0.0.1 回环 HTTP 实时事件通道（随机 token 鉴权，只在「AI 协作」开关开启时开放；关闭开关或退出立即关闭端口并删除 `ai-live-endpoint.json`），渲染层新增 `src/aiLivePainter.ts` 实时播放 AI 流式笔画。
+- MCP `whiteboard_canvas` 新增 `action:"live_draw"`：传入 `strokes` 数组后按小批次连续流式写点（支持 `pace_ms`、`step_ms`、`stroke_gap_ms`、`parallel` 并发多笔、`clear_first` 只清旧 AI 实时笔迹），像真人执笔一样一笔笔出现，而不是一次性凭空出现整条线。
+- 与旧 `write` 队列的区别：旧 `write` 为避免打断用户落笔会等用户抬笔间隙执行；`live_draw` 在 `store.mergeRemoteChanges` 内写独立 shape id（`meta.dshAgent.source='ai-live'`），**用户正在落笔时 AI 也能同时画，互不等待**，且 AI 笔迹不进用户 `Ctrl+Z`；每笔结束自动持久化到 IndexedDB。Canvas 瓦片与 SVG 两种模式均支持。
+- 验收：新增 `tests/verify-ai-live.mjs`（16 项），验证 MCP 流式画 2 条笔迹的同时用户真实鼠标并发画出自己的笔迹、AI 像素上屏、用户 `Ctrl+Z` 只撤自己的笔、SVG 模式可见、`clear_first` 不伤用户内容、AI 开关关闭即关闭本机端口并清理端点文件。
+
+### 新增：双人异地多人协同（零服务器 P2P，本地验证通过未发布）
+- 三横杠菜单新增第 8 个自定义入口「多人协同…」面板，支持昵称修改、房主创建邀请码、朋友粘贴邀请码生成应答码、房主粘贴应答码连接；代码使用 gzip 压缩 + base64url（邀请码约 880 字符、应答码约 710 字符，微信/QQ 直接复制粘贴）。
+- 使用 Chromium 原生 `RTCPeerConnection` DataChannel 可靠有序通道（分块收发支持大快照），公共 STUN（Cloudflare/Google）仅用于 NAT 打洞，白板数据点对点直连不经任何服务器。
+- 开局与同步：房主当前画面作为初始快照发给朋友；朋友端**自动新建一块独立的「协同 · …」本地白板**载入快照，不覆盖朋友原有白板；之后双向按 rAF 合并增量 diff 实时同步笔迹、局部擦痕（`dsh-erase`）与便签/图形，各自 `Ctrl+Z` 只撤销自己的操作（远端 diff 通过 `store.mergeRemoteChanges` 合入不进本地撤销栈，并用 suppressCount 防回声）。
+- 体验与持久化：显示对方彩色光标与昵称（可开关），光标随本机相机移动缩放；关闭面板不中断协同；房主切换离开共享板会保护性结束并保留画面；一方结束或掉线另一方自动收到结束状态并保留当前画面，远端合入内容自动持久化到本地 IndexedDB 并写一份文件备份，另支持「另存为本地白板」生成独立副本。
+本条目汇总三批代码质量审计的整改（数据安全与备份 / 擦除模型正确性 / 渲染与性能 / 交互与数位笔 / Electron·MCP·AI 安全 / 工程化与测试卫生）。
+
+### 离线自足与额外加固
+- **离线内联资源（新增 `src/offlineAssetUrls.ts` 与生成器 `scripts/build-offline-assets.mjs`）**：tldraw 默认工具栏图标/嵌入图标/16 个字型字体/中文翻译原先全部走在线 CDN（`cdn.tldraw.com`），断网丢图标且预加载报 `EncodingError`，也会被 CSP 拦截。现已一次性固化为内联 `data:` URI 传入 `<Tldraw assetUrls>`（161/161 图标 + 18 嵌入图标 + 16 字体 + `zh-cn` 中文翻译），断网完整显示、界面按钮提示中文、启动 0 错误 0 警告。
+- **挂载孤儿笔迹自愈**：极速切板（<50ms）可能让最后一笔在 store 中尚留 `isComplete:false` 时落盘——挂载空闲维护自动将不在落笔状态下的残留 `isComplete:false` 笔迹标为完成（`history:'ignore'`），保证正常入瓦片不游离。
+- **删白板同步清理备份**：新增 `dsh:delete-board-backups` IPC，用户删除白板（已确认不可恢复）时同步删除该板的 `.json/.prev.json/.prev2.json` 备份文件，测试临时板也不再污染备份目录。
+
+### 本地验证结果（真实 Electron + CDP 像素测试）
+- `tsc --noEmit`（开启 `noUnusedLocals`、`noUnusedParameters`）**0 错误**，已固化进 `pnpm build` 前置关卡；`tldraw` 精确锁 `3.15.6`。
+- `tests/run-all.mjs` 六套全部通过（合计 **162 项断言**）：
+  - 双模式局部+整笔擦除 `25/25`；1250 点长笔分段不闪 + 缩放不抖 `6/6`（Canvas 1250 点切 3 段 `drops=0`、终态墨点像素 15156 与峰值一致）；数位笔钢笔模式/`pointercancel`/小地图 `19/19`；界面与插件 `48/48`；审计新回归 `48/48`；备份/三代/恢复清撤销栈/快速切板不丢末笔 `16/16`。
+- 额外手工实测：**单实例锁**（第二实例 exitCode=0 退出，原实例 PID 不变）；**关窗前 <150ms 落笔立即关窗**（`CloseMainWindow` 3 秒内 0 进程退出，重开后 31 个采样点完整保留且 `isComplete:true`）；**删除临时白板后备份目录 0 残留**；测试前后 `dsh-boards-v1` 与 `v1` 形状数/ID 完全一致。
+- 第三批说明（诚实边界）：擦除模型根修采用**目标绑定（`dshTargets`/`dshTf`）+ 逻辑序号 `dshSeq` + 独立 scratch 挖洞**（未采用“切分为多个 draw 形状”，因为 tldraw `getPointsFromSegments` 会首尾连接 segments，拆成多形状会导致形状数爆炸）；本地插件同步调用 DOM/Editor API，无法直接放进 Web Worker 而不破坏同步语义，改用**启动死循环看门狗 + id 冲突保护 + 重载串行队列**防止启动即卡死与互相覆盖。巨型文件已拆出 `geometry.ts`、`offlineAssetUrls.ts` 并清理全部死代码，核心逻辑收敛仍有进一步细化空间，留作后续可选优化。
+
+### 数据安全与备份
+- 自动备份升级为三代保留：`backups/<id>.json`（最新）+ `<id>.prev.json` + `<id>.prev2.json`，原子写（唯一 `.tmp` 名，避免并发 / 崩溃写坏）。
+- 主进程新增**空快照保护**：原备份含非擦痕形状而新快照为 0 个内容对象时拒绝覆盖，返回 `{ ok:false, skipped:true }`，防止白板异步加载空窗把好备份清掉。
+- 「白板与备份」面板新增**恢复上一代备份**（`data-testid="dsh-restore-prev-backup"`）；恢复确认弹窗写明备份保存时间与包含的对象数量；恢复前先另存当前内容保护备份，恢复后 `clearHistory()` 避免旧撤销栈污染恢复的文档。
+- 切板 / 关窗前先 flush tldraw 节流持久化队列（防丢最后约 350ms 的笔迹）；切板期间立即清空 `editorRef` 并绑定 boardId，备份 / AI 导出 / AI 命令轮询都校验当前板一致，杜绝旧板内容写进新板备份或 AI 导出。
+- 文档如实说明：JSON 备份包含笔迹与形状结构快照，但嵌入图片素材二进制保存在 IndexedDB，不随 JSON 备份复制；换电脑恢复时外链 / 图片素材可能需要重新插入。
+
+### 擦除模型正确性
+- 新擦痕（`dsh-erase`）带**目标绑定与逻辑序号**：`meta.dshTargets`（只擦当时手势真正擦到的 draw id）、`meta.dshTf`（目标擦除时的页面变换矩阵）、`meta.dshSeq`（单调逻辑时间序号，不受置顶 / 置底 z 序调整影响）。
+- 后画的新笔迹不再被老擦痕误擦（即使穿过老擦痕区域）；移动 / 缩放 / 旋转被擦笔迹时，擦除洞按相对变换跟随笔迹，屏幕与导出 SVG / PNG 中都保持已擦区域不再出现，也不会在新位置误挖别的笔迹。
+- 兼容无 `dshTargets` 的旧擦痕 / 手工裸 `dsh-erase`：按不裁剪视口的页面 z 序 + 逻辑序号判定，笔迹与擦痕平移缩放到视口外仍作用于导出与小地图，绝不因视口裁剪漏擦；瓦片逐笔遮罩用共享 scratch 单独打洞再合成，不再整张瓦片统一打洞穿透下层笔迹。
+- 局部橡皮**单击（不移动直接松开）也能擦**掉圆环下的墨迹；整笔橡皮可命中**实心填充形状（geo / 便签等）内部**；完全被擦光的原 draw 在松手提交时删除并与新增擦痕同一事务，一步 `Ctrl+Z` 同时恢复原笔迹并去掉擦痕。
+- 移除后台每 1.5 秒、`history:'ignore'` 强删原笔迹的 sweep；启动维护只做空闲时迁移旧 `meta.dshMasks`、清理空擦痕壳等非破坏清理，跳过正在落笔手势与 `dsh-live-preview-*` 临时预览形状，彻底消除误删正在画的笔与不可撤销删除。
+- SVG 模式局部擦除实时预览使用非锁定临时 `dsh-erase` 预览形状，且不会被后台定时器删掉。
+
+### 渲染与性能
+- 双渲染模式：**Canvas 瓦片（默认，`dsh-render-mode-v1='canvas'`）与 SVG 矢量（`'svg'`）**，原生三横杠菜单项 `id="dsh-render-mode"`（标签「墨迹引擎：Canvas 瓦片（点击切到 SVG 矢量）」/「墨迹引擎：SVG 矢量（点击切到 Canvas）」）切换，无需刷新页面；两种模式下局部与整笔擦除均像素级过关。
+- 瓦片引擎防闪三不变量：**逐瓦片精确烘焙校验 + 互补矢量层（exact-once）**（`vectorOnly` 只由矢量画、瓦片严格不画；`buildTile` 逐张校验 `shapeProps` 集合与 `props` 引用完全匹配才复用缓存，不依赖异步 `store.listen` 时序）、热矢量层 `hotSet` 在擦除开始时精确并入瓦片、band 画布按整数瓦片网格对齐并 1:1 直贴；1250 点长笔画自动分段全程无掉墨帧、缩放不抖。
+- 窗口 `backgroundThrottling: false`，窗口被遮挡 / 副屏失焦时不被 Chromium 停掉 rAF。
+- 自定义 `DshMinimap` 只画可见墨段、不画 `dsh-erase`。
+- 构建期 tldraw 补丁（`scripts/patch-tldraw.mjs`）改为动态发现 `node_modules/.pnpm` 下 `tldraw@3.15.6*` 与所有 `@tldraw+utils@*`，补丁后做生效断言（`streamline: 0.28` / `targetFps = 240` 且无原版残留），失败直接 `process.exit(1)` 终止 build；保持幂等。
+
+### 交互与数位笔
+- 自定义左上工具条为 **3 个按钮**：背景（点阵 / 网格 / 素白循环）、专注模式、FPS 表；原生三横杠菜单含 **7 个自定义入口**：白板与备份…、插件管理…、命令面板…（Ctrl+K）、专注模式、切换背景、墨迹引擎切换、帮助…。
+- 数位笔钢笔模式：禁止在 `pointermove`/`pointerleave` 上因 `pointerType==='mouse'` 退出 `isPenMode`，只在鼠标左键按下且无手势时退出；`pointercancel` 正常收笔不卡住；笔离板补发 mouse move 不触发 `bailToMark` 重画。
+- 橡皮面板（选中橡皮时出现，`data-testid="dsh-eraser-panel"`）：局部 / 整笔两个模式按钮、4 档尺寸（`s|m|l|xl`）、快速滑动放大开关（`dsh-eraser-speed-panel-toggle`）。
+- 插件运行时：`registerToolbarButton` 标 `@deprecated`（不再渲染），统一引导 `registerCommand`；本地插件有 id 冲突保护（不能覆盖内置或别的插件已注册的 id）与加载死循环看门狗（上次加载中途异常退出则下次跳过自动加载并提示手动重载）；`registerTemplate` 保留给自制插件（`plugins-examples/my-template.js`、`stamp-time.js` 继续可用，`Ctrl+Z` 一步撤销）。
+
+### Electron / MCP / AI 安全
+- 外部链接只交系统默认浏览器打开（`window.open` 全部拒绝并经 `shell.openExternal` 仅放行 http/https），页面 `will-navigate` 禁止跳转外部 URL；IPC 校验发送者为窗口主框架；单实例锁；退出即删 `app-heartbeat.json`；`index.html` 新增 CSP meta。
+- MCP `whiteboard_canvas`（服务器版本 `1.3.0`）：`action:"write"` 支持可选 `boardId`（默认绑定入队时当前白板 id）；命令队列由主进程原子认领到 `processing/`，超时撤回写 `cancelled/<id>` 标记防止已认领未执行的命令晚到执行。
+- **AI 写入权限边界**：`update` / `delete` 默认只允许操作带 `meta.dshAgent` 的 AI 自建形状；修改 / 删除用户手动形状必须在该 item 显式传 `allowUserShapes: true`；锁定（`isLocked`）形状任何情况 AI 都不能改 / 删。帮助提示与 `docs/AI与DSH集成.md` 已同步写明。
+- `current.json` 中 `dsh-erase` 不再污染 `shapes` / `counts` / `totalBounds` / `regions`；`ink` 给出可见墨迹范围与 `erasedFraction` / `maskCount` 等字段（`units.note` 有说明）。
+- AI 协作开关默认关；关闭时文案改为如实写「AI 协作已关闭（不导出画布、不执行 AI 写入指令）」，不再宣称「零后台开销」。
+
+### 工程化与测试卫生
+- 接入 `tsconfig.json` 与 `typescript`：`pnpm build` 依次执行 `scripts/patch-tldraw.mjs` → `tsc --noEmit` → `vite build` → `scripts/sync-software.mjs`，类型错误直接阻止打包；新增 `pnpm typecheck`。
+- `package.json` 将 `tldraw` 精确锁定为 `3.15.6`（不用 `^`/`~`），避免内部未导出 ESM 路径随版本 / lockfile 变化。
+- 新增正式测试目录 `tests/`（入口 `pnpm test` / `node tests/run-all.mjs`，支持 `--only <关键字>`）：
+  - 公共 `tests/helpers/cdp.mjs`：连接调试端口（`WB_DEBUG_PORT`，默认 9223）、所有 CDP 调用带超时 reject、SIGINT/SIGTERM / 未捕获异常 / 退出时自动补发 pen + mouse `mouseReleased` 释放指针、`withTempBoard` 封装临时白板生命周期并在结束时切回原板、恢复 localStorage、删除临时板 IndexedDB、核验白板列表与运行前一致；
+  - 4 个核心用例迁入 `tests/` 并改造为全程临时白板：`verify-dual-eraser.mjs`、`verify-longstroke-noflash.mjs`、`verify-pen-and-minimap.mjs`、`verify-plugins.mjs`（插件用例对用户插件目录做同名文件备份 / 恢复 / 删除并重载，避免残留示例插件）；
+  - 新增 `tests/verify-audit-regressions.mjs`，覆盖 7 项审计回归（局部橡皮单击生效、后画笔迹不被老擦痕误擦、擦洞跟随笔迹移动、视口外擦痕导出 SVG 不丢失、逻辑序号不受 z 序影响、整笔橡皮命中实心填充内部、Ctrl+Z 恢复后无残留擦痕）；
+  - 15 个旧 `verify-*.mjs` 以普通 mv 归档至 `tests/legacy-quarantine/`（附危险行为警告 README，不被 `npm test` 执行）；根目录不再保留 `verify-*.mjs`；
+  - `scripts/png-decode.mjs` 移至 `tests/helpers/png-decode.mjs` 并在原位保留兼容重导出；4 个早期 Neutralino 时代脚本移至 `scripts/legacy-neutralino/` 归档。
+
+## 本地未发布修复（待用户体验确认后再发）
+
+- **彻底根治瓦片引擎下「连画每隔几秒闪一段、松笔闪一下」与「缩放字迹抖动」**（默认引擎切回流畅的 Canvas 瓦片）：
+  - **长笔分段闪烁根因**：tldraw `Drawing` 在点数超过 `maxPointsPerShape`（600 点）时，会自动把前半段标记 `isComplete: true` 并新建形状继续画；同时 tldraw 的 `store.listen` diff 回调为异步派发，当某帧 rAF 绘制先于回调执行时，前半段已变 `isComplete: true`（矢量层跳过它），但既不在 `hotSet` 也未烘进旧瓦片缓存——**该段笔迹在这一帧既不在瓦片也不在矢量层，凭空消失一帧，下一帧又恢复**。用 1250 点连续笔画在真实屏幕录像中精确复现：两次切分瞬间分别掉墨 `7358→26` 与 `14780→7389`。
+  - **三重防线根治**：
+    1) 新完成笔段进入**热矢量直绘队列**（容量 40 段，超出队列再交还瓦片；擦除开始时自动 flush 入瓦片保证擦除实时生效），刚写完的笔迹始终与原矢量直绘一致，不立刻切位图；
+    2) 每张瓦片记录其实际包含的 `shapeIds`，`drawFrame` 以**本帧瓦片实画集合**为准做兜底：凡本帧瓦片未画的笔迹一律在矢量层补画——彻底不受 `store.listen` 异步时序影响，绝不漏一帧；
+    3) 修复 `indicator` 的 Hook 顺序（`super.indicator` 先于条件 return 无条件调用，消除 Hooks 数量变化触发 React 报错的隐患）。
+  - **缩放抖动根治**：band 画布改为按整数瓦片网格对齐（backing 像素尺寸与 CSS 尺寸在同一像素档位内恒定，不随缩放逐帧取整重分配）；瓦片以 `drawImage(tile.canvas, ix*TILE_PX, iy*TILE_PX)` **1:1 原图像素直贴**（不做 CPU 双线性重采样，浏览器 GPU 用与 SVG 一致的 CSS 矩阵统一缩放）。实测缩放笔迹位置残差与 SVG 完全一致（无来回跳变）。
+  - `main.js` 增加 `backgroundThrottling: false`：窗口被部分遮挡或副屏切焦点时不被 Chromium 停掉 rAF。
+  - 默认墨迹引擎恢复为 **Canvas 瓦片**（用户实测比 SVG 流畅），SVG 矢量仍可在原生菜单切换。
+  - 验证：`verify-longstroke-noflash.mjs` **6/6**（1250 点长笔连画自动切 3 段全过程屏幕录像 **0 掉墨帧**，缩放抖动与 SVG 一致）；`verify-dual-eraser.mjs` **26/26**；`verify-pen-and-minimap.mjs` **20/20**；`verify-plugins.mjs` **46/46**。
+
+- **默认墨迹引擎切换为「SVG 矢量」（消除松笔闪跳、缩放字迹抖动与细白网格缝）**：
+  - 用户实测与合成帧测量证实：Canvas 瓦片模式在松笔切到瓦片位图瞬间墨迹像素面积一次性跳变约 +3.5%（SVG 仅逐帧 +1~2px 自然收笔）；缩放时 Canvas 因瓦片重采样+CSS 二次缩放+React/CSS transform 帧不同步，笔迹位置与线宽呈非单调来回抖动（SVG 每帧单调平滑）；768px 瓦片在非整数缩放比下相邻拼接产生极细网格白线。
+  - 因此默认渲染引擎改为 tldraw 原生 SVG 矢量（新用户与当前配置均默认 `svg`），纯矢量 DOM 由浏览器直接光栅化，从架构上消除上述三类伪影；原生菜单仍保留「墨迹引擎」一键切换 Canvas 瓦片，且局部/整笔擦除在两种模式下均像素级过关（26/26）。
+  - Canvas 瓦片模式同步修复拼接白线：相邻瓦片按共享整数目标像素边界绘制，消除双线性重采样的分数边界缝隙。
+
+- **数位笔「钢笔模式」闪烁 / 写完一笔笔迹被刷新重画（根因修复）**：
+  - 根因：旧 `setupPenModeRelease` 在 window 捕获阶段监听 `pointermove`，数位笔抬起/离板瞬间驱动补发的 `pointerType === 'mouse'` 移动事件会立刻把 tldraw 自动开启的 `isPenMode` 关掉；tldraw 随即不再拦截该 mouse move，`inputs.isPen` 变 false，触发 `Drawing` 的 `this.isPen && !inputs.isPen` → `bailToMark`（删掉刚写的整条笔迹）+ `startShape`（用鼠标点重起一笔）——这就是“每写完一笔闪一下、笔一离开数位板就退出钢笔模式、偶尔少一笔”的真凶。
+  - 修复：只在真正的**鼠标左键按下且无进行中的手势**时退出 `isPenMode`（保留鼠标随手可切换的便利，笔离板/悬停永不误退）；新增 `setupPenGestureGuard` 锁定手势进行中 `isPen` 一致并过滤非起手 pointerId 的移动/抬起事件；补上 tldraw 原生未监听的 **`pointercancel` 正常收笔**与游离 `isComplete:false` 笔迹兜底烘焙。
+  - 永久 CSS 隐藏 tldraw 的 `.tl-hit-test-blocker` 透明遮挡层（页面失焦/被遮挡时 tick 暂停会使 `cameraState` 卡在 `moving` 导致其永久盖住画布）。
+  - 修复 `PartialDrawShapeUtil.component` 的 React Hooks 顺序：把 `useValue` 与 `super.component` 移到条件 `return null` 之前，避免 Canvas ↔ SVG 切换时触发 React #300 崩溃。
+- **左下角小地图不再残留擦过的字或灰块**：新增自定义 `DshMinimap`（`src/dshMinimap.tsx`），替换 tldraw 原生小地图——跳过所有 `dsh-erase` 擦痕形状本身；对 draw 笔迹按「未被适用擦痕覆盖的连续线段」逐段绘制包围盒矩形；小地图内容包围盒只统计可见墨迹与视口。擦掉的线段立即在小地图消失，擦光后小地图完全干净（Canvas 与 SVG 两模式一致）。
+
+- **Canvas / SVG 双渲染模式均可开关、两种擦除全部过关**：在原生三横杠菜单新增「墨迹引擎：Canvas 瓦片 / SVG 矢量」切换（默认 Canvas 瓦片）。局部擦除（仿真擦除）与整笔擦除在两种模式下都支持实时预览、撤销/重做、空擦无痕、全盖自动清理、新笔迹不被老擦痕误擦（SVG 模式按创建顺序过滤适用擦痕并用响应式 `useValue` 驱动遮罩刷新；SVG 预览临时形状不锁定并忽略历史清理，杜绝预览残留）。
+- **左下角小地图灰区彻底清除**：「整条完全擦光」判定改为合并「作用于该笔迹的历史擦痕 + 本次轨迹」——分多次擦光一条线也会在真正看不见时删除原笔迹（`Ctrl+Z` 可恢复）；启动时自动清扫历史中已经完全不可见的原笔迹和不再碰到任何笔迹的空擦痕。
+- **专注模式与切换背景按钮恢复显示**：左上角保留三个简洁按钮「∷ 背景切换（点阵/网格/素白）」「◎ 专注模式（Ctrl+Shift+F，开启高亮）」「FPS 帧率」；原生气泡菜单内同样保留全部入口。
+
+- **空擦不再产生任何痕迹**：修复“橡皮在空白处擦，小地图左下角灰色区域不断增大”——只有真正擦到存活笔迹墨迹的连续轨迹段才生成擦除痕（按约 1/4 橡皮宽细分轨迹逐段判定，拖在空气里的段自动丢弃）；空擦手势结束时恢复临时打洞的瓦片、不创建任何形状。
+- **后写的笔迹不再在缩放后消失**：修复“在老擦痕上写字，缩放后部分笔迹消失”——瓦片重建改为按形状真实创建顺序交错重放「画笔迹 / 施加擦除痕」，新写的笔迹始终画在老擦痕之后，瓦片增量叠加与全量重建结果一致。
+- **命中判定改为纯欧氏距离**：绕开 tldraw `hitTestLineSegment` 线段分支用平方距离、点分支用非平方距离的量纲不一致问题，避免单击擦除误选远处笔迹。
+- **项目规则**：新增 `AGENTS.md`，明确未经用户本地体验确认不得 push 或发布 GitHub Release。
+
 ## v1.3.1（2026-01-01 · 性能重构与界面极简）
 
 > 根据实测反馈重做：默认模板与 Markdown 整理不受欢迎全部撤掉，橡皮密集涂鸦掉帧问题从架构层面重构。所有改动以「用户体验不退步」为前提，像素级回归测试验证。
