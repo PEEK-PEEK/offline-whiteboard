@@ -1000,19 +1000,27 @@ function App() {
       try {
         const snapObj = pendingLoad.snapshot as { store?: Record<string, unknown> }
         collabManager.runSuppressed(() => {
-          editor.store.loadStoreSnapshot(pendingLoad.snapshot as never)
+          // 使用官方 loadSnapshot（在单一外层 atomic 中恢复 document 并回填 instance/session 状态），
+          // 避免 store.loadStoreSnapshot 直接 clear() 清空相机/页状态引发 getZoomLevel/getSelectedShapeIds 渲染崩溃卸载。
+          editor.loadSnapshot(pendingLoad.snapshot as never)
+          if (pendingLoad.pageId) {
+            try { if (editor.getPage(pendingLoad.pageId as never)) editor.setCurrentPage(pendingLoad.pageId as never) } catch {}
+          } else {
+            // 快照未给当前页 id 时选快照中第一个 page 记录（兼容 .tldr 文件自带页 id）
+            const firstPage = Object.values(snapObj?.store || {}).find((r) => (r as { typeName?: string })?.typeName === 'page') as { id?: string } | undefined
+            if (firstPage?.id) {
+              try { if (editor.getPage(firstPage.id as never)) editor.setCurrentPage(firstPage.id as never) } catch {}
+            }
+          }
           editor.clearHistory()
         })
-        if (pendingLoad.pageId) {
-          try {
-            if (editor.getPage(pendingLoad.pageId as never)) editor.setCurrentPage(pendingLoad.pageId as never)
-          } catch {}
-        }
+        // 显式将合入记录持久化进本地 IndexedDB（确保合并后的记录全部落盘）
         const records = Object.values(snapObj?.store || {})
         if (records.length) {
           collabManager.runSuppressed(() => {
-            editor.run(() => { editor.store.put(records as never) }, { history: 'ignore', ignoreShapeLock: true })
-            editor.clearHistory()
+            editor.store.mergeRemoteChanges(() => {
+              editor.store.put(records as never)
+            })
           })
         }
         const client = (window as unknown as { tlsync?: { store: unknown; persistIfNeeded?: () => void } }).tlsync
@@ -1473,7 +1481,7 @@ function App() {
           await bridge.backup({ format: 'dsh-whiteboard-backup-v1', savedAt: new Date().toISOString(), boardId: currentId, boardName: current.name, boards, snapshot: curSnap })
         } catch {}
       }
-      ed.store.loadStoreSnapshot(res.payload.snapshot as never)
+      ed.loadSnapshot(res.payload.snapshot as never)
       ed.clearHistory()
       docVersionRef.current++
       lastBackupVerRef.current = -1
@@ -1512,6 +1520,141 @@ function App() {
   const [liveEditor, setLiveEditor] = useState<Editor | null>(null)
   const { pref: colorSchemePref, isDark: themeIsDark } = useEditorThemeSignals(liveEditor)
 
+  // 数据存放位置与旧白板导入状态
+  type DataLocState = {
+    currentDir: string
+    defaultDir: string
+    legacyDir: string
+    isDefaultPortable: boolean
+    migratedFrom: string | null
+    fallbackReason: string | null
+    legacyStillExists: boolean
+    isPackaged: boolean
+  }
+  type ImportBoardInput = { name?: string; snapshot: unknown; pageId?: string | null }
+  const [dataLoc, setDataLoc] = useState<DataLocState | null>(null)
+  const [dataLocMsg, setDataLocMsg] = useState('')
+  const [dataLocBusy, setDataLocBusy] = useState(false)
+  const [importStatus, setImportStatus] = useState('')
+  const [importBusy, setImportBusy] = useState(false)
+
+  const refreshDataLocation = async () => {
+    const br = window.dshDesktop as unknown as { getDataLocation?: () => Promise<DataLocState & { ok?: boolean }> } | undefined
+    if (!br || typeof br.getDataLocation !== 'function') return
+    try {
+      const r = await br.getDataLocation()
+      if (r && r.currentDir) setDataLoc(r)
+    } catch {}
+  }
+
+  // 批量导入核心：严格串行 await 每块板挂载落盘完成后再导下一块（避免切走导致前一块 reject）
+  // 只新建独立白板，绝不覆盖已有白板；与现有板名查重自动加（2）（3）。
+  const runImportBoards = async (rawItems: ImportBoardInput[]): Promise<{ imported: string[]; failed: string[] }> => {
+    const imported: string[] = []
+    const failed: string[] = []
+    const used = new Set(boardsRef.current.map((b) => b.name))
+    const uniqName = (base: string) => {
+      const clean = String(base || '').trim() || `导入的白板 ${imported.length + 1}`
+      if (!used.has(clean)) { used.add(clean); return clean }
+      for (let i = 2; i < 500; i++) {
+        const c = `${clean}（${i}）`
+        if (!used.has(c)) { used.add(c); return c }
+      }
+      return `${clean}-${Date.now()}`
+    }
+    for (let i = 0; i < rawItems.length; i++) {
+      const it = rawItems[i]
+      const name = uniqName(it.name || `导入的白板 ${i + 1}`)
+      try {
+        const resBoard = await createBoardWithSnapshot(name, it.snapshot, it.pageId ?? null)
+        imported.push(name)
+        // 立即写一份文件备份兜底，导入即有文件落盘
+        try {
+          const ed = editorRef.current
+          if (ed && window.dshDesktop && editorBoardIdRef.current === resBoard.boardId) {
+            window.dshDesktop.backup({
+              format: 'dsh-whiteboard-backup-v1',
+              savedAt: new Date().toISOString(),
+              boardId: resBoard.boardId,
+              boardName: name,
+              boards: boardsRef.current,
+              snapshot: ed.store.getStoreSnapshot(),
+            }).catch(() => {})
+          }
+        } catch {}
+      } catch (err) {
+        failed.push(`${name}：${String((err as Error)?.message || err)}`)
+        // 载入失败的残缺新板从列表移除并切回之前的白板，绝不让打不开的坏板留在用户列表里
+        try {
+          const leftover = boardsRef.current.find((b) => b.name === name)
+          if (leftover && currentIdRef.current === leftover.id) {
+            const rest = boardsRef.current.filter((b) => b.id !== leftover.id)
+            persistBoards(rest.length ? rest : [{ id: 'v1', name: '我的白板' }])
+            const fallbackId = rest[0]?.id || 'v1'
+            currentIdRef.current = fallbackId
+            setCurrentId(fallbackId)
+          }
+        } catch {}
+      }
+    }
+    return { imported, failed }
+  }
+  // 供自动化测试在隔离实例直接调用导入器（不弹系统文件对话框）
+  ;(window as unknown as { __dshImportBoards?: typeof runImportBoards }).__dshImportBoards = runImportBoards
+
+  const onPickAndImportFiles = async () => {
+    const br = window.dshDesktop as unknown as { pickImportFiles?: () => Promise<{ ok: boolean; canceled?: boolean; items?: ImportBoardInput[]; errors?: string[]; error?: string }> } | undefined
+    if (!br || typeof br.pickImportFiles !== 'function' || importBusy) return
+    setImportBusy(true)
+    setImportStatus('正在读取所选文件…')
+    try {
+      const r = await br.pickImportFiles()
+      if (r.canceled) { setImportStatus(''); return }
+      if (!r.ok || !r.items?.length) {
+        setImportStatus('未能导入：' + (r.error || (r.errors && r.errors.join('；')) || '文件中没有可识别的白板数据'))
+        return
+      }
+      setImportStatus(`正在依次导入 ${r.items.length} 块白板，请稍候…`)
+      const { imported, failed } = await runImportBoards(r.items)
+      const fileErrs = r.errors && r.errors.length ? `；另有 ${r.errors.length} 个文件跳过（${r.errors.slice(0, 2).join('；')}）` : ''
+      setImportStatus(`成功导入 ${imported.length} 块白板${imported.length ? '（' + imported.slice(0, 3).join('、') + (imported.length > 3 ? ' 等' : '') + '）' : ''}${failed.length ? '；失败 ' + failed.length + ' 块：' + failed[0] : ''}${fileErrs}。所有白板均新建导入，未覆盖任何原有白板。`)
+    } catch (err) {
+      setImportStatus('导入出错：' + String((err as Error)?.message || err))
+    } finally {
+      setImportBusy(false)
+      setPanelOpen(true)
+      void refreshDataLocation()
+    }
+  }
+
+  const onOpenBrowserMigrate = async () => {
+    const br = window.dshDesktop as unknown as { openBrowserMigratePage?: () => Promise<{ ok: boolean; error?: string }> } | undefined
+    if (!br || typeof br.openBrowserMigratePage !== 'function') return
+    setImportStatus('正在打开「旧版浏览器数据提取页」…')
+    const r = await br.openBrowserMigratePage()
+    if (r.ok) {
+      setImportStatus('已在默认浏览器打开提取页：① 在网页里勾选以前的白板并点击「导出为一个 .json」 → ② 回到这里点「导入文件…」选中刚下载的 json 即可。')
+    } else {
+      setImportStatus('打开提取页失败：' + (r.error || '未知错误'))
+    }
+  }
+
+  const onChangeDataDir = async (target: string) => {
+    const br = window.dshDesktop as unknown as { changeDataLocation?: (t: string) => Promise<{ ok: boolean; canceled?: boolean; restarting?: boolean; error?: string }> } | undefined
+    if (!br || typeof br.changeDataLocation !== 'function' || dataLocBusy) return
+    setDataLocBusy(true)
+    setDataLocMsg(target === '__pick__' ? '请在弹出的窗口中选择文件夹…' : '正在写入新目录并准备重启…')
+    try {
+      const r = await br.changeDataLocation(target)
+      if (r.canceled) { setDataLocMsg(''); setDataLocBusy(false); return }
+      if (!r.ok) { setDataLocMsg('无法更改：' + (r.error || '未知错误')); setDataLocBusy(false); return }
+      setDataLocMsg('数据已复制到新目录（原目录文件保留未删）。软件正在正常退出并自动重新打开…')
+    } catch {
+      // relaunch 时 IPC 连接断开也属正常
+      setDataLocMsg('软件正在自动重启到新数据目录…')
+    }
+  }
+
   // 本地离线识字与感知接口配置状态（仅在桌面 IPC 支持时启用）
   type LocalOcrInfoState = {
     installed: boolean
@@ -1545,6 +1688,7 @@ function App() {
   useEffect(() => {
     if (!panelOpen) return
     void refreshLocalOcrInfo()
+    void refreshDataLocation()
     const br = window.dshDesktop as unknown as { onLocalOcrProgress?: (cb: (p: { percent: number; message: string; phase: string }) => void) => () => void } | undefined
     const unsub = br && typeof br.onLocalOcrProgress === 'function' ? br.onLocalOcrProgress((p) => {
       setLocalOcrPct(p.percent || 0)
@@ -1822,7 +1966,25 @@ function App() {
                     </div>
                   ))}
                 </div>
-                <button className="dsh-new-board" data-testid="dsh-new-board" onClick={() => createBoard()}>+ 新建白板</button>
+                <div className="dsh-backup-row" style={{ marginTop: 8 }}>
+                  <button className="dsh-new-board" data-testid="dsh-new-board" style={{ marginTop: 0 }} onClick={() => createBoard()}>+ 新建白板</button>
+                  {typeof window !== 'undefined' && window.dshDesktop && (
+                    <button type="button" className="dsh-btn dsh-backup-btn" data-testid="dsh-import-boards" disabled={importBusy} onClick={() => { void onPickAndImportFiles() }}>
+                      {importBusy ? '正在导入…' : '导入文件…'}
+                    </button>
+                  )}
+                </div>
+                {typeof window !== 'undefined' && window.dshDesktop && (
+                  <>
+                    <div className="dsh-status-note" style={{ marginTop: 6 }}>
+                      支持本软件备份 .json、tldraw .tldr、纯画布快照，以及下方浏览器迁移导出的多板合并 .json（可多选，自动作为新白板导入、不覆盖现有白板）。
+                    </div>
+                    <button type="button" className="dsh-btn" data-testid="dsh-migrate-browser" style={{ marginTop: 8, width: '100%' }} onClick={() => { void onOpenBrowserMigrate() }}>
+                      旧 HTML 版的数据还在浏览器里？一键提取迁移
+                    </button>
+                  </>
+                )}
+                {(importStatus || importBusy) && <div className="dsh-backup-status" data-testid="dsh-import-status" style={{ marginTop: 8, whiteSpace: 'pre-wrap' }}>{importStatus}</div>}
               </div>
 
               {/* 第 2 节：外观主题（唯一主题选择器，与 tldraw 原生偏好主题同源同步） */}
@@ -1858,6 +2020,42 @@ function App() {
                       <button type="button" className="dsh-btn dsh-backup-btn" data-testid="dsh-restore-prev-backup" onClick={() => { void restoreBackup('prev') }} title="恢复上一代自动备份（最近备份异常时备用）">上一份</button>
                     </div>
                     <div className="dsh-backup-status" data-testid="dsh-backup-status">自动备份{backupStatus ? ' · 上次 ' + backupStatus : ' 每 8 秒在画布变化时自动进行'}</div>
+                  </div>
+                </div>
+              )}
+
+              {/* 数据存放位置（默认便携在软件目录 data 文件夹，支持自定义更改并自动迁移） */}
+              {typeof window !== 'undefined' && window.dshDesktop && dataLoc && (
+                <div className="dsh-sec" data-testid="dsh-data-loc-sec">
+                  <div className="dsh-sec-title">数据存放位置</div>
+                  <div className="dsh-backup-box">
+                    <div className="dsh-status-note" style={{ marginBottom: 6 }}>
+                      白板的 IndexedDB 数据库、设置、自动备份（backups）与插件全部存放在此文件夹：
+                    </div>
+                    <div className="dsh-mono-path" data-testid="dsh-data-loc-path" style={{ fontFamily: 'var(--wb-mono)', fontSize: 12, wordBreak: 'break-all', padding: '7px 9px', borderRadius: 6, background: 'var(--wb-bg-subtle)', border: '1px solid var(--wb-border)', userSelect: 'text' }}>
+                      {dataLoc.currentDir}
+                    </div>
+                    <div className="dsh-status-note" style={{ marginTop: 6 }}>
+                      {dataLoc.isDefaultPortable ? '当前为软件目录便携模式（数据跟随软件文件夹，不占 C 盘）。' : dataLoc.currentDir === dataLoc.defaultDir ? '当前使用软件目录存放。' : dataLoc.isPackaged ? '当前为自定义数据目录。' : '当前为开发/指定目录模式。'}
+                    </div>
+                    <div className="dsh-backup-row" style={{ marginTop: 8 }}>
+                      <button type="button" className="dsh-btn dsh-backup-btn" data-testid="dsh-change-data-dir" disabled={dataLocBusy} onClick={() => { void onChangeDataDir('__pick__') }}>更改目录…</button>
+                      <button type="button" className="dsh-btn dsh-backup-btn" data-testid="dsh-open-data-dir" onClick={() => { const b = window.dshDesktop as unknown as { openDataDir?: () => Promise<unknown> } | undefined; b?.openDataDir?.() }}>打开数据文件夹</button>
+                      {!dataLoc.isDefaultPortable && dataLoc.isPackaged && (
+                        <button type="button" className="dsh-btn dsh-backup-btn" data-testid="dsh-reset-data-dir" disabled={dataLocBusy} onClick={() => { void onChangeDataDir('') }}>恢复默认（软件目录）</button>
+                      )}
+                    </div>
+                    {dataLoc.migratedFrom && dataLoc.legacyStillExists && (
+                      <div className="dsh-status-note" style={{ marginTop: 8 }}>
+                        已自动从旧目录迁入数据（<span style={{ wordBreak: 'break-all' }}>{dataLoc.migratedFrom}</span>），旧目录原文件<strong>完整保留未删除</strong>。确认新位置一切正常后，可点「打开旧目录」手动清理以释放 C 盘空间。
+                        <div style={{ marginTop: 6 }}>
+                          <button type="button" className="dsh-btn dsh-backup-btn" data-testid="dsh-open-legacy-dir" onClick={() => { const b = window.dshDesktop as unknown as { openLegacyDataDir?: () => Promise<unknown> } | undefined; b?.openLegacyDataDir?.() }}>打开旧目录</button>
+                        </div>
+                      </div>
+                    )}
+                    {(dataLoc.fallbackReason || dataLocMsg) && (
+                      <div className="dsh-backup-status" data-testid="dsh-data-loc-msg" style={{ marginTop: 8, whiteSpace: 'pre-wrap' }}>{dataLocMsg || dataLoc.fallbackReason}</div>
+                    )}
                   </div>
                 </div>
               )}

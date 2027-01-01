@@ -80,3 +80,11 @@
   - 测试结束 `finally` 里先发 `mouseReleased`（释放笔/鼠标捕获），切回原白板 id、原样恢复 `localStorage['dsh-boards-v1']` 及相关设置键、删除临时白板的 IndexedDB（`TLDRAW_DOCUMENT_v2offline-whiteboard-<boardId>`）；
   - 不要中途杀死后留下鼠标未松开（公共 `cdp.mjs` 已注册 SIGTERM/SIGINT 自动抬笔钩子），避免测试轮内随意 `location.reload()`；
   - `tests/legacy-quarantine/` 是历史归档的危险旧脚本，**不要运行**。
+
+## 数据存放目录（便携默认）与旧白板导入铁律
+- **打包版默认便携目录**：`app.isPackaged` 且未显式传 `--user-data-dir` / `WB_USER_DATA_DIR` 时，`main.js` 在 `requestSingleInstanceLock()` 和 `app.whenReady()` **之前**执行 `app.setPath('userData', '<exeDir>/data')` 与 `sessionData`。白板本体（IndexedDB）、白板列表（LocalStorage）、`backups/`、`agent/`、`plugins/` 全部落在该目录，不再默认写入 `%APPDATA%`。
+- **测试隔离最高优先级**：只要命令行含 `--user-data-dir` 或环境变量 `WB_USER_DATA_DIR` 非空，便携重定向**必须跳过**，绝不覆盖隔离实例目录（`tests/verify-import-data.mjs` 断言此项）。开发未打包（`!app.isPackaged`）也不自动重定向。
+- **目录引导指针与自动迁移（只复制不删除）**：自定义目录配置写 `<exeDir>/wb-data-config.json`（不可写时退到 `<ORIGINAL_USER_DATA_DIR>/wb-data-config.json`），内容 `{ customDataDir: '绝对路径或相对 exeDir 的路径' }`，`customDataDir` 为空串/`null` 表示使用默认便携目录。启动或 `dsh:change-data-location` 迁移时只复制 `IndexedDB / Local Storage / Session Storage / backups / agent / plugins / blob_storage`（过滤 `LOCK`、`Singleton*` 与 `.lock`），**绝不删除或移动旧目录原文件**；写 `.wb-data-origin.json` 标记来源供 UI 展示「打开旧目录」。重启生效必须 `app.relaunch(); app.quit()`（走 `before-quit` 与 `__dshFlushBeforeQuit` 落盘），严禁 `app.exit(0)`。目录不可写时回退原 `userData` 并在 `fallbackReason` 如实告知。
+- **打包 zip 铁律**：**必须排除**软件目录下的 `data/`、`wb-data-config.json` 和任何用户生成的备份/缓存，绝不能把本机已迁入的用户数据或自定义目录指针打进 Release 包！
+- **快照导入必须用官方 `editor.loadSnapshot` 而非裸 `store.loadStoreSnapshot`**：后者内部 `this.clear()` 清空整个 store（含 `instance` / `camera` / `instance_page_state` 会话记录），在非原子外层恢复时触发 `getZoomLevel`/`getSelectedShapeIds` 读取 undefined 崩溃，被 tldraw `<Crash>` 错误边界卸载 `<Tldraw>`，导致 `handleMount` 的 `pendingLoad` 以「载入后被切走」reject！`editor.loadSnapshot`（对应 `loadSnapshot` 工具函数）在外层单一 `atomic` 中恢复 document 并回填 `pluckPreservingValues` 保存的 instance/session 状态，安全无竞态。
+- **批量导入旧白板**：`parseWhiteboardJsonText`（`scripts/import-parser.cjs`）统一解析本软件备份 JSON、tldraw 快照、`.tldr` 与多板迁移包 `dsh-whiteboard-multi-export-v1`；渲染层 `runImportBoards`（挂到 `window.__dshImportBoards` 供隔离测试）**严格串行 `await createBoardWithSnapshot`**，板名与现有列表查重加 `（2）`，只新建白板绝不覆盖现有板，失败板自动从列表剔除。浏览器残留数据通过「一键提取迁移」生成 `<userData>/agent/browser-migrate.html`（`scripts/browser-migrate-page.mjs`）用默认浏览器打开，导出多板合并 `.json` 再导入。

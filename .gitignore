@@ -10,3 +10,5 @@ software/neutralino-win_x64.exe
 
 # local release artifacts
 release/
+/data/
+/wb-data-config.json

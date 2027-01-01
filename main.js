@@ -1,5 +1,5 @@
 // Electron 主进程:加载白板界面 + 本地自动备份
-const { app, BrowserWindow, ipcMain, shell } = require('electron')
+const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const crypto = require('crypto')
@@ -217,6 +217,160 @@ function stopAiLiveServer() {
     }
   } catch {}
 }
+
+// ============================================================================
+// 数据存放目录解析（便携模式：默认放在软件 exe 同级 data 目录，彻底离开 C 盘；支持自定义目录与自动迁移）
+// 注意铁律：
+//  1. 显式传入 --user-data-dir 或环境变量 WB_USER_DATA_DIR 时，绝不覆盖（测试隔离最高优先级）；
+//  2. 开发未打包（!app.isPackaged）默认不自动改到软件目录，保持 Electron 默认路径；
+//  3. 首次迁移只「复制」旧目录核心数据到目标目录，绝不删除或移动原目录任何文件（用户确认无误后可手动清理）。
+// ============================================================================
+const ORIGINAL_USER_DATA_DIR = app.getPath('userData')
+let dataLocationState = {
+  currentDir: ORIGINAL_USER_DATA_DIR,
+  defaultDir: path.join(path.dirname(process.execPath), 'data'),
+  legacyDir: ORIGINAL_USER_DATA_DIR,
+  isDefaultPortable: false,
+  migratedFrom: null,
+  fallbackReason: null,
+}
+
+function canWriteDir(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+    const probe = path.join(dir, '.wb-write-test-' + process.pid)
+    fs.writeFileSync(probe, 'ok')
+    fs.unlinkSync(probe)
+    return true
+  } catch { return false }
+}
+
+function getDataConfigPaths() {
+  const exeDir = path.dirname(process.execPath)
+  const list = [path.join(exeDir, 'wb-data-config.json')]
+  const fallbackList = [path.join(ORIGINAL_USER_DATA_DIR, 'wb-data-config.json')]
+  return { primary: list[0], fallback: fallbackList[0], all: list.concat(fallbackList) }
+}
+
+function readCustomDataDirFromConfig() {
+  const { all } = getDataConfigPaths()
+  for (const p of all) {
+    try {
+      if (!fs.existsSync(p)) continue
+      const cfg = JSON.parse(fs.readFileSync(p, 'utf8'))
+      if (cfg && typeof cfg.customDataDir === 'string' && cfg.customDataDir.trim()) {
+        const raw = cfg.customDataDir.trim()
+        const dir = path.isAbsolute(raw) ? raw : path.resolve(path.dirname(p), raw)
+        return dir
+      }
+    } catch {}
+  }
+  return null
+}
+
+function copyDataSubdirs(fromDir, toDir) {
+  const subs = ['IndexedDB', 'Local Storage', 'Session Storage', 'backups', 'agent', 'plugins', 'blob_storage']
+  let copiedAny = false
+  for (const sub of subs) {
+    const src = path.join(fromDir, sub)
+    const dst = path.join(toDir, sub)
+    try {
+      if (!fs.existsSync(src)) continue
+      if (fs.existsSync(dst) && fs.readdirSync(dst).length > 0) continue // 目标已有内容则不覆盖
+      fs.mkdirSync(path.dirname(dst), { recursive: true })
+      fs.cpSync(src, dst, {
+        recursive: true,
+        filter: (s) => {
+          const base = path.basename(s)
+          return base !== 'LOCK' && !base.endsWith('.lock') && !base.startsWith('Singleton')
+        },
+      })
+      copiedAny = true
+    } catch (err) {
+      console.warn('[data-migrate] 复制子目录跳过:', sub, String(err && err.message || err))
+    }
+  }
+  return copiedAny
+}
+
+function resolveDataLocationEarly() {
+  const argvJoined = process.argv.join(' ')
+  const explicitUserData = /--user-data-dir(?:=|\s)/i.test(argvJoined) || !!process.env.WB_USER_DATA_DIR
+  if (explicitUserData) {
+    dataLocationState = {
+      ...dataLocationState,
+      currentDir: app.getPath('userData'),
+      isDefaultPortable: false,
+    }
+    return
+  }
+  const exeDir = path.dirname(process.execPath)
+  const defaultPortable = path.join(exeDir, 'data')
+  dataLocationState.defaultDir = defaultPortable
+  if (!app.isPackaged) {
+    dataLocationState.isDefaultPortable = false
+    return
+  }
+
+  const customDir = readCustomDataDirFromConfig()
+  const candidate = customDir || defaultPortable
+  let target = candidate
+  let fallbackReason = null
+  if (!canWriteDir(candidate)) {
+    fallbackReason = `目录不可写（例如软件放在受保护的系统目录）：${candidate}。本次仍使用原位置 ${ORIGINAL_USER_DATA_DIR}。`
+    target = ORIGINAL_USER_DATA_DIR
+  }
+
+  // 在 Chromium 初始化 IndexedDB / LocalStorage 之前迁移旧数据（仅当目标还没有本地数据库时）
+  try {
+    const targetHasData = fs.existsSync(path.join(target, 'Local Storage')) || fs.existsSync(path.join(target, 'IndexedDB'))
+    if (target !== ORIGINAL_USER_DATA_DIR && !targetHasData) {
+      // 迁移来源：自定义目录优先从当前默认软件目录(若存在数据)或旧 C 盘目录迁入
+      const sources = [defaultPortable, ORIGINAL_USER_DATA_DIR]
+      for (const src of sources) {
+        if (path.resolve(src) === path.resolve(target)) continue
+        const srcHasData = fs.existsSync(path.join(src, 'Local Storage')) || fs.existsSync(path.join(src, 'IndexedDB'))
+        if (!srcHasData) continue
+        const ok = copyDataSubdirs(src, target)
+        if (ok) {
+          try {
+            atomicWriteFile(path.join(target, '.wb-data-origin.json'), JSON.stringify({ migratedFrom: src, at: new Date().toISOString(), note: '旧目录原文件保留未删除' }))
+          } catch {}
+        }
+        break
+      }
+    }
+  } catch (err) {
+    console.warn('[data-migrate] 启动迁移异常（不影响继续启动）:', err)
+  }
+
+  try {
+    app.setPath('userData', target)
+    app.setPath('sessionData', target)
+  } catch (err) {
+    target = ORIGINAL_USER_DATA_DIR
+    fallbackReason = String(err && err.message || err)
+  }
+
+  let migratedFrom = null
+  try {
+    const markerPath = path.join(target, '.wb-data-origin.json')
+    if (fs.existsSync(markerPath)) {
+      const mObj = JSON.parse(fs.readFileSync(markerPath, 'utf8'))
+      if (mObj && mObj.migratedFrom) migratedFrom = mObj.migratedFrom
+    }
+  } catch {}
+
+  dataLocationState = {
+    currentDir: app.getPath('userData'),
+    defaultDir: defaultPortable,
+    legacyDir: ORIGINAL_USER_DATA_DIR,
+    isDefaultPortable: path.resolve(target) === path.resolve(defaultPortable),
+    migratedFrom,
+    fallbackReason,
+  }
+}
+resolveDataLocationEarly()
 
 // 未经审批/锁以外的实例不注册任何 IPC 和窗口回调
 const gotLock = app.requestSingleInstanceLock()
@@ -672,6 +826,161 @@ if (!gotLock) {
       localOcrProgress = { phase: 'idle', percent: 0, message: '已移除本地离线识字组件' }
       return { ok: true }
     } catch (err) { return { ok: false, error: String(err?.message || err) } }
+  })
+
+  // ---- 数据存放位置（查看 / 迁移更改 / 恢复默认）与旧 HTML 文件导入 IPC ----
+  handleTrusted('dsh:get-data-location', async () => {
+    try {
+      return {
+        ok: true,
+        currentDir: dataLocationState.currentDir || app.getPath('userData'),
+        defaultDir: dataLocationState.defaultDir,
+        legacyDir: dataLocationState.legacyDir || ORIGINAL_USER_DATA_DIR,
+        isDefaultPortable: !!dataLocationState.isDefaultPortable,
+        migratedFrom: dataLocationState.migratedFrom,
+        fallbackReason: dataLocationState.fallbackReason,
+        legacyStillExists: fs.existsSync(dataLocationState.legacyDir || ORIGINAL_USER_DATA_DIR),
+        isPackaged: app.isPackaged,
+      }
+    } catch (err) { return { ok: false, error: String(err && err.message || err) } }
+  })
+
+  handleTrusted('dsh:change-data-location', async (event, targetPath) => {
+    try {
+      if (!app.isPackaged) return { ok: false, error: '当前为源码开发模式（未打包），不支持自动迁移数据目录。' }
+      const argvJoined = process.argv.join(' ')
+      if (/--user-data-dir(?:=|\s)/i.test(argvJoined) || process.env.WB_USER_DATA_DIR) {
+        return { ok: false, error: '当前实例使用了 --user-data-dir 指定目录，不允许运行中覆盖。' }
+      }
+      const curDir = app.getPath('userData')
+      const defaultPortable = path.join(path.dirname(process.execPath), 'data')
+      if (targetPath === '__pick__') {
+        const win = BrowserWindow.fromWebContents(event.sender)
+        const opts = { title: '选择白板数据保存目录', properties: ['openDirectory', 'createDirectory'] }
+        const sel = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+        if (sel.canceled || !sel.filePaths?.[0]) return { ok: true, canceled: true }
+        targetPath = sel.filePaths[0]
+      }
+      let target = defaultPortable
+      let customValue = null
+      if (targetPath && String(targetPath).trim()) {
+        target = path.resolve(String(targetPath).trim())
+        if (path.resolve(target) !== path.resolve(defaultPortable)) customValue = target
+      }
+      if (path.resolve(target) === path.resolve(curDir)) {
+        return { ok: false, error: '目标目录与当前数据目录相同，无需更改。' }
+      }
+      // 防父子目录递归覆盖
+      const rel1 = path.relative(curDir, target)
+      const rel2 = path.relative(target, curDir)
+      if (!rel1.startsWith('..') || !rel2.startsWith('..')) {
+        return { ok: false, error: '目标目录不能与当前数据目录互为包含关系（父子目录），请选择独立的文件夹。' }
+      }
+      if (!canWriteDir(target)) return { ok: false, error: '目标目录不可写或无权限创建：' + target }
+
+      // 1) 先确保渲染层把内存里未落盘的 IndexedDB 事务刷盘
+      const win = BrowserWindow.fromWebContents(event.sender)
+      if (win && !win.isDestroyed()) {
+        await Promise.race([
+          Promise.resolve(win.webContents.executeJavaScript('(window.__dshFlushBeforeQuit ? window.__dshFlushBeforeQuit() : Promise.resolve())', true)).catch(() => {}),
+          new Promise((r) => setTimeout(r, 2000)),
+        ])
+      }
+
+      // 2) 复制当前全部白板数据库、设置与备份到新目录（复制不删除原目录）
+      copyDataSubdirs(curDir, target)
+      try {
+        atomicWriteFile(path.join(target, '.wb-data-origin.json'), JSON.stringify({ migratedFrom: curDir, at: new Date().toISOString(), note: '旧目录原文件保留未删除' }))
+      } catch {}
+
+      // 3) 写引导配置文件（优先 exe 同级，便于便携打包随目录移动；不可写则退回旧 userData）
+      const cfgObj = JSON.stringify({ customDataDir: customValue || '' }, null, 2)
+      const { primary, fallback } = getDataConfigPaths()
+      let wrote = false
+      try { atomicWriteFile(primary, cfgObj); wrote = true } catch {}
+      if (!wrote) atomicWriteFile(fallback, cfgObj)
+      // 若两处都已不存在 customDataDir（恢复默认），清理可能残留的旧 custom 配置指向
+      if (!customValue) {
+        try {
+          for (const p of [primary, fallback]) {
+            if (fs.existsSync(p) && path.resolve(JSON.parse(fs.readFileSync(p, 'utf8')).customDataDir || '') !== path.resolve(defaultPortable)) {
+              atomicWriteFile(p, JSON.stringify({ customDataDir: '' }, null, 2))
+            }
+          }
+        } catch {}
+      }
+
+      // 4) 正常退出并重启软件（走 before-quit / close 拦截完整落盘，绝不 app.exit 强杀）
+      setTimeout(() => {
+        try { app.relaunch() } catch {}
+        try { app.quit() } catch {}
+      }, 350)
+      return { ok: true, restarting: true, targetDir: target }
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err) }
+    }
+  })
+
+  handleTrusted('dsh:open-data-dir', async () => {
+    try { await shell.openPath(app.getPath('userData')); return { ok: true } } catch (err) { return { ok: false, error: String(err) } }
+  })
+
+  handleTrusted('dsh:open-legacy-data-dir', async () => {
+    try { await shell.openPath(dataLocationState.legacyDir || ORIGINAL_USER_DATA_DIR); return { ok: true } } catch (err) { return { ok: false, error: String(err) } }
+  })
+
+  // 选择并解析本地白板文件（支持 .json / .tldr / 多板迁移包）
+  handleTrusted('dsh:pick-import-files', async (event) => {
+    try {
+      const win = BrowserWindow.fromWebContents(event.sender)
+      const opts = {
+        title: '选择要导入的白板文件（可多选）',
+        properties: ['openFile', 'multiSelections'],
+        filters: [
+          { name: '白板备份 / 迁移文件', extensions: ['json', 'tldr'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      }
+      const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+      if (res.canceled || !res.filePaths?.length) return { ok: true, canceled: true, items: [], errors: [] }
+      const { parseWhiteboardJsonText, dedupeName } = require('./scripts/import-parser.cjs')
+      const usedNames = new Set()
+      const items = []
+      const errors = []
+      const paths = res.filePaths.slice(0, 30)
+      for (const file of paths) {
+        try {
+          const stat = fs.statSync(file)
+          if (stat.size > 64 * 1024 * 1024) throw new Error('单个文件超过 64MB 上限')
+          const text = fs.readFileSync(file, 'utf8')
+          const parsed = parseWhiteboardJsonText(text, path.basename(file))
+          for (const it of parsed) {
+            items.push({ ...it, name: dedupeName(it.name, usedNames) })
+          }
+        } catch (err) {
+          errors.push(`${path.basename(file)}：${String(err && err.message || err)}`)
+        }
+      }
+      return { ok: true, canceled: false, items, errors, skippedNames: items.map((i) => i.name) }
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err), items: [], errors: [String(err)] }
+    }
+  })
+
+  // 生成并打开浏览器迁移辅助页（供旧 HTML 版数据还留在浏览器 IndexedDB 中的用户一键导出）
+  handleTrusted('dsh:open-browser-migrate-page', async () => {
+    try {
+      const modUrl = pathToFileURL(path.join(__dirname, 'scripts', 'browser-migrate-page.mjs')).href
+      const mod = await import(modUrl)
+      const html = mod.buildBrowserMigrateHtml()
+      const outFile = path.join(ensureAgentDir(), 'browser-migrate.html')
+      atomicWriteFile(outFile, html)
+      const openErr = await shell.openPath(outFile)
+      if (openErr) return { ok: false, error: openErr, filePath: outFile }
+      return { ok: true, filePath: outFile }
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err) }
+    }
   })
 
   handleTrusted('dsh:get-plugins-dir', async () => {
