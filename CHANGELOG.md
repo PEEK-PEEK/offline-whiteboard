@@ -1,6 +1,14 @@
 # 更新记录
 
 
+## 本地未发布 · 第四轮低帧平滑（平移悬停检测/band 重绘跳过/缩放分帧重建）
+- **平移期间跳过 tldraw 悬停命中检测**：`patch-tldraw.mjs` 在 `updateHoveredShapeId.mjs` 中对中键平移标记短路；`main.tsx` 维护 `__dshMiddlePanning` 并清除旧悬停。Canvas 模式渲染列表含全部笔迹，原先每 32ms 一次 `getShapeAtPoint(renderingOnly:true)` 对大板做全板几何/遮罩求值（2434 形状、120 帧内 29 次），是平移低帧主因之一。
+- **`notVisibleShapes` 非墨迹列表缓存**：按页面形状 ID Set 实例缓存非墨迹形状列表，相机变化不再每次重建 2400+ 形状数组。
+- **band 画布重绘跳过**：`Tile.version` + `bandDrawn` 布局签名/瓦片版本序列，纯平移且瓦片布局未变时跳过清屏与全幅 `drawImage`（每帧原需重贴 12~20 张 768² 瓦片 ≈1.3ms 引擎耗时及大量 GPU 上传）。
+- **缩放路径缓存与缩放无关**：移除 `forceSolid`/`dotAdjustment` 引起的缩放阈值 Path2D 重建，跨 0.5/0.2/笔宽阈值时不再整批重算（原先一次 400~1100 miss、单帧 20~108ms）。
+- **缩放延迟换档 + 后台分帧构建**：缩放进行中保持旧档瓦片显示（浏览器随相机缩放），停稳 ≈140ms 后进入换档重建：旧画布保持不动不重绘，新档瓦片按约 3ms/帧预算后台构建，全部可见瓦片就绪后一帧切换并丢弃旧档；缩放中视口变化新增的瓦片同样预算构建，只对未建出瓦片里的笔迹做矢量兜底。
+- **真实大板副本实测（2434 形状 / 2428 笔迹 / 9.3 万点）**：中键平移均值 7.56→7.03ms、p90 13.2→8.3ms、p95 14.9→8.4ms、>10ms 帧 64/345→3/305，平移期间 `getShapeAtPoint` 29→2 次；放大 0.305→8 平均 8.34→7.52ms、p95 20.1→16.8ms、最大峰值 63→32.5ms、无 >33ms 帧；缩小方向 p90/p95 与改动前基本持平（极低缩放下单张瓦片首次栅格化仍会带来偶发 20~30ms 帧）。全量 15 套回归 306 项通过。
+
 ## 本地未发布 · tldraw 渲染层攻坚与高频交互优化（三轮）
 - **Canvas 模式跳过笔迹 DOM 包装层（tldraw 渲染层补丁）**：用 tldraw `atom` 信号驱动，Canvas 模式下 `getUnorderedRenderingShapes(true)` 不为瓦片引擎接管的 draw 形状创建 `.tl-shape` 包装与逐形状 Reactor；扁平页走 `getCurrentPageShapes()` 直接过滤非墨迹 DOM 形状的快速路径；导出路径（false）与 SVG 模式不受影响。
 - **消除 culling 全板轮询**：`notVisibleShapes` 在 Canvas 模式只算非墨迹 DOM 形状；`BackToContent` 的 Reactor 在 Canvas 模式短路（不再每次落笔/平移遍历全部形状）。修复补丁初版在 computed 中引用未初始化 Set 的 TDZ 首屏竞态（启动稳定性 4/4 验证）。

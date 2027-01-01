@@ -229,7 +229,36 @@ function patchNotVisibleShapes(file) {
   const before = readFileSync(file, 'utf8')
   let src = before
   const anchor = '  const shapesIds = editor.getCurrentPageShapeIds();\n  const viewportPageBounds = editor.getViewportPageBounds();\n'
-  const inject = '  const dshG = typeof globalThis !== "undefined" ? globalThis : null;\n  const dshCanvasActive = !!(dshG && dshG.__dshCanvasModeAtom && dshG.__dshCanvasModeAtom.get() && typeof dshG.__dshIsCanvasInkShape === "function");\n  const viewportPageBounds = editor.getViewportPageBounds();\n  if (dshCanvasActive) {\n    const dshNotVisible = /* @__PURE__ */ new Set();\n    const dshPageShapes = editor.getCurrentPageShapes();\n    for (let dshI = 0; dshI < dshPageShapes.length; dshI++) {\n      const dshShape = dshPageShapes[dshI];\n      if (dshG.__dshIsCanvasInkShape(dshShape)) continue;\n      const dshBounds = editor.getShapePageBounds(dshShape.id);\n      if (dshBounds === void 0 || !viewportPageBounds.includes(dshBounds)) dshNotVisible.add(dshShape.id);\n    }\n    return dshNotVisible;\n  }\n  const shapesIds = editor.getCurrentPageShapeIds();\n'
+  const branch = [
+    '  if (dshCanvasActive) {',
+    '    const dshIds = editor.getCurrentPageShapeIds();',
+    '    const dshCache = dshG.__dshNotVisibleNonInk || (dshG.__dshNotVisibleNonInk = new WeakMap());',
+    '    let dshNonInk = dshCache.get(dshIds);',
+    '    if (!dshNonInk) {',
+    '      dshNonInk = [];',
+    '      for (const dshId of dshIds) {',
+    '        const dshShape = editor.getShape(dshId);',
+    '        if (dshShape && !dshG.__dshIsCanvasInkShape(dshShape)) dshNonInk.push(dshShape);',
+    '      }',
+    '      dshCache.set(dshIds, dshNonInk);',
+    '    }',
+    '    const dshNotVisible = new Set();',
+    '    for (let dshI = 0; dshI < dshNonInk.length; dshI++) {',
+    '      const dshShape = dshNonInk[dshI];',
+    '      const dshBounds = editor.getShapePageBounds(dshShape.id);',
+    '      if (dshBounds === void 0 || !viewportPageBounds.includes(dshBounds)) dshNotVisible.add(dshShape.id);',
+    '    }',
+    '    return dshNotVisible;',
+    '  }',
+  ].join('\n')
+  const header = [
+    '  const dshG = typeof globalThis !== "undefined" ? globalThis : null;',
+    '  const dshCanvasActive = !!(dshG && dshG.__dshCanvasModeAtom && dshG.__dshCanvasModeAtom.get() && typeof dshG.__dshIsCanvasInkShape === "function");',
+    '  const viewportPageBounds = editor.getViewportPageBounds();',
+  ].join('\n') + '\n'
+  const inject = header + branch + '\n  const shapesIds = editor.getCurrentPageShapeIds();\n'
+  const oldBranch = '  if (dshCanvasActive) {\n    const dshNotVisible = /* @__PURE__ */ new Set();\n    const dshPageShapes = editor.getCurrentPageShapes();\n    for (let dshI = 0; dshI < dshPageShapes.length; dshI++) {\n      const dshShape = dshPageShapes[dshI];\n      if (dshG.__dshIsCanvasInkShape(dshShape)) continue;\n      const dshBounds = editor.getShapePageBounds(dshShape.id);\n      if (dshBounds === void 0 || !viewportPageBounds.includes(dshBounds)) dshNotVisible.add(dshShape.id);\n    }\n    return dshNotVisible;\n  }\n'
+  if (src.includes(oldBranch) && !src.includes('__dshNotVisibleNonInk')) src = src.replace(oldBranch, branch + '\n')
   if (src.includes(anchor) && !src.includes('dshCanvasActive')) src = src.replace(anchor, inject)
   const changed = src !== before
   if (changed) writeFileSync(file, src)
@@ -238,7 +267,33 @@ function patchNotVisibleShapes(file) {
 
 function verifyNotVisibleShapes(file, src) {
   if (!src.includes('const dshCanvasActive =')) fail(`${file}: 补丁后未找到 dshCanvasActive 可见性过滤（tldraw notVisibleShapes.mjs 结构可能已变化）`)
-  if (!src.includes('if (dshG.__dshIsCanvasInkShape(dshShape)) continue;')) fail(`${file}: 补丁后未找到跳过笔迹可见性计算的语句`)
+  if (!src.includes('__dshNotVisibleNonInk')) fail(`${file}: 补丁后未找到非墨迹形状列表缓存（__dshNotVisibleNonInk）`)
+  if (!src.includes('if (dshShape && !dshG.__dshIsCanvasInkShape(dshShape)) dshNonInk.push(dshShape);')) fail(`${file}: 补丁后未找到跳过笔迹可见性计算的语句`)
+}
+
+/* ---------------- 5b) updateHoveredShapeId.mjs：中键平移期间跳过悬停命中检测 ---------------- */
+function findUpdateHoveredCandidates() {
+  const rel = 'dist-esm/lib/tools/selection-logic/updateHoveredShapeId.mjs'
+  const paths = ['node_modules/tldraw/' + rel]
+  for (const d of readPnpmEntries()) {
+    if (d.startsWith(TLDRAW_VERSION_PREFIX)) paths.push(join(PNPM_DIR, d, 'node_modules/tldraw', rel))
+  }
+  return dedupeExisting(paths)
+}
+
+function patchUpdateHoveredShape(file) {
+  const before = readFileSync(file, 'utf8')
+  let src = before
+  const anchor = 'function _updateHoveredShapeId(editor) {\n  const hitShape = editor.getShapeAtPoint('
+  const inject = 'function _updateHoveredShapeId(editor) {\n  // dsh: 中键平移期间跳过悬停命中检测——Canvas 模式下渲染列表含全部笔迹，getShapeAtPoint 每次会遍历/求值大量几何；\n  // 平移中悬停结果不需要更新，跳过并清除旧悬停态即可。\n  const dshG = typeof globalThis !== "undefined" ? globalThis : null;\n  if (dshG && dshG.__dshMiddlePanning === true) {\n    if (editor.getHoveredShapeId() !== null) { try { editor.setHoveredShape(null); } catch {} }\n    return;\n  }\n  const hitShape = editor.getShapeAtPoint('
+  if (src.includes(anchor) && !src.includes('dshG.__dshMiddlePanning')) src = src.replace(anchor, inject)
+  const changed = src !== before
+  if (changed) writeFileSync(file, src)
+  return { changed, src }
+}
+
+function verifyUpdateHoveredShape(file, src) {
+  if (!src.includes('dshG.__dshMiddlePanning === true')) fail(`${file}: 补丁后未找到中键平移跳过悬停命中检测（dshMiddlePanning）`)
 }
 
 /* ---------------- 6) BackToContent.mjs：Canvas 模式停止全板可见性轮询 ---------------- */
@@ -419,6 +474,23 @@ if (minimapCandidates.length === 0) {
   }
 }
 
+const hoveredCandidates = findUpdateHoveredCandidates()
+if (hoveredCandidates.length === 0) {
+  fail('未找到 tldraw updateHoveredShapeId.mjs 候选文件（请确认 pnpm install 已完成，且 tldraw 版本仍为 3.15.6）')
+} else {
+  for (const f of hoveredCandidates) {
+    try {
+      const r = patchUpdateHoveredShape(f)
+      if (r.changed) patchedFiles++
+      verifyUpdateHoveredShape(f, r.src)
+      verifiedFiles++
+      console.log(`[patch-tldraw] updateHoveredShapeId.mjs ${r.changed ? '已补丁 平移期跳过悬停检测' : '已是跳过状态'} · 校验通过: ${f}`)
+    } catch (err) {
+      fail(`${f}: 处理异常 ${err?.message || err}`)
+    }
+  }
+}
+
 if (problems.length > 0) {
   logErr('[patch-tldraw] ✗✗✗ 补丁校验失败，终止构建（防止产出未打补丁的 tldraw 包）✗✗✗')
   for (const p of problems) console.error('  ✗ ' + p)
@@ -426,6 +498,6 @@ if (problems.length > 0) {
   console.error('请人工核对 tldraw 的 getPath.mjs / @tldraw/utils throttle.mjs 并同步修正 scripts/patch-tldraw.mjs。')
   process.exit(1)
 } else {
-  console.log(`[patch-tldraw] ✓ 全部生效: streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距；Canvas 模式跳过笔迹 DOM 渲染列表；notVisibleShapes 仅算非墨迹形状；BackToContent Canvas 模式短路；小地图 120ms 节流（落笔期间延后）`)
+  console.log(`[patch-tldraw] ✓ 全部生效: streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距；Canvas 模式跳过笔迹 DOM 渲染列表；notVisibleShapes 仅算非墨迹形状；BackToContent Canvas 模式短路；平移期跳过悬停检测；小地图 120ms 节流（落笔期间延后）`)
   console.log(`[patch-tldraw] ✓ 本次新补丁 ${patchedFiles} 个文件，校验通过 ${verifiedFiles} 个文件（幂等：重复执行安全）`)
 }

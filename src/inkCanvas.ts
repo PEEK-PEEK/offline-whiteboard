@@ -105,7 +105,7 @@ function themeColorPart(c: ThemeColor | string | undefined, key: 'solid' | 'semi
 }
 
 /** 构建与 DrawShapeSvg 等价的 Path2D（按 props 引用 + zoom/dark 状态缓存） */
-function getInkPaths(shape: TLShape, zoomLevel: number, dark: boolean): InkPaths | null {
+function getInkPaths(shape: TLShape, _zoomLevel: number, dark: boolean): InkPaths | null {
   const props = shape.props as unknown as {
     segments?: { type: string; points: { x: number; y: number; z?: number }[] }[]
     color?: string
@@ -123,12 +123,15 @@ function getInkPaths(shape: TLShape, zoomLevel: number, dark: boolean): InkPaths
   if (!allPoints.length) return null
   const showAsComplete = props.isComplete || props.segments[props.segments.length - 1]?.type === 'straight'
   let sw = ((STROKE_SIZES[props.size || 'm'] ?? 3.5) + 1) * (props.scale || 1)
-  const forceSolid = zoomLevel < 0.5 && zoomLevel < 1.5 / sw
-  const dotAdjustment = zoomLevel < 0.2 ? 0 : 0.1
+  // 路径变体不再随缩放切换（原 tldraw 在 zoom<0.5 / <0.2 及 1.5/sw 阈值处切换 forceSolid 与 dotAdjustment）：
+  // 那会让每次缩放跨阈值时整批笔迹重建 Path2D（实测一次 400~1100 个 miss，单帧 20~108ms）。
+  // 这里始终使用完整自由笔迹路径，缓存只随 dark / 完成态 / 笔宽变化，缩放换档只重建栅格瓦片、不再重建路径。
+  const forceSolid = false
+  const dotAdjustment = 0.1
   if (!forceSolid && !props.isPen && props.dash === 'draw' && allPoints.length === 1) {
     sw += rng(shape.id)() * (sw / 6)
   }
-  const zoomKey = (forceSolid ? 1 : 0) | (dotAdjustment === 0 ? 2 : 0) | (dark ? 4 : 0) | (showAsComplete ? 8 : 0)
+  const zoomKey = (dark ? 4 : 0) | (showAsComplete ? 8 : 0)
   const propKey = String(zoomKey) + ':' + String(sw)
   let propMap = pathCache.get(props as unknown as object)
   if (!propMap) { propMap = new Map(); pathCache.set(props as unknown as object, propMap) }
@@ -246,6 +249,7 @@ type Tile = {
   bucket: number
   lastUsed: number
   bytes: number
+  version: number
 }
 
 type Bounds = Aabb
@@ -339,6 +343,18 @@ class InkEngine {
   private dirty = true
   private bandCanvases: HTMLCanvasElement[] = []
   private renderTimes: number[] = []
+  private tileSeq = 0
+  // 每个 band 上一次实际绘制时的布局签名 + 瓦片版本序列：纯平移/缩放且瓦片与 band 布局未变时跳过整幅清屏/重贴
+  private bandDrawn = new Map<string, { sig: string; versions: number[]; drawn: number; culled: number }>()
+  // 换缩放档过渡：旧桶瓦片保留作兜底（按新桶布局缩放绘制），新桶瓦片分帧构建，全部可见瓦片就绪后再切到新瓦片
+  private retiredBucket = 0
+  // 缩放进行中延迟换档：记录上次实际绘制时的缩放/DPR 与最近一次缩放变化时刻，手势停稳后再提交换档
+  private lastDrawZoom = 1
+  private lastDrawDpr = 1
+  private lastZoomChangeAt = 0
+  private bucketCheckTimer: ReturnType<typeof setTimeout> | null = null
+  // 换档重建中：旧画布保持显示不重绘，新档瓦片后台按预算构建，就绪后一帧切换
+  private rebuildPending = false
 
   constructor(editor: Editor) {
     this.editor = editor
@@ -357,6 +373,9 @@ class InkEngine {
     // 否则 3000 笔大板每次跨档位缩放都要重算全部 shape 包围盒（实测是缩放峰值 ~200ms 的主要来源之一）。
     this.tiles.clear()
     this.tileBytes = 0
+    this.bandDrawn.clear()
+    this.retiredBucket = 0
+    this.rebuildPending = false
     stats.tileHits = 0; stats.tileBuilds = 0
   }
 
@@ -365,6 +384,9 @@ class InkEngine {
     this.tiles.clear()
     this.tileBytes = 0
     this.visibleKeys.clear()
+    this.bandDrawn.clear()
+    this.retiredBucket = 0
+    this.rebuildPending = false
   }
 
   private getBounds(id: string): Bounds | null {
@@ -720,7 +742,7 @@ class InkEngine {
     ctx.restore()
   }
 
-  private buildTile(band: BandGroup, grid: BandGrid, tx: number, ty: number, bucket: number, tilePage: number, zoom: number, dark: boolean, vectorOnly: Set<string>): Tile | null {
+  private buildTile(band: BandGroup, grid: BandGrid, tx: number, ty: number, bucket: number, tilePage: number, zoom: number, dark: boolean, vectorOnly: Set<string>, budget?: { deadline: number; built: number; deferred: boolean }): Tile | null {
     const key = this.tileKey(band.key, tx, ty, bucket)
     const x0 = tx * tilePage, y0 = ty * tilePage, x1 = x0 + tilePage, y1 = y0 + tilePage
     const tileShapes: TLShape[] = []
@@ -757,9 +779,14 @@ class InkEngine {
       // 失效旧瓦片并释放字节计数，下面立即重建
       this.tileBytes -= existing.bytes
       this.tiles.delete(key)
+    } else if (budget && budget.built > 0 && performance.now() > budget.deadline) {
+      // 换档过渡期：本帧预算已用完，留待下一帧构建（当前帧由旧桶瓦片/矢量层兜底）
+      budget.deferred = true
+      return null
     }
 
     stats.tileBuilds++
+    if (budget) budget.built++
     const canvas = document.createElement('canvas')
     canvas.width = TILE_PX
     canvas.height = TILE_PX
@@ -767,6 +794,7 @@ class InkEngine {
     const tile: Tile = {
       canvas, ctx, key, bandKey: band.key, tx, ty, tilePage, bucket,
       lastUsed: now, bytes: TILE_PX * TILE_PX * 4, shapeIds: new Set<string>(), shapeProps: new Map<string, object>(),
+      version: ++this.tileSeq,
     }
     for (const shape of tileShapes) {
       this.drawShapeIntoTile(tile, shape, zoom, dark)
@@ -1164,24 +1192,139 @@ class InkEngine {
     return undefined
   }
 
+  /** 计算某 band 在视口附近实际有墨迹的瓦片范围（返回 null 表示无可见墨迹） */
+  private computeBandRange(bg: BandGroup, visB: Bounds, tilePage: number, txGrid0: number, tyGrid0: number, txGrid1: number, tyGrid1: number): { bx0: number; by0: number; bTxCount: number; bTyCount: number } | null {
+    let bMinTx = Infinity, bMinTy = Infinity, bMaxTx = -Infinity, bMaxTy = -Infinity
+    let hasNullBounds = false
+    for (const s of bg.shapes) {
+      const bd = this.getBounds(s.id)
+      if (!bd) { hasNullBounds = true; continue }
+      if (bd.maxX + TILE_PAD < visB.minX || bd.minX - TILE_PAD > visB.maxX || bd.maxY + TILE_PAD < visB.minY || bd.minY - TILE_PAD > visB.maxY) continue
+      const sx0 = Math.max(bd.minX - TILE_PAD, visB.minX)
+      const sy0 = Math.max(bd.minY - TILE_PAD, visB.minY)
+      const sx1 = Math.min(bd.maxX + TILE_PAD, visB.maxX)
+      const sy1 = Math.min(bd.maxY + TILE_PAD, visB.maxY)
+      const txA = Math.max(txGrid0, Math.floor(sx0 / tilePage))
+      const txB = Math.min(txGrid1, Math.floor(sx1 / tilePage))
+      const tyA = Math.max(tyGrid0, Math.floor(sy0 / tilePage))
+      const tyB = Math.min(tyGrid1, Math.floor(sy1 / tilePage))
+      if (txA > txB || tyA > tyB) continue
+      if (txA < bMinTx) bMinTx = txA
+      if (txB > bMaxTx) bMaxTx = txB
+      if (tyA < bMinTy) bMinTy = tyA
+      if (tyB > bMaxTy) bMaxTy = tyB
+    }
+    if (hasNullBounds) {
+      // 极少数无包围盒的形状兜底：退回整屏网格，保证不漏画
+      bMinTx = txGrid0; bMinTy = tyGrid0; bMaxTx = txGrid1; bMaxTy = tyGrid1
+    }
+    if (bMinTx === Infinity || bMinTx > bMaxTx || bMinTy > bMaxTy) return null
+    return { bx0: bMinTx, by0: bMinTy, bTxCount: bMaxTx - bMinTx + 1, bTyCount: bMaxTy - bMinTy + 1 }
+  }
+
   drawFrame() {
     const ed = this.editor
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     const zoom = ed.getZoomLevel()
     const dark = ed.user.getIsDarkMode()
-    const bucket = pickBucket(zoom, dpr)
-    if (bucket !== this.bucket || dark !== this.dark) {
-      this.clearTiles()
-      this.bucket = bucket
-      this.dark = dark
-      this.tilePage = TILE_PX / bucket
+    const wantBucket = pickBucket(zoom, dpr)
+    const nowMs = performance.now()
+    if (zoom !== this.lastDrawZoom || dpr !== this.lastDrawDpr) {
+      this.lastDrawZoom = zoom
+      this.lastDrawDpr = dpr
+      this.lastZoomChangeAt = nowMs
     }
+    if (dark !== this.dark) {
+      // 深浅色切换整批重渲：旧色瓦片不能作兜底
+      this.dropAllTilesOnly()
+      this.dark = dark
+      this.bucket = wantBucket
+      this.tilePage = TILE_PX / wantBucket
+      this.bandDrawn.clear()
+    } else if (wantBucket !== this.bucket) {
+      const idleFor = nowMs - this.lastZoomChangeAt
+      const hasAnyTiles = this.tiles.size > 0
+      const ratio = wantBucket / this.bucket
+      const extreme = ratio >= 2.01 || ratio <= 0.499
+      if (this.rebuildPending) {
+        // 重建进行中目标档位又变化：更新目标，保留旧档显示瓦片与目标档已建瓦片，其余丢弃
+        for (const [k, t] of this.tiles) {
+          if (t.bucket !== this.retiredBucket && t.bucket !== wantBucket) { this.tileBytes -= t.bytes; this.tiles.delete(k) }
+        }
+        this.bucket = wantBucket
+        this.tilePage = TILE_PX / wantBucket
+        this.bandDrawn.clear()
+      } else if (!hasAnyTiles) {
+        // 冷启动/清空后首次绘制：直接切换并同步建满
+        this.retiredBucket = 0
+        this.bucket = wantBucket
+        this.tilePage = TILE_PX / wantBucket
+        this.bandDrawn.clear()
+      } else if (idleFor >= 140 || extreme) {
+        // 开始换档重建：旧档瓦片保留且旧画布维持原样显示（浏览器随相机缩放，帧内几乎零重绘）；
+        // 新档瓦片分帧后台构建（预算 ~3ms/帧），构建期间不碰画布，全部可见瓦片就绪后一帧切换到新瓦片。
+        const oldBucket = this.bucket
+        for (const [k, t] of this.tiles) {
+          if (t.bucket !== oldBucket) { this.tileBytes -= t.bytes; this.tiles.delete(k) }
+        }
+        this.retiredBucket = oldBucket
+        this.bucket = wantBucket
+        this.tilePage = TILE_PX / wantBucket
+        this.bandDrawn.clear()
+        this.rebuildPending = true
+      } else if (this.bucketCheckTimer == null) {
+        // 仍在缩放中：保持旧档位继续绘制，并预约手势停稳后的换档检查（相机停止后不会再有 store 事件驱动）
+        this.bucketCheckTimer = setTimeout(() => {
+          this.bucketCheckTimer = null
+          this.schedule()
+        }, Math.max(30, 170 - idleFor))
+      }
+    }
+    const bucket = this.bucket
     // 空间网格由 ensureBandGrid 每帧按记录引用序列同步校验，不依赖 handleDiff 的异步时序
     if (this.zDirty) { this.zCache.clear(); this.zDirty = false }
     // 每次真正绘制帧同步读取 store 计算当前 bands（与 drawFrame 处于同一 store 时刻，增删笔迹/重排绝不落后一帧）
     const vpB = ed.getViewportPageBounds()
     const bands = this.computeBands(vpB)
     const tilePage = this.tilePage
+
+    const txGrid0 = Math.floor(vpB.minX / tilePage) - 1
+    const tyGrid0 = Math.floor(vpB.minY / tilePage) - 1
+    const txCountGrid = Math.max(1, Math.min(20, (Math.floor(vpB.maxX / tilePage) + 2) - txGrid0))
+    const tyCountGrid = Math.max(1, Math.min(20, (Math.floor(vpB.maxY / tilePage) + 2) - tyGrid0))
+    const txGrid1 = txGrid0 + txCountGrid - 1
+    const tyGrid1 = tyGrid0 + tyCountGrid - 1
+    const padPage = tilePage
+    const visB = { minX: vpB.minX - padPage, minY: vpB.minY - padPage, maxX: vpB.maxX + padPage, maxY: vpB.maxY + padPage }
+
+    // 换档重建期：只按预算构建新档瓦片，不改动画布；旧画布继续显示旧档栅格（随相机 CSS 缩放）。
+    if (this.rebuildPending) {
+      const budget = { deadline: performance.now() + 3.0, built: 0, deferred: false }
+      let pendingAny = false
+      for (const bg of bands) {
+        const vectorOnly = new Set<string>()
+        for (const s of bg.shapes) if (this.isVectorOnlyShape(s, vectorOnly)) vectorOnly.add(s.id)
+        const grid = this.ensureBandGrid(bg, vectorOnly)
+        const range = this.computeBandRange(bg, visB, tilePage, txGrid0, tyGrid0, txGrid1, tyGrid1)
+        if (!range) continue
+        for (let iy = 0; iy < range.bTyCount; iy++) {
+          for (let ix = 0; ix < range.bTxCount; ix++) {
+            budget.deferred = false
+            const tile = this.buildTile(bg, grid, range.bx0 + ix, range.by0 + iy, bucket, tilePage, zoom, dark, vectorOnly, budget)
+            if (!tile && budget.deferred) pendingAny = true
+          }
+        }
+      }
+      if (pendingAny) { this.schedule(); return }
+      // 全部可见瓦片就绪：丢弃旧档瓦片（旧画布马上会被新瓦片覆盖），退出重建态并在同一帧走正常绘制
+      for (const [k, t] of this.tiles) {
+        if (t.bucket === this.retiredBucket) { this.tileBytes -= t.bytes; this.tiles.delete(k) }
+      }
+      this.retiredBucket = 0
+      this.rebuildPending = false
+      this.bandDrawn.clear()
+    }
+
     const host = this.ensureBands(bands.length)
     if (!host) return
 
@@ -1206,15 +1349,13 @@ class InkEngine {
     }
 
     const erasing = new Set<string>(ed.getErasingShapeIds() as string[])
-    const txGrid0 = Math.floor(vpB.minX / tilePage) - 1
-    const tyGrid0 = Math.floor(vpB.minY / tilePage) - 1
-    const txCountGrid = Math.max(1, Math.min(20, (Math.floor(vpB.maxX / tilePage) + 2) - txGrid0))
-    const tyCountGrid = Math.max(1, Math.min(20, (Math.floor(vpB.maxY / tilePage) + 2) - tyGrid0))
-    const txGrid1 = txGrid0 + txCountGrid - 1
-    const tyGrid1 = tyGrid0 + tyCountGrid - 1
-    const padPage = tilePage
-    const visB = { minX: vpB.minX - padPage, minY: vpB.minY - padPage, maxX: vpB.maxX + padPage, maxY: vpB.maxY + padPage }
     this.visibleKeys.clear()
+
+    // 缩放进行中（延迟换档期间视口变化让新瓦片进入）启用每帧 ~3.2ms 的瓦片构建预算，待建瓦片的笔迹用矢量兜底；
+    // 纯平移/编辑/冷启动则同步建满（不产生逐帧矢量兜底开销）。
+    const zoomingRecently = nowMs - this.lastZoomChangeAt < 350
+    const buildBudget = (zoomingRecently && this.tiles.size > 0) ? { deadline: performance.now() + 3.2, built: 0, deferred: false } : undefined
+    let anyPending = false
 
     let drawn = 0, culled = 0
     for (let bi = 0; bi < bands.length; bi++) {
@@ -1228,82 +1369,120 @@ class InkEngine {
       }
       // 同步校验/重建本 band 的空间网格（仅含本帧要烘焙进瓦片的完整非热笔迹）
       const grid = this.ensureBandGrid(bg, vectorOnly)
-
       // 计算该 band 在本帧视口内实际有墨迹的瓦片范围：画布只覆盖这些瓦片，不再每个 band 铺满整屏网格
-      let bMinTx = Infinity, bMinTy = Infinity, bMaxTx = -Infinity, bMaxTy = -Infinity
-      let hasNullBounds = false
-      for (const s of bg.shapes) {
-        const bd = this.getBounds(s.id)
-        if (!bd) { hasNullBounds = true; continue }
-        if (bd.maxX + TILE_PAD < visB.minX || bd.minX - TILE_PAD > visB.maxX || bd.maxY + TILE_PAD < visB.minY || bd.minY - TILE_PAD > visB.maxY) continue
-        const sx0 = Math.max(bd.minX - TILE_PAD, visB.minX)
-        const sy0 = Math.max(bd.minY - TILE_PAD, visB.minY)
-        const sx1 = Math.min(bd.maxX + TILE_PAD, visB.maxX)
-        const sy1 = Math.min(bd.maxY + TILE_PAD, visB.maxY)
-        const txA = Math.max(txGrid0, Math.floor(sx0 / tilePage))
-        const txB = Math.min(txGrid1, Math.floor(sx1 / tilePage))
-        const tyA = Math.max(tyGrid0, Math.floor(sy0 / tilePage))
-        const tyB = Math.min(tyGrid1, Math.floor(sy1 / tilePage))
-        if (txA > txB || tyA > tyB) continue
-        if (txA < bMinTx) bMinTx = txA
-        if (txB > bMaxTx) bMaxTx = txB
-        if (tyA < bMinTy) bMinTy = tyA
-        if (tyB > bMaxTy) bMaxTy = tyB
-      }
-      if (hasNullBounds) {
-        // 极少数无包围盒的形状兜底：退回整屏网格，保证不漏画
-        bMinTx = txGrid0; bMinTy = tyGrid0; bMaxTx = txGrid1; bMaxTy = tyGrid1
-      }
-      if (bMinTx === Infinity || bMinTx > bMaxTx || bMinTy > bMaxTy) {
+      const range = this.computeBandRange(bg, visB, tilePage, txGrid0, tyGrid0, txGrid1, tyGrid1)
+      if (!range) {
         c.style.display = 'none'
         continue
       }
-      const bx0 = bMinTx, by0 = bMinTy, bTxCount = bMaxTx - bMinTx + 1, bTyCount = bMaxTy - bMinTy + 1
+      const { bx0, by0, bTxCount, bTyCount } = range
       const zLo = zOf(bg.afterId, minZ), zHi = zOf(bg.beforeId, maxZ)
+      const zIndex = Math.floor((zLo + zHi) / 2)
+
+      // 1) 先校验/构建本 band 可见瓦片（命中仅比较记录引用 O(1)）；缩放期间受每帧预算限制，未建出的格记 pending
+      const tiles: (Tile | null)[] = []
+      let bandPending = false
+      const pendingShapeIds = new Set<string>()
+      for (let iy = 0; iy < bTyCount; iy++) {
+        for (let ix = 0; ix < bTxCount; ix++) {
+          const tx = bx0 + ix, ty = by0 + iy
+          const key = this.tileKey(bg.key, tx, ty, bucket)
+          this.visibleKeys.add(key)
+          if (buildBudget) buildBudget.deferred = false
+          const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly, buildBudget)
+          if (!tile && buildBudget && buildBudget.deferred) {
+            bandPending = true
+            // 记录这张待建瓦片覆盖的完整笔迹（本帧用矢量兜底补画，绝不整 band 矢量重绘）
+            const cx0 = tx * tilePage, cy0 = ty * tilePage, cx1 = cx0 + tilePage, cy1 = cy0 + tilePage
+            const cand = this.queryBandGrid(grid, cx0, cy0, cx1, cy1)
+            for (const sh of cand) {
+              if (vectorOnly.has(sh.id)) continue
+              const bd = this.getBounds(sh.id)
+              if (!bd || bd.maxX + TILE_PAD < cx0 || bd.minX - TILE_PAD > cx1 || bd.maxY + TILE_PAD < cy0 || bd.minY - TILE_PAD > cy1) continue
+              pendingShapeIds.add(sh.id)
+            }
+          }
+          tiles.push(tile)
+        }
+      }
+      const skippable = !bandPending && vectorOnly.size === 0 && erasing.size === 0 && !this.liveActive && this.hotSet.size === 0
+      // 纯平移/缩放且瓦片与 band 布局（位置/尺寸/z 序/桶/深浅色/画布序号）全部未变时，画布像素与上一帧完全一致，
+      // 直接跳过清屏 + 全幅 drawImage（原先每帧重贴数十 MB 位图），把引擎每帧开销从 ~1.3ms 降到接近 0。
+      const sig = bi + '|' + bg.key + '|' + bucket + '|' + (dark ? 1 : 0) + '|' + bx0 + ',' + by0 + ',' + bTxCount + ',' + bTyCount + '|' + zIndex
+      const prevDrawn = this.bandDrawn.get(bg.key)
+      if (skippable && prevDrawn && prevDrawn.sig === sig && prevDrawn.versions.length === tiles.length) {
+        let same = true
+        for (let i = 0; i < tiles.length; i++) {
+          const v = tiles[i] ? tiles[i]!.version : 0
+          if (v !== prevDrawn.versions[i]) { same = false; break }
+        }
+        if (same) {
+          drawn += prevDrawn.drawn
+          culled += prevDrawn.culled
+          continue
+        }
+      }
+
       // CSS z-index 只接受整数：用向下取整保证 band 画布始终获得合法 z-index（在放大×4的间距内必落在两边界之间）
-      this.syncBandTileCanvas(c, bx0, by0, tilePage, bTxCount, bTyCount, Math.floor((zLo + zHi) / 2))
+      this.syncBandTileCanvas(c, bx0, by0, tilePage, bTxCount, bTyCount, zIndex)
       const ctx = c.getContext('2d')
       if (!ctx) continue
       ctx.setTransform(1, 0, 0, 1, 0, 0)
       ctx.globalAlpha = 1
       ctx.globalCompositeOperation = 'source-over'
       ctx.clearRect(0, 0, c.width, c.height)
+      if (bandPending) anyPending = true
 
-      // 1) 瓦片 1:1 原图像素直贴（无二次插值）；buildTile 会逐张校验缓存内容与本帧应烘焙集合完全一致
+      // 2) 瓦片 1:1 原图像素直贴（无二次插值）；buildTile 会逐张校验缓存内容与本帧应烘焙集合完全一致
+      let ti = 0
       for (let iy = 0; iy < bTyCount; iy++) {
         for (let ix = 0; ix < bTxCount; ix++) {
-          const tx = bx0 + ix, ty = by0 + iy
-          const key = this.tileKey(bg.key, tx, ty, bucket)
-          this.visibleKeys.add(key)
-          const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly)
+          const tile = tiles[ti++]
           if (tile) ctx.drawImage(tile.canvas, ix * TILE_PX, iy * TILE_PX)
         }
       }
 
-      // 2) 矢量层：只画 vectorOnly 中的笔段（它们在 buildTile 中已全部排除，故既不漏画也不会重复叠墨）
+      // 3) 矢量层：vectorOnly 笔段始终矢量绘制；缩放待建瓦片里的笔迹（本帧未被瓦片覆盖）也矢量兜底
+      let bandDrawnCount = 0, bandCulledCount = 0
       ctx.setTransform(bucket, 0, 0, bucket, -bx0 * TILE_PX, -by0 * TILE_PX)
       for (const s of bg.shapes) {
         const bd = this.getBounds(s.id)
         const outside = bd && (bd.maxX < visB.minX || bd.minX > visB.maxX || bd.maxY < visB.minY || bd.minY > visB.maxY)
-        if (outside) { culled++; continue }
-        drawn++
-        if (!vectorOnly.has(s.id)) continue
+        if (outside) { bandCulledCount++; continue }
+        bandDrawnCount++
+        if (!vectorOnly.has(s.id)) {
+          if (!bandPending || !pendingShapeIds.has(s.id)) continue
+        }
         this.drawShapeVectorOnBand(ctx, s, zoom, dark, erasing.has(s.id))
       }
+      drawn += bandDrawnCount
+      culled += bandCulledCount
 
-      // 3) 整笔擦除的灰色提示覆盖在彩色墨迹之上（瓦片已画的笔迹）
+      // 4) 整笔擦除的灰色提示覆盖在彩色墨迹之上（瓦片已画的笔迹）
       if (erasing.size) {
         for (const s of bg.shapes) {
           if (!erasing.has(s.id) || vectorOnly.has(s.id)) continue
           this.drawShapeVectorOnBand(ctx, s, zoom, dark, true)
         }
       }
+      if (skippable) {
+        const versions = new Array(tiles.length)
+        for (let i = 0; i < tiles.length; i++) versions[i] = tiles[i] ? tiles[i]!.version : 0
+        this.bandDrawn.set(bg.key, { sig, versions, drawn: bandDrawnCount, culled: bandCulledCount })
+      } else {
+        this.bandDrawn.delete(bg.key)
+      }
     }
-    // 清理已不存在的 band 网格缓存，避免增删便签后无限增长
+    // 清理已不存在的 band 网格/绘制缓存，避免增删便签后无限增长
     if (this.bandGrids.size > bands.length * 2 + 8) {
       const liveKeys = new Set(bands.map((b) => b.key))
       for (const key of [...this.bandGrids.keys()]) if (!liveKeys.has(key)) this.bandGrids.delete(key)
     }
+    if (this.bandDrawn.size) {
+      const liveKeys = new Set(bands.map((b) => b.key))
+      for (const key of [...this.bandDrawn.keys()]) if (!liveKeys.has(key)) this.bandDrawn.delete(key)
+    }
+    if (anyPending) this.schedule() // 继续分帧构建剩余瓦片（相机静止时也要推进）
     stats.bands = bands.length
     stats.drawnShapes = drawn
     stats.culledShapes = culled
@@ -1312,10 +1491,12 @@ class InkEngine {
 
   dispose() {
     if (this.rafId) cancelAnimationFrame(this.rafId)
+    if (this.bucketCheckTimer != null) { clearTimeout(this.bucketCheckTimer); this.bucketCheckTimer = null }
     for (const c of this.bandCanvases) c.remove()
     this.bandCanvases.length = 0
     this.bandGrids.clear()
     this.bandNonInkInfo.clear()
+    this.bandDrawn.clear()
     this.zCache.clear()
     this.clearTiles()
   }

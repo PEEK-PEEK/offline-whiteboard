@@ -134,6 +134,10 @@ function setupMiddlePan(editor: Editor): () => void {
     try { container.setPointerCapture(e.pointerId) } catch {}
     try { document.body.classList.add('dsh-middle-panning') } catch {}
     try { window.dispatchEvent(new CustomEvent('dsh-middle-pan-state', { detail: true })) } catch {}
+    // 平移期间跳过 tldraw 的悬停命中检测（updateHoveredShapeId 补丁读取此标记）；Canvas 模式下渲染列表含全部笔迹，
+    // 每 32ms 一次的 getShapeAtPoint 会对大板做一次昂贵的几何/遮罩求值，是平移慢帧的主要来源之一。
+    ;(globalThis as Record<string, unknown>).__dshMiddlePanning = true
+    try { if (editor.getHoveredShapeId() != null) editor.setHoveredShape(null) } catch {}
   }
   const movePan = (e: PointerEvent) => {
     if (!panning) return
@@ -159,6 +163,7 @@ function setupMiddlePan(editor: Editor): () => void {
     activePointerId = null
     try { document.body.classList.remove('dsh-middle-panning') } catch {}
     try { window.dispatchEvent(new CustomEvent('dsh-middle-pan-state', { detail: false })) } catch {}
+    ;(globalThis as Record<string, unknown>).__dshMiddlePanning = false
   }
   const onDown = (e: PointerEvent) => {
     if (e.button === 1 && (e.pointerType === 'mouse' || e.pointerType === 'pen')) {
@@ -187,6 +192,7 @@ function setupMiddlePan(editor: Editor): () => void {
     container.removeEventListener('mousedown', onMDown, true)
     container.removeEventListener('auxclick', onAux, true)
     window.removeEventListener('blur', onBlur)
+    ;(globalThis as Record<string, unknown>).__dshMiddlePanning = false
   }
 }
 
