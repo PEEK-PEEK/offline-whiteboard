@@ -391,7 +391,7 @@ const TOOLS = [
             },
           },
         },
-        timeout_ms: { type: 'number', description: 'write 时等待软件执行的最长时间(默认 15000ms)；companion_next 时为用户下一轮输入的长轮询等待毫秒(默认 120000ms，最长 600000ms)。' },
+        timeout_ms: { type: 'number', description: 'write 时等待软件执行的最长时间(默认 15000ms)；companion_next 时长轮询等待毫秒(默认 25000ms，上限 55000ms，安全兼容 MCP 客户端 60s 默认超时)。' },
         strokes: {
           type: 'array',
           description: '仅 action:"live_draw"：实时书写的笔画数组（每条含 points 页面坐标数组，元素 [x,y] 或 [x,y,压感0~1]，可选 color/size/scale）',
@@ -873,6 +873,17 @@ async function callCompanion(args) {
   const infoFile = path.join(agentDir, 'ai-companion-bridge.json')
   const epFile = path.join(agentDir, 'ai-live-endpoint.json')
 
+  const doRegister = async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { body } = await bridgeHttp('POST', '/register', {}, 8000)
+        if (body && body.ok) return true
+      } catch {}
+      if (attempt === 0) await sleepMs(600)
+    }
+    return false
+  }
+
   const startBridge = async () => {
     const ep = readAiLiveEndpoint()
     if (!ep) {
@@ -884,8 +895,10 @@ async function callCompanion(args) {
 
     let health = await getHealthyBridgeForThisInstance()
     if (health) {
-      try { await bridgeHttp('POST', '/register', {}, 8000) } catch {}
-      return { health }
+      if (await doRegister()) return { health }
+      // 复用桥 register 失败时停掉旧桥走全新拉起
+      try { await bridgeHttp('POST', '/stop', {}, 1500) } catch {}
+      await sleepMs(300)
     }
 
     // 有残留旧桥信息文件时先温和通知其停止，避免两个守护进程抢同一块画布
@@ -912,7 +925,9 @@ async function callCompanion(args) {
       if (health) break
     }
     if (!health) return { errorJson: { ok: false, message: '实时桥守护进程启动超时，请确认「AI 协作」仍为开启状态后重试。' } }
-    try { await bridgeHttp('POST', '/register', {}, 8000) } catch {}
+    if (!(await doRegister())) {
+      return { errorJson: { ok: false, registerFailed: true, message: '桥已启动，但 AI 光标/实时通道注册未成功（白板实时端口可能瞬断），请重试一次 companion_start。' } }
+    }
     return { health }
   }
 
@@ -928,7 +943,7 @@ async function callCompanion(args) {
         localOcr: !!h.ocrReady,
         note: '文字识别在桥内自动完成（有可用视觉接口走亚秒级视觉识别，否则走本地 OCR + 直接文本框读取）；你的 Agent 本身不需要有视觉模型。',
       },
-      workflow: '按以下循环与用户实时聊天：1) 调 whiteboard_canvas({ action: "companion_next", timeout_ms: 120000 }) 拿用户刚写的话（返回的 text 就是识别好的内容）；2) 根据 text 现场组织 2~4 句自然简短的中文回答，调 whiteboard_canvas({ action: "companion_reply", text: "你的回答" })（无需坐标，自动放到用户附近的可见位置；也可选传 strokes 画简单示意/圈选）；3) companion_reply 返回后【立即】再次调 companion_next 等下一轮（回答还在逐字打的同时你就可以开始等用户了；用户一落笔会自动打断你上轮打字）。用户说「停」或不想玩了就调 action:"companion_stop"。注意同一时间只保留一个 companion_next，不要并发开多个。',
+      workflow: '按以下循环与用户实时聊天：1) 调 whiteboard_canvas({ action: "companion_next", timeout_ms: 25000 }) 拿用户刚写的话（返回的 text 就是识别好的内容）；若返回 timeout:true 立即再次调用 companion_next 继续听（25s 一轮兼容 MCP 客户端 60s 默认超时，两次调用之间不要做耗时思考或长任务，也不要把 timeout_ms 调到 55000 以上）；2) 根据 text 现场组织 2~4 句自然简短的中文回答，调 whiteboard_canvas({ action: "companion_reply", text: "你的回答" })（无需坐标，自动放到用户附近的可见位置；也可选传 strokes 画简单示意/圈选）；3) companion_reply 返回后【立即】再次调 companion_next 等下一轮（回答还在逐字打的同时你就可以开始等用户了；用户一落笔会自动打断你上轮打字）。用户说「停」或不想玩了就调 action:"companion_stop"。注意同一时间只保留一个 companion_next，不要并发开多个。',
     }))
   }
 
@@ -952,7 +967,7 @@ async function callCompanion(args) {
   }
 
   if (action === 'companion_next') {
-    const timeoutMs = Math.max(1000, Math.min(600000, Number(args.timeout_ms) || 120000))
+    const timeoutMs = Math.max(1000, Math.min(55000, Number(args.timeout_ms) || 25000))
     const quietMs = Math.max(350, Math.min(3000, Number(args.quiet_ms) || 1400))
     let h = await getHealthyBridgeForThisInstance()
     if (!h) {
@@ -960,8 +975,8 @@ async function callCompanion(args) {
       if (sr.errorJson) return textResult(JSON.stringify(sr.errorJson))
     }
     try {
-      const { body: j } = await bridgeHttp('GET', `/next-turn?timeoutMs=${timeoutMs}&quietMs=${quietMs}`, undefined, timeoutMs + 25000)
-      if (!j || !j.ok) return textResult(JSON.stringify({ ok: false, error: j?.error || 'next-turn failed' }))
+      const { status, body: j } = await bridgeHttp('GET', `/next-turn?timeoutMs=${timeoutMs}&quietMs=${quietMs}`, undefined, timeoutMs + 8000)
+      if (!j || !j.ok) return textResult(JSON.stringify({ ok: false, status, error: j?.error || 'next-turn failed', message: j?.message || '' }))
       const text = String(j.text || '').trim()
       const payload = {
         ok: true,

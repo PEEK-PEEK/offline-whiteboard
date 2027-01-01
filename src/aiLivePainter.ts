@@ -9,12 +9,14 @@
 //    - 用户在 AI 回答过程中一落笔（pointerdown）立即打断剩余播放，AI 光标转头看向用户新笔迹；
 //    - 所有 AI 笔迹经 mergeRemoteChanges 写入，不进用户 Ctrl+Z，完成后单独持久化到 IndexedDB。
 import type { Editor, TLShape, TLShapeId } from 'tldraw'
+import { collabManager } from './collab/manager'
 
 type LiveState = {
   id: TLShapeId
   originX: number
   originY: number
   localPts: Array<{ x: number; y: number; z: number }>
+  lastTouchAt: number
 }
 
 type Box = { minX: number; minY: number; maxX: number; maxY: number }
@@ -61,7 +63,7 @@ function plainTextOfShape(s: TLShape): string {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
-export function mountAiLivePainter(editor: Editor): () => void {
+export function mountAiLivePainter(editor: Editor, mountedBoardId = '', isBoardCurrent: () => boolean = () => true): () => void {
   const bridge = (window as unknown as {
     dshDesktop?: {
       onAiLiveEvents?: (cb: (events: Array<Record<string, unknown>>) => void) => () => void
@@ -75,16 +77,19 @@ export function mountAiLivePainter(editor: Editor): () => void {
 
   /* ================= 基础远端写入原语 ================= */
   const putRemote = (fn: () => void) => {
-    try { editor.store.mergeRemoteChanges(() => fn()) } catch (err) { console.warn('[aiLive] merge failed', err) }
+    try { (window as unknown as { __dshAiLiveActiveAt?: number }).__dshAiLiveActiveAt = Date.now(); editor.store.mergeRemoteChanges(() => fn()) } catch (err) { console.warn('[aiLive] merge failed', err) }
   }
 
   const persistShapeLocally = (shapeId: TLShapeId) => {
     try {
       const cur = editor.getShape(shapeId)
       if (!cur) return
-      editor.run(() => {
-        editor.store.put([cur] as never)
-      }, { history: 'ignore', ignoreShapeLock: true })
+      // 持久化包在 runSuppressed 内，避免把 `source:'user'` 落盘副作用广播成半截 P2P 增量
+      collabManager.runSuppressed(() => {
+        editor.run(() => {
+          editor.store.put([cur] as never)
+        }, { history: 'ignore', ignoreShapeLock: true })
+      })
       const client = (window as unknown as { tlsync?: { store: unknown; persistIfNeeded?: () => void } }).tlsync
       if (client && client.store === editor.store && typeof client.persistIfNeeded === 'function') client.persistIfNeeded()
     } catch (err) {
@@ -94,8 +99,12 @@ export function mountAiLivePainter(editor: Editor): () => void {
 
   const beginStrokeInternal = (keyRaw: string, p0Raw: unknown, opts: { color?: unknown; size?: unknown; scale?: unknown }) => {
     const key = cleanToken(keyRaw, Math.random().toString(36).slice(2, 8))
+    sweepStaleLive()
     if (live.has(key)) return
-    if (live.size >= 96) return
+    if (live.size >= 96) {
+      try { (window as unknown as Record<string, unknown>).__dshAiLiveDiagWarn = 'live-cap-reached' } catch {}
+      return
+    }
     const p0 = Array.isArray(p0Raw)
       ? (p0Raw as number[])
       : [Number((p0Raw as { x?: unknown })?.x) || 0, Number((p0Raw as { y?: unknown })?.y) || 0]
@@ -109,7 +118,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
     const color = VALID_COLORS.has(colorRaw) ? colorRaw : 'black'
     const size = VALID_SIZES.has(sizeRaw) ? sizeRaw : 'm'
     const scale = Number.isFinite(scaleRaw) ? Math.max(0.25, Math.min(6, scaleRaw)) : 1
-    const shapeId = (`shape:ai-live-${nonce}-${key}`) as TLShapeId
+    const shapeId = (`shape:ai-live-${nonce}-${key}-${Math.random().toString(36).slice(2, 6)}`) as TLShapeId
 
     putRemote(() => {
       editor.createShape({
@@ -125,13 +134,14 @@ export function mountAiLivePainter(editor: Editor): () => void {
         meta: { dshAgent: { source: 'ai-live', kind: 'stroke' } },
       } as never)
     })
-    live.set(key, { id: shapeId, originX: ox, originY: oy, localPts: [{ x: 0, y: 0, z: z0 }] })
+    live.set(key, { id: shapeId, originX: ox, originY: oy, localPts: [{ x: 0, y: 0, z: z0 }], lastTouchAt: performance.now() })
   }
 
   const appendStrokeInternal = (keyRaw: string, rawPts: unknown[]) => {
     const key = cleanToken(keyRaw, '')
     const st = live.get(key)
     if (!st || !rawPts.length) return
+    st.lastTouchAt = performance.now()
     const nextPts = st.localPts.slice()
     for (const raw of rawPts) {
       if (nextPts.length >= 8000) break
@@ -175,13 +185,23 @@ export function mountAiLivePainter(editor: Editor): () => void {
     persistShapeLocally(id)
   }
 
+  function sweepStaleLive(maxIdleMs = 45000): number {
+    const now = performance.now()
+    const staleKeys: string[] = []
+    for (const [k, st] of live) { if (now - (st.lastTouchAt || 0) > maxIdleMs) staleKeys.push(k) }
+    for (const k of staleKeys) { try { endStrokeInternal(k) } catch {} }
+    return staleKeys.length
+  }
+
   const handleClearOwn = () => {
     try {
+      // 先把仍在流式中的笔按当前已有笔迹完整收尾，避免 points/end 打到空气造成半截悬空
+      for (const key of [...live.keys()]) endStrokeInternal(key)
       const ids = editor.getCurrentPageShapes()
         .filter((s) => ((s.meta as { dshAgent?: { source?: string } } | undefined)?.dshAgent?.source) === 'ai-live')
         .map((s) => s.id)
       live.clear()
-      if (ids.length) editor.run(() => editor.deleteShapes(ids), { history: 'ignore', ignoreShapeLock: true })
+      if (ids.length) collabManager.runSuppressed(() => editor.run(() => editor.deleteShapes(ids), { history: 'ignore', ignoreShapeLock: true }))
     } catch (err) { console.warn('[aiLive] clear own failed', err) }
   }
 
@@ -269,13 +289,16 @@ export function mountAiLivePainter(editor: Editor): () => void {
 
   const postBridge = async (pathName: string, payload: unknown) => {
     if (!bridgeUrl) return
-    if (bridgeFailCount > 10 && performance.now() - lastBridgeAttemptAt < 4000) return
+    const isTelemetry = pathName === '/telemetry'
+    // 退避只作用于非关键遥测；/capture、/baseline、/diag 等回包绝不因退避被静默吞掉
+    if (isTelemetry && bridgeFailCount > 10 && performance.now() - lastBridgeAttemptAt < 4000) return
     lastBridgeAttemptAt = performance.now()
     try {
       const res = await fetch(`${bridgeUrl}${pathName}?t=${encodeURIComponent(bridgeToken)}`, {
         method: 'POST',
         headers: { 'content-type': 'text/plain' },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(12000),
       })
       if (!res.ok) { bridgeFailCount++; lastTelError = `http ${res.status}`; return }
       bridgeFailCount = 0
@@ -342,6 +365,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
     }, 650)
   }
   let dirtyTel = false
+  let baselineReady = false
   const pendingTelShapes = new Map<string, TLShape>()
   const removedTelIds = new Set<string>()
   let lastKnownShapes = new Map<string, TLShape>()
@@ -349,12 +373,13 @@ export function mountAiLivePainter(editor: Editor): () => void {
   const flushTelemetry = () => {
     if (telTimer) { clearTimeout(telTimer); telTimer = null }
     if (!companionActive || !dirtyTel) return
+    if (!baselineReady) { telTimer = setTimeout(flushTelemetry, 100); return } // 必须先于 baseline 到达桥之前不发送增量
     dirtyTel = false
     const changed = shapesSummary([...pendingTelShapes.values()])
     pendingTelShapes.clear()
     const rem = [...removedTelIds]
     removedTelIds.clear()
-    void postBridge('/telemetry', { kind: 'shapes', changed, removed: rem, pointing: !!editor.inputs.isPointing, at: Date.now() })
+    void postBridge('/telemetry', { kind: 'shapes', boardId: mountedBoardId, changed, removed: rem, pointing: !!editor.inputs.isPointing, at: Date.now() })
   }
 
   let unsubTelStore: (() => void) | null = null
@@ -392,6 +417,17 @@ export function mountAiLivePainter(editor: Editor): () => void {
       cursor.active = true
       return
     }
+    if (!isBoardCurrent()) return
+    // 非幂等重入（如桥重启换端口/token）：先彻底清掉上一桥的遥测缓存与思考定时器，避免旧 pending 在 baseline 前漏出
+    unsubTelStore?.(); unsubTelStore = null
+    if (telTimer) { clearTimeout(telTimer); telTimer = null }
+    if (userThinkTimer) { clearTimeout(userThinkTimer); userThinkTimer = null }
+    pendingTelShapes.clear()
+    removedTelIds.clear()
+    dirtyTel = false
+    recentUserBox = null
+    baselineReady = false
+
     bridgeUrl = url
     bridgeToken = token
     bridgeFailCount = 0
@@ -399,13 +435,9 @@ export function mountAiLivePainter(editor: Editor): () => void {
     cursor.active = true
     cursor.mode = 'idle'
     cursor.label = 'AI 伙伴'
-    // 初始光标放在视口右上角内侧，不挡住用户已有内容
-    const vp = editor.getViewportPageBounds()
-    cursor.x = cursor.tx = vp.maxX - 140
-    cursor.y = cursor.ty = vp.minY + 110
+    { const vp0 = editor.getViewportPageBounds(); cursor.x = cursor.tx = vp0.maxX - 140; cursor.y = cursor.ty = vp0.minY + 110 }
     cursor.focusBox = null
 
-    unsubTelStore?.()
     const seed = editor.getCurrentPageShapes().filter((s) => !(s.meta as { dshAgent?: unknown } | undefined)?.dshAgent)
     lastKnownShapes = new Map(seed.map((s) => [String(s.id), s]))
     unsubTelStore = editor.store.listen((entry) => {
@@ -451,8 +483,8 @@ export function mountAiLivePainter(editor: Editor): () => void {
     container.addEventListener('pointerup', onPointerTelemetry, { passive: true })
     container.addEventListener('pointercancel', onPointerTelemetry, { passive: true })
     container.addEventListener('pointerdown', onPointerDownInterrupt, { passive: true, capture: true })
-    // 立即上报一次全量现有对象快照让 bridge 记录 baseline（bridge 会把这批当作存量而非新输入）
-    void postBridge('/baseline', { shapes: shapesSummary(seed) })
+    // 先上报 baseline 再放开增量 flush（baselineReady 门控保证旧笔迹绝不先于基线到达桥）
+    void postBridge('/baseline', { shapes: shapesSummary(seed), boardId: mountedBoardId }).finally(() => { baselineReady = true })
   }
 
   const stopCompanion = () => {
@@ -471,6 +503,14 @@ export function mountAiLivePainter(editor: Editor): () => void {
     container.removeEventListener('pointerup', onPointerTelemetry)
     container.removeEventListener('pointercancel', onPointerTelemetry)
     container.removeEventListener('pointerdown', onPointerDownInterrupt, true)
+    pendingTelShapes.clear()
+    removedTelIds.clear()
+    dirtyTel = false
+    baselineReady = false
+    recentUserBox = null
+    bridgeUrl = ''
+    bridgeToken = ''
+    bridgeFailCount = 0
     interruptReply('companion-stopped')
   }
 
@@ -514,116 +554,129 @@ export function mountAiLivePainter(editor: Editor): () => void {
     const x = Number.isFinite(Number(ev.x)) ? Number(ev.x) : editor.getViewportPageBounds().center.x
     const y = Number.isFinite(Number(ev.y)) ? Number(ev.y) : editor.getViewportPageBounds().center.y
 
-    cursor.mode = 'draw'
-    cursor.label = 'AI 回答中…'
-    cursor.exactFollow = false
-    cursor.tx = x; cursor.ty = y
+    try {
+      cursor.mode = 'draw'
+      cursor.label = 'AI 回答中…'
+      cursor.exactFollow = false
+      cursor.tx = x; cursor.ty = y
 
-    if (currentReplyTextId) persistShapeLocally(currentReplyTextId)
-    currentReplyTextId = null
+      if (currentReplyTextId) persistShapeLocally(currentReplyTextId)
+      currentReplyTextId = null
 
-    void postBridge('/telemetry', { kind: 'reply_progress', phase: 'start', reqId, at: Date.now() })
+      void postBridge('/telemetry', { kind: 'reply_progress', phase: 'start', reqId, at: Date.now() })
 
-    const drawStrokesAfter = async () => {
-      const strokes = Array.isArray(ev.strokes) ? ev.strokes as Array<Record<string, unknown>> : []
-        for (let si = 0; si < strokes.length; si++) {
-          if (gen !== replyGen || disposed) return
-          const st = strokes[si] || {}
-          const rawPts = Array.isArray(st.pts) ? st.pts as unknown[] : (Array.isArray(st.points) ? st.points as unknown[] : [])
-          if (rawPts.length < 2) continue
-          const key = `reply-${reqId}-${si}`
-          beginStrokeInternal(key, rawPts[0], { color: st.color || color, size: st.size || 'm', scale: st.scale ?? Math.max(0.6, fontScale * 0.35) })
-          cursor.exactFollow = true
-          // 按距离均匀步进绘制（每步 1~3 个点，~20ms 一批，流畅且像手在画）
-          const stepDelay = Math.max(10, Math.min(50, Number(st.stepDelay) || 16))
-          for (let i = 1; i < rawPts.length; i += 3) {
-            if (gen !== replyGen || disposed) {
-              endStrokeInternal(key)
-              return
+      const drawStrokesAfter = async () => {
+        const strokes = Array.isArray(ev.strokes) ? ev.strokes as Array<Record<string, unknown>> : []
+          for (let si = 0; si < strokes.length; si++) {
+            if (gen !== replyGen || disposed) return
+            const st = strokes[si] || {}
+            const rawPts = Array.isArray(st.pts) ? st.pts as unknown[] : (Array.isArray(st.points) ? st.points as unknown[] : [])
+            if (rawPts.length < 2) continue
+            const key = `reply-${reqId}-${si}`
+            beginStrokeInternal(key, rawPts[0], { color: st.color || color, size: st.size || 'm', scale: st.scale ?? Math.max(0.6, fontScale * 0.35) })
+            cursor.exactFollow = true
+            // 按距离均匀步进绘制（每步 1~3 个点，~20ms 一批，流畅且像手在画）
+            const stepDelay = Math.max(10, Math.min(50, Number(st.stepDelay) || 16))
+            for (let i = 1; i < rawPts.length; i += 3) {
+              if (gen !== replyGen || disposed) {
+                endStrokeInternal(key)
+                return
+              }
+              const chunk = rawPts.slice(i, i + 3)
+              appendStrokeInternal(key, chunk)
+              const lastP = chunk[chunk.length - 1]
+              if (Array.isArray(lastP)) {
+                cursor.tx = Number(lastP[0]); cursor.ty = Number(lastP[1])
+              }
+              await sleep(stepDelay)
             }
-            const chunk = rawPts.slice(i, i + 3)
-            appendStrokeInternal(key, chunk)
-            const lastP = chunk[chunk.length - 1]
-            if (Array.isArray(lastP)) {
-              cursor.tx = Number(lastP[0]); cursor.ty = Number(lastP[1])
-            }
-            await sleep(stepDelay)
+            endStrokeInternal(key)
           }
-          endStrokeInternal(key)
+      }
+
+
+      // 2) 逐字打出文本回答
+      if (fullText.trim()) {
+        const shapeId = (`shape:ai-reply-${nonce}-${reqId}-${Math.random().toString(36).slice(2, 5)}`) as TLShapeId
+        currentReplyTextId = shapeId
+        const makeRich = (txt: string) => richTextOf(txt)
+        putRemote(() => {
+          editor.createShape({
+            id: shapeId,
+            type: 'text',
+            x, y,
+            isLocked: false,
+            props: {
+              richText: makeRich(''),
+              color,
+              size: 'm',
+              w: 400,
+              font: 'sans',
+              textAlign: 'start',
+              autoSize: true,
+              scale: fontScale,
+            },
+            meta: { dshAgent: { source: 'ai-live', kind: 'reply-text', reqId } },
+          } as never)
+        })
+        const totalLen = fullText.length
+        // 自适应速度：短句约 0.6~1.4s 打完，长句最多约 3s
+        const totalDuration = Math.max(900, Math.min(1800, totalLen * 38))
+        const steps = Math.max(1, Math.ceil(totalLen / 2)) // 每次出 1~2 个字（按字数取 chunk）
+        const stepMs = Math.max(22, Math.min(120, totalDuration / steps))
+        const charsPerStep = Math.max(1, Math.ceil(totalLen / Math.ceil(totalDuration / stepMs)))
+
+        for (let i = charsPerStep; i < totalLen + charsPerStep; i += charsPerStep) {
+          if (gen !== replyGen || disposed) {
+            persistShapeLocally(shapeId)
+            currentReplyTextId = null
+            return
+          }
+          const partial = fullText.slice(0, Math.min(totalLen, i))
+          putRemote(() => {
+            const cur = editor.getShape(shapeId) as TLShape | undefined
+            if (!cur || cur.type !== 'text') return
+            editor.store.put([{ ...(cur as object), props: { ...(cur.props as Record<string, unknown>), richText: makeRich(partial) } }] as never)
+          })
+          try {
+            const lines = partial.split('\n')
+            const lastLineLen = lines[lines.length - 1].length
+            const approxCharW = 18 * fontScale
+            const lineH = 18 * fontScale * 1.35
+            cursor.tx = x + lastLineLen * approxCharW + 14 * fontScale
+            cursor.ty = y + (lines.length - 1) * lineH + 15 * fontScale
+          } catch {}
+          if (i < totalLen) await sleep(stepMs)
         }
-    }
-
-
-    // 2) 逐字打出文本回答
-    if (fullText.trim()) {
-      const shapeId = (`shape:ai-reply-${nonce}-${reqId}`) as TLShapeId
-      currentReplyTextId = shapeId
-      const makeRich = (txt: string) => richTextOf(txt)
-      putRemote(() => {
-        editor.createShape({
-          id: shapeId,
-          type: 'text',
-          x, y,
-          isLocked: false,
-          props: {
-            richText: makeRich(''),
-            color,
-            size: 'm',
-            w: 400,
-            font: 'sans',
-            textAlign: 'start',
-            autoSize: true,
-            scale: fontScale,
-          },
-          meta: { dshAgent: { source: 'ai-live', kind: 'reply-text', reqId } },
-        } as never)
-      })
-      const totalLen = fullText.length
-      // 自适应速度：短句约 0.6~1.4s 打完，长句最多约 3s
-      const totalDuration = Math.max(900, Math.min(1800, totalLen * 38))
-      const steps = Math.max(1, Math.ceil(totalLen / 2)) // 每次出 1~2 个字（按字数取 chunk）
-      const stepMs = Math.max(22, Math.min(120, totalDuration / steps))
-      const charsPerStep = Math.max(1, Math.ceil(totalLen / Math.ceil(totalDuration / stepMs)))
-
-      for (let i = charsPerStep; i < totalLen + charsPerStep; i += charsPerStep) {
-        if (gen !== replyGen || disposed) {
+        if (gen === replyGen) {
           persistShapeLocally(shapeId)
           currentReplyTextId = null
-          return
+          // 写完后光标轻轻退到文本右下方，不挡字
+          const b = editor.getShapePageBounds(shapeId)
+          if (b) { cursor.tx = b.maxX + 36; cursor.ty = b.maxY + 32 }
         }
-        const partial = fullText.slice(0, Math.min(totalLen, i))
-        putRemote(() => {
-          const cur = editor.getShape(shapeId) as TLShape | undefined
-          if (!cur || cur.type !== 'text') return
-          editor.store.put([{ ...(cur as object), props: { ...(cur.props as Record<string, unknown>), richText: makeRich(partial) } }] as never)
-        })
-        try {
-          const lines = partial.split('\n')
-          const lastLineLen = lines[lines.length - 1].length
-          const approxCharW = 18 * fontScale
-          const lineH = 18 * fontScale * 1.35
-          cursor.tx = x + lastLineLen * approxCharW + 14 * fontScale
-          cursor.ty = y + (lines.length - 1) * lineH + 15 * fontScale
-        } catch {}
-        if (i < totalLen) await sleep(stepMs)
       }
+
+      if (gen !== replyGen || disposed) return
+      await drawStrokesAfter()
+      if (gen !== replyGen || disposed) return
+      replyPlaying = false
+      cursor.exactFollow = false
+      cursor.mode = 'idle'
+      cursor.label = 'AI 伙伴'
+      void postBridge('/telemetry', { kind: 'reply_progress', phase: 'done', reqId, at: Date.now() })
+    } catch (err) {
+      console.warn('[aiLive] playReply failed', err)
+      void postBridge('/telemetry', { kind: 'reply_progress', phase: 'done', reqId, at: Date.now(), error: String(err) })
+    } finally {
       if (gen === replyGen) {
-        persistShapeLocally(shapeId)
+        replyPlaying = false
         currentReplyTextId = null
-        // 写完后光标轻轻退到文本右下方，不挡字
-        const b = editor.getShapePageBounds(shapeId)
-        if (b) { cursor.tx = b.maxX + 36; cursor.ty = b.maxY + 32 }
+        cursor.exactFollow = false
+        cursor.mode = 'idle'
+        cursor.label = 'AI 伙伴'
       }
     }
-
-    if (gen !== replyGen || disposed) return
-    await drawStrokesAfter()
-    if (gen !== replyGen || disposed) return
-    replyPlaying = false
-    cursor.exactFollow = false
-    cursor.mode = 'idle'
-    cursor.label = 'AI 伙伴'
-    void postBridge('/telemetry', { kind: 'reply_progress', phase: 'done', reqId, at: Date.now() })
   }
 
   /* ================= 按需渲染截图供本地 OCR / 视觉理解 ================= */
@@ -696,7 +749,13 @@ export function mountAiLivePainter(editor: Editor): () => void {
         if (curShapes.length) chunks.push({ shapes: curShapes, bounds: { minX: cMinX, minY: cMinY, maxX: cMaxX, maxY: cMaxY } })
       }
       for (const c of chunks) {
-        const img = await editor.toImage(c.shapes, { format: 'png', background: true, padding: 24, scale: 1.5, pixelRatio: 1 })
+        const cw = (c.bounds.maxX - c.bounds.minX) + 48
+        const ch = (c.bounds.maxY - c.bounds.minY) + 48
+        const capScale = Math.max(0.25, Math.min(1.5, 2100 / Math.max(1, cw, ch)))
+        const img = await Promise.race([
+          editor.toImage(c.shapes, { format: 'png', background: true, padding: 24, scale: capScale, pixelRatio: 1 }),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error('toImage timeout')), 6000)),
+        ])
         const buf = new Uint8Array(await img.blob.arrayBuffer())
         let bin = ''
         for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000))
@@ -709,6 +768,14 @@ export function mountAiLivePainter(editor: Editor): () => void {
     }
     const vp = editor.getViewportPageBounds()
     await postBridge('/capture', { reqId, pngBase64, images, error, vp: { minX: vp.minX, minY: vp.minY, maxX: vp.maxX, maxY: vp.maxY }, at: Date.now() })
+  }
+
+  let captureQueue: Promise<void> = Promise.resolve()
+  const enqueueCapture = (ev: Record<string, unknown>) => {
+    captureQueue = captureQueue.then(() => handleCapture(ev)).catch((err) => {
+      console.warn('[aiLive] capture task error', err)
+      void postBridge('/capture', { reqId: cleanToken(ev.reqId, ''), pngBase64: '', images: [], error: String(err), at: Date.now() })
+    })
   }
 
 
@@ -724,6 +791,9 @@ export function mountAiLivePainter(editor: Editor): () => void {
 
     for (const ev of events) {
       if (!ev || typeof ev !== 'object') continue
+      // 板归属守卫：当前 editor 已不在前台板或事件指定了其他 boardId 时，跳过写入类事件且继续处理后续事件
+      if (!isBoardCurrent()) continue
+      if (ev.boardId && mountedBoardId && String(ev.boardId) !== mountedBoardId) continue
       const t = String(ev.type || ev.t || '')
       if (t === 'begin') beginStrokeInternal(String(ev.strokeId || ''), ev.pts ? (ev.pts as unknown[])[0] : undefined, ev)
       else if (t === 'points') appendStrokeInternal(String(ev.strokeId || ''), Array.isArray(ev.pts) ? ev.pts as unknown[] : [])
@@ -734,7 +804,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
         if (active) startCompanion(String(ev.bridgeUrl || ''), String(ev.token || ''))
         else stopCompanion()
       } else if (t === 'ai_state') {
-        if (!companionActive) return
+        if (!companionActive) continue
         const mode = String(ev.mode || 'idle')
         if (mode === 'think' || mode === 'reading') {
           cursor.mode = 'think'
@@ -761,8 +831,11 @@ export function mountAiLivePainter(editor: Editor): () => void {
       } else if (t === 'stop_reply') {
         interruptReply('stop-command')
       } else if (t === 'diag_ping') {
+        sweepStaleLive()
         void postBridge('/diag', {
           reqId: String(ev.reqId || ''),
+          boardId: mountedBoardId,
+          liveSize: live.size,
           companionActive,
           cursorActive: cursor.active,
           label: cursor.label,
@@ -778,7 +851,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
           bridgeUrl,
         })
       } else if (t === 'capture_for_bridge') {
-        void handleCapture(ev)
+        enqueueCapture(ev)
       }
     }
   })

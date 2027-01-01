@@ -1,9 +1,11 @@
 // 离线白板 · 回归测试总入口（npm test / pnpm test / node tests/run-all.mjs）
 //
 // 行为：
-//   1) 运行前连接调试端口（默认 9223，可用 WB_DEBUG_PORT 覆盖），打印用户白板列表 dsh-boards-v1
-//      与 v1（当前板）形状数作为基线；
-//   2) 顺序 spawn 五个核心用例（每个硬超时 240s；超时先 SIGTERM 再 SIGKILL）；
+//   1) 运行前连接调试端口（默认 9223，可用 WB_DEBUG_PORT 覆盖），打印白板列表 dsh-boards-v1
+//      与当前板形状数作为基线；
+//   2) 顺序 spawn 全部核心用例（每个硬超时 240s；超时先 SIGTERM 再 SIGKILL）；
+//      默认 fail-fast：某套件非零退出或超时后执行父进程恢复清理并停止后续套件，防止单套失败污染后面套件
+//      （确需继续跑完后面套件时可加 --continue）；
 //   3) 每个用例结束后由父进程额外通过 CDP 补发一次 pen + mouse 的 mouseReleased 兜底
 //      （Windows 上 child.kill 走 TerminateProcess，子进程的 SIGTERM 处理器不会被调用，
 //       所以必须由父进程兜底抬笔，避免 Chromium 残留按下状态污染后续用例）；
@@ -28,6 +30,7 @@ const HARD_TIMEOUT_MS = 240000
 
 /** 核心套件（顺序固定：先 UI/擦除像素，后回归；插件用例会写临时插件文件但它自带恢复） */
 const ALL_SUITES = [
+  { file: 'verify-collab-protocol.mjs', label: 'P2P 协议层单测（换行容错/UTF-8分块/重组安全/diff合并）' },
   { file: 'verify-dual-eraser.mjs', label: '双模式局部+整笔擦除（真实屏幕像素）' },
   { file: 'verify-longstroke-noflash.mjs', label: '1250 点长笔分段无掉墨 + 缩放不抖' },
   { file: 'verify-pen-and-minimap.mjs', label: '数位笔钢笔模式/pointercancel + 小地图像素' },
@@ -93,6 +96,53 @@ async function sweepReleasePointer() {
   }
 }
 
+/** 套件失败/超时后的父进程恢复：抬笔 + Esc + 停掉残留实时桥 + 还原白板列表 + 重新加载画布到干净基线 */
+async function recoverAfterFailure(before) {
+  let ctx = null
+  try {
+    ctx = await connect({ port: PORT, timeoutMs: 8000 })
+    try { await ctx.releasePointer() } catch {}
+    for (let i = 0; i < 2; i++) {
+      try {
+        await ctx.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+        await ctx.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+      } catch {}
+      await ctx.sleep(150)
+    }
+    // 停掉该实例可能残留的 companion 桥守护进程
+    try {
+      const dir = await ctx.ev(`(async()=>{ try { const r = await window.dshDesktop.getAgentDir(); return r.dir } catch { return '' } })()`)
+      if (dir) {
+        const fs = await import('node:fs')
+        const pathMod = await import('node:path')
+        const infoFile = pathMod.join(String(dir), 'ai-companion-bridge.json')
+        if (fs.existsSync(infoFile)) {
+          try {
+            const info = JSON.parse(fs.readFileSync(infoFile, 'utf8'))
+            if (info?.port && info?.token) {
+              await fetch(`http://127.0.0.1:${info.port}/stop?t=${encodeURIComponent(info.token)}`, { method: 'POST', body: '{}', signal: AbortSignal.timeout(2500) })
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+    // 恢复运行前白板列表并刷新页面回到干净基线（清掉中断遗留的临时板选中态/工具锁）
+    if (before && before.boards != null) {
+      await ctx.ev(`localStorage.setItem('dsh-boards-v1', ${JSON.stringify(JSON.stringify(before.boards))})`).catch(() => {})
+    }
+    await ctx.ev(`location.reload(); 1`).catch(() => {})
+    try { await ctx.close() } catch {}
+    ctx = null
+    await new Promise((r) => setTimeout(r, 7000))
+    await sweepReleasePointer()
+    console.log('[run-all] 失败/超时后已执行父进程恢复（抬笔、停桥、还原白板列表并刷新基线）')
+  } catch (err) {
+    console.warn('[run-all] 父进程恢复清理异常:', String(err?.message || err).slice(0, 200))
+  } finally {
+    try { await ctx?.close() } catch {}
+  }
+}
+
 function runSuite(suite) {
   return new Promise((resolve) => {
     const file = path.join(HERE, suite.file)
@@ -111,7 +161,7 @@ function runSuite(suite) {
     const onData = (buf) => {
       const s = buf.toString('utf8')
       output += s
-      process.stdout.write(s.endsWith('\n') ? s : s + '\n')
+      process.stdout.write(s)
     }
     child.stdout.on('data', onData)
     child.stderr.on('data', onData)
@@ -180,6 +230,7 @@ async function main() {
     return 1
   }
 
+  const continueOnError = args.includes('--continue')
   const results = []
   for (const suite of suites) {
     const r = await runSuite(suite)
@@ -187,6 +238,13 @@ async function main() {
     const summary = parseSuiteSummary(r.output)
     results.push({ suite, ...r, summary })
     console.log(`\n◀ ${suite.file}: exit=${r.code}${r.signal ? ' signal=' + r.signal : ''}${r.timedOut ? ' (超时)' : ''} · 用时 ${((r.ms || 0) / 1000).toFixed(1)}s${summary ? ' · ' + summary : ''}`)
+    if ((r.code !== 0 || r.timedOut) && !continueOnError) {
+      console.error(`\n✗ ${suite.file} 失败或超时：默认 fail-fast 停止后续套件以避免状态污染连锁（加 --continue 可强制继续）。`)
+      await recoverAfterFailure(before)
+      break
+    } else if (r.code !== 0 || r.timedOut) {
+      await recoverAfterFailure(before)
+    }
   }
 
   // ---- 运行后核对 ----

@@ -115,28 +115,46 @@ const AI_LIVE_EP_FILE = () => path.join(AGENT_DIR(), 'ai-live-endpoint.json')
 function startAiLiveServer() {
   if (aiLiveServer) return
   try {
-    aiLiveToken = crypto.randomBytes(24).toString('hex')
+    const token = crypto.randomBytes(24).toString('hex')
+    aiLiveToken = token
+    const MAX_BODY_BYTES = 4 * 1024 * 1024
     const srv = http.createServer((req, res) => {
+      let responded = false
       const sendJson = (code, obj) => {
+        if (responded) return
+        responded = true
         try {
           const body = JSON.stringify(obj)
           res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
           res.end(body)
         } catch {}
       }
-      if (req.headers['x-dsh-ai-token'] !== aiLiveToken) { sendJson(403, { ok: false, error: 'invalid token' }); return }
+      const hostHdr = String(req.headers.host || '')
+      if (!hostHdr.startsWith('127.0.0.1:') && !hostHdr.startsWith('localhost:') && !hostHdr.startsWith('[::1]:')) {
+        sendJson(403, { ok: false, error: 'invalid host' })
+        return
+      }
+      if (req.headers['x-dsh-ai-token'] !== token) { sendJson(403, { ok: false, error: 'invalid token' }); return }
       if (req.method === 'GET' && req.url === '/ai-live/ping') { sendJson(200, { ok: true }); return }
       if (req.method !== 'POST' || req.url !== '/ai-live') { sendJson(404, { ok: false, error: 'not found' }); return }
-      let raw = ''
-      let tooBig = false
+      const chunks = []
+      let bytes = 0
       req.on('data', (chunk) => {
-        if (tooBig) return
-        raw += chunk.toString('utf8')
-        if (raw.length > 4 * 1024 * 1024) { tooBig = true; req.destroy() }
+        if (responded) return
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        bytes += buf.length
+        if (bytes > MAX_BODY_BYTES) {
+          // 先回 413 再断开请求流（避免先 req.destroy() 导致 413 永远发不出）
+          sendJson(413, { ok: false, error: 'payload too large' })
+          setImmediate(() => { try { req.destroy() } catch {} })
+          return
+        }
+        chunks.push(buf)
       })
       req.on('end', () => {
-        if (tooBig) { try { sendJson(413, { ok: false, error: 'payload too large' }) } catch {} ; return }
+        if (responded) return
         try {
+          const raw = Buffer.concat(chunks, bytes).toString('utf8') // 跨 TCP 分片的 UTF-8 多字节完整解码
           const body = JSON.parse(raw || '{}')
           const events = Array.isArray(body.events) ? body.events.slice(0, 2000).filter((e) => e && typeof e === 'object') : null
           if (!events) { sendJson(400, { ok: false, error: 'events must be array' }); return }
@@ -145,19 +163,29 @@ function startAiLiveServer() {
           }
           sendJson(200, { ok: true, count: events.length })
         } catch (err) {
-          sendJson(400, { ok: false, error: String(err) })
+          sendJson(400, { ok: false, error: String(err?.message || err) })
         }
       })
+      req.on('error', () => { try { res.destroy() } catch {} })
     })
+    srv.headersTimeout = 10000
+    srv.requestTimeout = 15000
+    srv.maxConnections = 32
     srv.on('error', (err) => {
       console.warn('[ai-live] server error', err)
-      try { fs.unlinkSync(AI_LIVE_EP_FILE()) } catch {}
+      try {
+        const f = AI_LIVE_EP_FILE()
+        const o = JSON.parse(fs.readFileSync(f, 'utf8'))
+        if (o && o.pid === process.pid) fs.unlinkSync(f)
+      } catch {}
       if (aiLiveServer === srv) aiLiveServer = null
     })
     srv.listen(0, '127.0.0.1', () => {
+      // 防止 listen 完成前用户已关闭开关（close 在途）：只有当前服务器仍处于监听且 token 未轮换时才写 endpoint 文件
+      if (aiLiveServer !== srv || !srv.listening || aiLiveToken !== token) return
       try {
         const port = srv.address().port
-        atomicWriteFile(AI_LIVE_EP_FILE(), JSON.stringify({ port, token: aiLiveToken, pid: process.pid }))
+        atomicWriteFile(AI_LIVE_EP_FILE(), JSON.stringify({ port, token, pid: process.pid }))
       } catch (e) {
         console.warn('[ai-live] write endpoint failed', e)
       }
@@ -172,9 +200,14 @@ function startAiLiveServer() {
 function stopAiLiveServer() {
   const srv = aiLiveServer
   aiLiveServer = null
+  aiLiveToken = ''
   if (srv) {
     try { srv.close(() => {}) } catch {}
     try { srv.closeAllConnections?.() } catch {}
+  }
+  // 主动通知渲染层关闭 AI 光标/停止遥测（即使本机 HTTP 端口马上关闭也能收到）
+  for (const w of BrowserWindow.getAllWindows()) {
+    try { w.webContents.send('dsh:ai-live-events', [{ type: 'companion_config', active: false }]) } catch {}
   }
   try {
     const f = AI_LIVE_EP_FILE()
@@ -376,7 +409,9 @@ if (!gotLock) {
       if (typeof id !== 'string' || !id || SAFE_ID(id) !== id) return { ok: false, error: 'invalid command id' }
       const dir = ensureAgentDir()
       const payload = { id, finishedAt: new Date().toISOString(), ...(result && typeof result === 'object' ? result : { ok: false, error: 'invalid result' }) }
-      atomicWriteFile(path.join(dir, 'results', `${id}.json`), JSON.stringify(payload))
+      const serialized = JSON.stringify(payload)
+      if (serialized.length > 10 * 1024 * 1024) return { ok: false, error: 'result payload too large' }
+      atomicWriteFile(path.join(dir, 'results', `${id}.json`), serialized)
       // 无条件清理三个位置,保证取消/异常后也不残留重复执行
       for (const p of [
         path.join(dir, 'commands', `${id}.json`),
@@ -602,6 +637,9 @@ if (!gotLock) {
   }
 
   app.whenReady().then(() => {
+    // 启动清扫上次崩溃/强杀残留的实时端口令牌与心跳文件（绝不残留可被误读的旧端点）
+    try { fs.unlinkSync(path.join(AGENT_DIR(), 'ai-live-endpoint.json')) } catch {}
+    try { fs.unlinkSync(path.join(AGENT_DIR(), 'app-heartbeat.json')) } catch {}
     createWindow()
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()

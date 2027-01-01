@@ -191,7 +191,7 @@ export function CollabPanel(props: { onClose: () => void }) {
                   className="dsh-btn dsh-btn-primary"
                   style={{ width: '100%' }}
                   data-testid="dsh-collab-connect"
-                  disabled={!answerInput.trim() || st === 'creating-invite'}
+                  disabled={!answerInput.trim() || st !== 'waiting-answer'}
                   onClick={() => void runAction('正在连接…', async () => { await m.acceptAnswer(answerInput); setAnswerInput('') })}
                 >连接对方</button>
               </div>

@@ -61,6 +61,12 @@
 
 - **MCP 一站式实时对话（companion_*）**：`agent/whiteboard-mcp.mjs` 的 `whiteboard_canvas` 新增 `companion_start` / `companion_next` / `companion_reply` / `companion_stop` / `companion_status` 动作，供任意 Agent（含无视觉模型的文本 Agent）通过单一 MCP 工具直接实现「跟我一起用这个画板」。桥守护进程与 OCR 脚本由 `scripts/sync-software.mjs` 同步到 `software/离线白板/resources/app/scripts/`；MCP 内按目标 `agentDir` 校验 `appEndpointFile` 归属，不跨实例误连；`companion_reply` 不传坐标时由桥根据最近用户笔迹 bounds 与实时 viewport 自动选可见位置。Skill 入口为 `agent/dsh-skill/SKILL.md`（与 DSH 数据目录 `skills/offline-whiteboard/SKILL.md` 同步维护）。
 
+## P2P / AI 实时安全与健壮性不变量（多代理审查整改）
+- **P2P 会话代次与缓冲**：`collabManager` 所有 `await` 后必须校验 `sessionGen` 与 `pc` 代次一致才继续改状态/绑定 editor（防取消后旧异步复活 editor 与心跳）。加入方 `bufferingInitialDiffs` 期间暂存房主 `diff` 到 `pendingInboundDiffs`（上限 800），快照载入绑定后按序回放，绝不丢弃开局窗口内增量。`handleSessionEnded`/`leave` 结束后必须清空 `this.editor`/`this.boundBoardId`（另存副本走 `bridge.getEditor()` 当前挂载板），`leave` 先保存 `boundBoardId` 再 `teardownInternal`。
+- **P2P 分块与协议**：分块按 UTF-8 字节 ≤16KB 切分，`sendCollabJson` 返回 boolean（失败时房主不得进入 syncing）；重组器校验 `Number.isSafeInteger`、单组装 20s 超时、上限与 `dispose()`。邀请码解码先整体去空白再提取前缀段，异常统一中文提示。`createBoardWithSnapshot` 带 15s 超时与失败 `reject`。`runMaintain` 孤儿笔只处理**挂载瞬间已存在**的非 `dshAgent` 未完成笔迹，绝不把协同/AI 在画笔迹标完成。
+- **主进程 ai-live 与桥**：`/ai-live` 用 Buffer 聚合解码 UTF-8，超限先回 413 再断开；启动时清理上次崩溃残留的 `ai-live-endpoint.json` 与 `app-heartbeat.json`；`stopAiLiveServer` 主动向所有窗口广播 `companion_config {active:false}`。桥 `/next-turn` 带断连守卫（`res.on('close')` 后绝不消费 `pendingShapes`）、未认领回合缓存回放（90s）与单飞保护（并发第二个返回 409 `another-next-in-flight`）；token 与 Host 校验在读取 body 之前。
+- **MCP `companion_next` 超时安全**：MCP `companion_next` 默认 `timeout_ms: 25000`、上限 `55000`（兼容官方 MCP SDK 默认 60s 请求超时），`bridgeHttp` 超时 `timeoutMs + 8000`；CLI/直连守护进程仍支持更长 timeoutMs。`aiLivePainter` 写入类事件校验板归属（`mountedBoardId` + `isBoardCurrent()`），`startCompanion` 重入先清旧遥测 pending 且 `baselineReady` 后再 flush 增量；`persistShapeLocally` 包在 `collabManager.runSuppressed` 内防止半截文本触发 P2P 广播；AI 活跃 2s 内延后全量备份 tick。
+
 ## 测试安全铁律（务必严格遵守）
 - 所有正式测试位于 `tests/`（入口 `pnpm test` / `node tests/run-all.mjs`）。**绝不修改根目录之外用户正在用的白板内容**：
   - 只在 `withTempBoard` 新建的临时白板上创建/擦除形状；删除形状一律带 `ignoreShapeLock: true`；

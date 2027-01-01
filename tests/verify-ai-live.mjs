@@ -194,7 +194,7 @@ try {
       return {
         aiCount: ai.length,
         aiComplete: ai.every(s => s.props.isComplete === true),
-        aiMinPts: Math.min(...ai.map(s => s.props.segments.reduce((n,g)=>n+(g.points||[]).length, 0))),
+        aiMinPts: (ai.length ? Math.min(...ai.map(s => s.props.segments.reduce((n,g)=>n+(g.points||[]).length, 0))) : 0),
         myCount: mine.length,
         myComplete: mine.every(s => s.props.isComplete === true),
       }

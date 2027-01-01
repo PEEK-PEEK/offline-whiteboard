@@ -31,17 +31,23 @@ while ($true) {
   $line = $line.Trim()
   if (-not $line) { continue }
   $outObj = $null
+  $req = $null
   try {
     $req = $line | ConvertFrom-Json
-    $file = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$req.path)) ([Windows.Storage.StorageFile])
-    $stream = Await-WinRT ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-    $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $bmp = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $res = Await-WinRT ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-    $text = ''
-    if ($res -and $res.Text) { $text = [string]$res.Text }
-    try { $stream.Dispose() } catch {}
-    try { $bmp.Dispose() } catch {}
+    $stream = $null
+    $bmp = $null
+    try {
+      $file = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$req.path)) ([Windows.Storage.StorageFile])
+      $stream = Await-WinRT ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+      $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+      $bmp = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+      $res = Await-WinRT ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+      $text = ''
+      if ($res -and $res.Text) { $text = [string]$res.Text }
+    } finally {
+      try { if ($stream) { $stream.Dispose() } } catch {}
+      try { if ($bmp) { $bmp.Dispose() } } catch {}
+    }
     $outObj = @{ id = [string]$req.id; text = $text }
   } catch {
     $outObj = @{ id = $(if ($req) { [string]$req.id } else { '' }); text = ''; error = $_.Exception.Message }

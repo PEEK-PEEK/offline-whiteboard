@@ -743,6 +743,8 @@ type PendingCollabLoad = {
   snapshot: unknown
   pageId: string | null
   resolve: (v: { editor: Editor; boardId: string }) => void
+  reject: (e: Error) => void
+  timer: ReturnType<typeof setTimeout>
 }
 const pendingCollabLoads = new Map<string, PendingCollabLoad>()
 
@@ -842,9 +844,12 @@ function App() {
 
   // 为协同加入/另存副本创建一块新白板并载入快照（挂载后由 handleMount 消费 pendingCollabLoads）
   const createBoardWithSnapshot = (name: string, snapshot: unknown, pageId: string | null = null): Promise<{ editor: Editor; boardId: string }> => {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const id = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
-      pendingCollabLoads.set(id, { snapshot, pageId, resolve })
+      const timer = setTimeout(() => {
+        if (pendingCollabLoads.delete(id)) reject(new Error('载入协同白板超时，未完成挂载'))
+      }, 15000)
+      pendingCollabLoads.set(id, { snapshot, pageId, resolve, reject, timer })
       const finalName = name && name.trim() ? name.trim() : `协同白板 ${boardsRef.current.length + 1}`
       editorRef.current = null
       editorBoardIdRef.current = null
@@ -943,9 +948,11 @@ function App() {
   const handleMount = (editor: Editor) => {
     const mountedBoardId = currentId
     // 若是协同管理器创建的待载入板，在协同监听绑定前先把快照载入并持久化进本地 IndexedDB
+    let unmountedBeforeLoadResolve = false
     const pendingLoad = pendingCollabLoads.get(mountedBoardId)
     if (pendingLoad) {
       pendingCollabLoads.delete(mountedBoardId)
+      clearTimeout(pendingLoad.timer)
       try {
         const snapObj = pendingLoad.snapshot as { store?: Record<string, unknown> }
         collabManager.runSuppressed(() => {
@@ -966,9 +973,13 @@ function App() {
         }
         const client = (window as unknown as { tlsync?: { store: unknown; persistIfNeeded?: () => void } }).tlsync
         if (client && client.store === editor.store && typeof client.persistIfNeeded === 'function') client.persistIfNeeded()
-        setTimeout(() => pendingLoad.resolve({ editor, boardId: mountedBoardId }), 100)
+        setTimeout(() => {
+          if (unmountedBeforeLoadResolve) pendingLoad.reject(new Error('协同白板载入后被切走，已中止绑定'))
+          else pendingLoad.resolve({ editor, boardId: mountedBoardId })
+        }, 100)
       } catch (err) {
         console.warn('[collab] load snapshot into new board failed', err)
+        pendingLoad.reject(err instanceof Error ? err : new Error(String(err)))
       }
     }
     editorRef.current = editor
@@ -1003,6 +1014,14 @@ function App() {
     // 若触发时用户正在落笔则稍后重试（最多 4 次），无任何常驻 interval。
     let maintainTry = 0
     const maintainTimerRef: { t: ReturnType<typeof setTimeout> | null } = { t: null }
+    // 只处理「本次挂载瞬间就已经存在 isComplete:false 的本地遗留笔迹」；绝不碰挂载后 P2P 对端/AI 新流入的在画笔迹或 AI 实时笔迹
+    const mountOrphanIds = new Set(
+      editor.getCurrentPageShapes()
+        .filter((sh) => (sh.type === 'draw' || sh.type === 'highlight')
+          && (sh.props as { isComplete?: boolean })?.isComplete === false
+          && !(sh.meta as { dshAgent?: unknown } | undefined)?.dshAgent)
+        .map((sh) => sh.id),
+    )
     const runMaintain = () => {
       if (maintainTimerRef.t) { clearTimeout(maintainTimerRef.t); maintainTimerRef.t = null }
       try {
@@ -1011,10 +1030,10 @@ function App() {
           return
         }
         // 修复因极速切板/异常关闭留下 isComplete:false 的孤儿未完成笔迹（点已全部落盘，标完成即可正常烘焙进瓦片）
-        if (!editor.inputs.isPointing) {
-          const orphans = editor.getCurrentPageShapes().filter(
-            (sh) => (sh.type === 'draw' || sh.type === 'highlight') && (sh.props as { isComplete?: boolean })?.isComplete === false,
-          )
+        if (!editor.inputs.isPointing && mountOrphanIds.size && !collabManager.isActive()) {
+          const orphans = editor.getCurrentPageShapes().filter((sh) => mountOrphanIds.has(sh.id)
+            && (sh.props as { isComplete?: boolean })?.isComplete === false
+            && !(sh.meta as { dshAgent?: unknown } | undefined)?.dshAgent)
           if (orphans.length) {
             editor.run(() => {
               editor.updateShapes(orphans.map((sh) => ({ id: sh.id, type: sh.type, props: { isComplete: true } })) as never)
@@ -1041,7 +1060,7 @@ function App() {
     safeSetup('penModeRelease', () => setupPenModeRelease(editor))
     safeSetup('penGestureGuard', () => setupPenGestureGuard(editor))
     safeSetup('inkCanvas', () => mountInkCanvas(editor))
-    safeSetup('aiLivePainter', () => mountAiLivePainter(editor))
+    safeSetup('aiLivePainter', () => mountAiLivePainter(editor, mountedBoardId, () => editorBoardIdRef.current === mountedBoardId))
 
     // 插件事件 + 工具 id / 文档版本号同步（只监听真实 document 变化，空闲零开销）
     safeSetup('storeListeners', () => {
@@ -1057,6 +1076,7 @@ function App() {
     })
 
     return () => {
+      unmountedBeforeLoadResolve = true
       try { collabManager.onEditorUnmount(editor) } catch {}
       if (editorRef.current === editor) { editorRef.current = null; editorBoardIdRef.current = null }
       for (let i = cleanups.length - 1; i >= 0; i--) {
@@ -1198,6 +1218,8 @@ function App() {
         if (inp.isPointing || inp.isDragging || (inp.buttons && inp.buttons.size > 0) || ed.getEditingShapeId()) return
       } catch {}
       const verAtStart = docVersionRef.current
+      // AI 实时流式写入期间延后本轮全量备份，等收笔安静后再序列化（避免回答过程中 8s 周期性全量备份抖动）
+      if (Date.now() - Number((window as unknown as { __dshAiLiveActiveAt?: number }).__dshAiLiveActiveAt || 0) < 2000) return
       writing = true
       try {
         const snapshot = ed.store.getStoreSnapshot()

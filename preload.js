@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('dshDesktop', {
   getPluginsDir: () => ipcRenderer.invoke('dsh:get-plugins-dir'),
   openPlugins: () => ipcRenderer.invoke('dsh:open-plugins'),
   onAiLiveEvents: (cb) => {
+    if (typeof cb !== 'function') return () => {}
     const listener = (_evt, events) => cb(events)
     ipcRenderer.on('dsh:ai-live-events', listener)
     return () => ipcRenderer.removeListener('dsh:ai-live-events', listener)

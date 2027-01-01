@@ -112,6 +112,10 @@ export class CollabManager {
   private lastPresenceSent = 0
   private intentionalClose = false
   private initHandled = false
+  private sessionGen = 0
+  private bufferingInitialDiffs = false
+  private pendingInboundDiffs: LooseDiff[] = []
+  private disposeInbound: (() => void) | null = null
 
   constructor() {
     try {
@@ -140,7 +144,7 @@ export class CollabManager {
     for (const f of Array.from(this.presenceListeners)) { try { f() } catch {} }
   }
 
-  getEditor(): Editor | null { return this.editor || this.bridge?.getEditor() || null }
+  getEditor(): Editor | null { return (this.isActive() ? this.editor : null) || this.bridge?.getEditor() || null }
   reportError(msg: string): void { this.setError(msg) }
 
   setBridge(b: CollabBridge): void { this.bridge = b }
@@ -212,6 +216,8 @@ export class CollabManager {
 
   private closePeerConnection(): void {
     this.intentionalClose = true
+    try { this.disposeInbound?.() } catch {}
+    this.disposeInbound = null
     try { this.dc?.close() } catch {}
     try { this.pc?.close() } catch {}
     this.dc = null
@@ -222,6 +228,7 @@ export class CollabManager {
     this.dc = dc
     dc.binaryType = 'arraybuffer'
     const receive = createInboundReassembler((m) => this.onMessage(m))
+    this.disposeInbound = () => { try { receive.dispose() } catch {} }
     dc.onmessage = (e: MessageEvent) => {
       if (typeof e.data === 'string') receive(e.data)
     }
@@ -231,7 +238,9 @@ export class CollabManager {
       this.statusText = this.role === 'host' ? '通道已建立，正在把当前画面发给对方…' : '通道已建立，正在载入对方画面…'
       this.notify()
       if (this.role === 'host') {
-        sendCollabJson(dc, {
+        let snap: unknown = null
+        try { snap = this.editor?.store.getStoreSnapshot() ?? null } catch {}
+        const ok = sendCollabJson(dc, {
           t: 'init',
           sessionId: this.sessionId,
           hostName: this.localName,
@@ -239,8 +248,12 @@ export class CollabManager {
           peerId: this.peerId,
           boardName: this.bridge?.getBoardName() || '白板',
           pageId: this.editor?.getCurrentPageId() ?? null,
-          snapshot: this.editor?.store.getStoreSnapshot() ?? null,
+          snapshot: snap,
         })
+        if (!ok || this.dc !== dc) {
+          this.handleSessionEnded('初始画面过大或发送失败，未建立同步（未改动任何白板）')
+          return
+        }
         this.status = 'syncing'
         this.statusText = '已把初始画面发给对方，等待对方载入完成…'
         this.attachEditorListeners()
@@ -288,46 +301,60 @@ export class CollabManager {
     try { this.bridge?.backupBoard(this.boundBoardId) } catch {}
     this.notify()
 
+    const gen = this.sessionGen
     try {
       const pc = this.makePeerConnection()
       const dc = pc.createDataChannel('dsh-whiteboard', { ordered: true })
       this.wireChannel(dc)
       const offer = await pc.createOffer()
+      if (this.sessionGen !== gen || this.pc !== pc) return
       await pc.setLocalDescription(offer)
       await waitForIceComplete(pc, 5500)
-      if (this.pc !== pc) return
+      if (this.sessionGen !== gen || this.pc !== pc) return
       const sdp = pc.localDescription?.sdp || offer.sdp || ""
-      this.inviteCode = await encodeSignal({ type: 'offer', sdp })
-      if (this.pc !== pc) return
+      const code = await encodeSignal({ type: 'offer', sdp })
+      if (this.sessionGen !== gen || this.pc !== pc) return
+      this.inviteCode = code
       this.status = 'waiting-answer'
       this.statusText = '邀请码已就绪：复制发给对方，再把对方回传的「应答码」粘贴到下方'
       this.notify()
       this.armConnectTimeout()
     } catch (e) {
-      this.setError('生成邀请码失败：' + String(e instanceof Error ? e.message : e))
+      if (this.sessionGen === gen) this.setError('生成邀请码失败：' + String(e instanceof Error ? e.message : e))
     }
   }
 
   /* ================= 房主：粘贴应答码并连接 ================= */
   async acceptAnswer(answerText: string): Promise<void> {
     if (this.role !== 'host' || !this.pc) { this.setError('请先在房主侧创建邀请码'); return }
+    if (this.status !== 'waiting-answer') return // 重复点击/已在连接中直接忽略，不污染状态
+    const pc = this.pc
+    const gen = this.sessionGen
     try {
       const answer = await decodeSignal(answerText, 'answer')
-      await this.pc.setRemoteDescription(answer)
+      if (this.sessionGen !== gen || this.pc !== pc || this.status !== 'waiting-answer') return
+      await pc.setRemoteDescription(answer)
+      if (this.sessionGen !== gen || this.pc !== pc) return
       this.status = 'connecting'
       this.statusText = '应答码已接收，正在建立点对点连接（通常几秒内）…'
       this.errorMsg = ''
       this.notify()
     } catch (e) {
-      this.setError('应答码无效或连接设置失败：' + String(e instanceof Error ? e.message : e))
-      throw e
+      if (this.sessionGen === gen && this.pc === pc) {
+        this.setError('应答码无效或连接设置失败：' + String(e instanceof Error ? e.message : e))
+        throw e
+      }
     }
   }
 
   /* ================= 加入方：粘贴邀请码生成应答码 ================= */
   async createAnswer(inviteText: string): Promise<void> {
     // 先解码校验邀请码本身，格式错不动现有状态
-    const offer = await decodeSignal(inviteText, 'offer')
+    let offer: Awaited<ReturnType<typeof decodeSignal>>
+    try { offer = await decodeSignal(inviteText, 'offer') } catch (e) {
+      this.setError('邀请码无效：' + String(e instanceof Error ? e.message : e))
+      return
+    }
     if (!this.bridge?.getEditor()) { this.setError('画布尚未就绪，请稍后再试'); return }
     if (this.editor || this.isActive()) this.leave()
     this.teardownInternal()
@@ -341,25 +368,29 @@ export class CollabManager {
     this.peerColor = hashColor('host:' + offer.sdp.slice(0, 40))
     this.notify()
 
+    const gen = this.sessionGen
     try {
       const pc = this.makePeerConnection()
       pc.ondatachannel = (ev: RTCDataChannelEvent) => {
-        if (ev.channel && ev.channel.label === 'dsh-whiteboard') this.wireChannel(ev.channel)
+        if (this.sessionGen === gen && this.pc === pc && ev.channel && ev.channel.label === 'dsh-whiteboard') this.wireChannel(ev.channel)
       }
       await pc.setRemoteDescription(offer)
+      if (this.sessionGen !== gen || this.pc !== pc) return
       const answer = await pc.createAnswer()
+      if (this.sessionGen !== gen || this.pc !== pc) return
       await pc.setLocalDescription(answer)
       await waitForIceComplete(pc, 5500)
-      if (this.pc !== pc) return
+      if (this.sessionGen !== gen || this.pc !== pc) return
       const sdp = pc.localDescription?.sdp || answer.sdp || ""
-      this.answerCode = await encodeSignal({ type: 'answer', sdp })
-      if (this.pc !== pc) return
+      const code = await encodeSignal({ type: 'answer', sdp })
+      if (this.sessionGen !== gen || this.pc !== pc) return
+      this.answerCode = code
       this.status = 'connecting'
       this.statusText = '应答码已就绪：复制发回给房主，对方粘贴后双方会自动连上…'
       this.notify()
       this.armConnectTimeout()
     } catch (e) {
-      this.setError('生成应答码失败：' + String(e instanceof Error ? e.message : e))
+      if (this.sessionGen === gen) this.setError('生成应答码失败：' + String(e instanceof Error ? e.message : e))
     }
   }
 
@@ -375,12 +406,21 @@ export class CollabManager {
     try {
       if (m.t === 'init') {
         if (this.role !== 'guest' || this.initHandled) return
+        if (m.snapshot && typeof m.snapshot === 'object') {
+          const store = (m.snapshot as { store?: Record<string, unknown> }).store
+          if (store && typeof store === 'object' && Object.keys(store).length > 150000) {
+            this.setError('房主初始画面过大（对象数超限），无法安全载入')
+            return
+          }
+        }
         this.initHandled = true
         this.sessionId = String(m.sessionId || this.sessionId)
         this.peerName = String(m.hostName || '房主')
         this.peerColor = String(m.hostColor || '#2f6fed')
         this.status = 'syncing'
         this.statusText = '正在新建本地协同白板并载入房主画面…'
+        this.bufferingInitialDiffs = true
+        this.pendingInboundDiffs = []
         this.notify()
         void this.handleInitSnapshot(m)
       } else if (m.t === 'init-ack') {
@@ -395,16 +435,23 @@ export class CollabManager {
         this.startHeartbeat()
         this.sendPresenceNow()
       } else if (m.t === 'diff') {
-        if (!this.editor || m.sessionId !== this.sessionId) return
+        if (m.sessionId !== this.sessionId) return
         if (this.status !== 'connected' && this.status !== 'syncing') return
         const diff = m.diff as LooseDiff
-        if (!diff || isEmptyDiff(diff)) return
-        const ed = this.editor
-        this.runSuppressed(() => {
-          ed.store.mergeRemoteChanges(() => {
-            ed.store.applyDiff(diff as never)
-          })
-        })
+        if (!diff || typeof diff !== 'object' || isEmptyDiff(diff)) return
+        // 体积/记录数保护：畸形超大 diff 不进入 applyDiff
+        const recCount = Object.keys(diff.added || {}).length + Object.keys(diff.updated || {}).length + Object.keys(diff.removed || {}).length
+        if (recCount > 20000) { console.warn('[collab] diff records too many, dropped'); return }
+        if (this.bufferingInitialDiffs || !this.editor) {
+          // 快照载入窗口内暂存房主实时 diff（不再静默丢弃），载入完成后按序回放
+          if (this.pendingInboundDiffs.length >= 800) {
+            this.handleSessionEnded('初始同步数据积压过多，为保护数据安全已结束本次连接，请重新生成邀请码再试')
+            return
+          }
+          this.pendingInboundDiffs.push(diff)
+          return
+        }
+        this.applyInboundDiff(this.editor, diff)
       } else if (m.t === 'presence') {
         const x = Number(m.x), y = Number(m.y)
         if (!Number.isFinite(x) || !Number.isFinite(y)) return
@@ -427,19 +474,41 @@ export class CollabManager {
     }
   }
 
+  private applyInboundDiff(ed: Editor, diff: LooseDiff): void {
+    try {
+      this.runSuppressed(() => {
+        ed.store.mergeRemoteChanges(() => {
+          ed.store.applyDiff(diff as never)
+        })
+      })
+    } catch (err) {
+      console.warn('[collab] applyDiff failed, diff skipped', err)
+    }
+  }
+
   private async handleInitSnapshot(m: CollabInboundMessage): Promise<void> {
     if (!this.bridge) return
     const bridge = this.bridge
+    const pc = this.pc
+    const gen = this.sessionGen
     try {
       if (!m.snapshot || typeof m.snapshot !== 'object') throw new Error('房主发来的初始快照为空')
-      // 先给加入方当前所在白板写一个备份兜底（虽然不动它，多重保险）
       try { bridge.backupBoard(bridge.getCurrentBoardId()) } catch {}
       const title = `协同 · ${String(m.boardName || '房主白板').slice(0, 30)}`
       const { editor, boardId } = await bridge.createBoardWithSnapshot(title, m.snapshot, (m.pageId as string | null) ?? null)
-      // 确保加入方白板的页面切换未把绑定弄错
+      // 会话代次守卫：载入期间用户点取消/重开/断线时绝不复活旧 editor、不启动残留心跳
+      if (this.sessionGen !== gen || this.pc !== pc || !this.isActive()) {
+        this.pendingInboundDiffs = []
+        this.bufferingInitialDiffs = false
+        return
+      }
       this.editor = editor
       this.boundBoardId = boardId
       this.attachEditorListeners()
+      // 回放快照载入窗口内暂存的房主增量，保证开局到可写之间不丢笔迹
+      this.bufferingInitialDiffs = false
+      const queued = this.pendingInboundDiffs.splice(0)
+      for (const d of queued) this.applyInboundDiff(editor, d)
       if (this.status === 'syncing') {
         this.status = 'connected'
         this.statusText = `已连接 · 与「${this.peerName}」实时共画中`
@@ -451,6 +520,9 @@ export class CollabManager {
         this.sendPresenceNow()
       }
     } catch (e) {
+      this.bufferingInitialDiffs = false
+      this.pendingInboundDiffs = []
+      if (this.sessionGen !== gen || this.pc !== pc) return
       this.initHandled = false
       this.setError('载入房主画面失败：' + String(e instanceof Error ? e.message : e))
     }
@@ -548,8 +620,15 @@ export class CollabManager {
     this.clearTimers()
     this.closePeerConnection()
     this.notifyPresence()
-    try { if (this.boundBoardId) this.bridge?.backupBoard(this.boundBoardId) } catch {}
-    this.persistEditorLocally(this.editor)
+    const edBefore = this.editor
+    const boundBefore = this.boundBoardId
+    this.persistEditorLocally(edBefore)
+    try { if (boundBefore) this.bridge?.backupBoard(boundBefore) } catch {}
+    // 清空失效 editor 引用（保留 status='ended' 供面板展示与另存副本，另存时走 bridge.getEditor() 当前画布）
+    this.editor = null
+    this.boundBoardId = null
+    this.pendingInboundDiffs = []
+    this.bufferingInitialDiffs = false
     this.notify()
   }
 
@@ -557,6 +636,7 @@ export class CollabManager {
   leave(message = '协同已结束，当前画面已保存到本地'): void {
     const wasActive = this.isActive() || this.status === 'ended'
     const edBefore = this.editor
+    const boundBefore = this.boundBoardId
     // 先 flush 未发完的本地 diff 给对方，发 bye 再关闭
     this.flushDiffNow()
     this.sendCollabJsonIfOpen({ t: 'bye' })
@@ -565,7 +645,7 @@ export class CollabManager {
     this.statusText = wasActive ? message : '未连接'
     this.cursor.visible = false
     this.notifyPresence()
-    try { if (this.boundBoardId) this.bridge?.backupBoard(this.boundBoardId) } catch {}
+    try { if (boundBefore) this.bridge?.backupBoard(boundBefore) } catch {}
     this.persistEditorLocally(edBefore)
     this.notify()
   }
@@ -585,6 +665,7 @@ export class CollabManager {
   }
 
   private teardownInternal(): void {
+    this.sessionGen++
     this.clearTimers()
     this.detachEditorListeners()
     this.closePeerConnection()
@@ -592,6 +673,8 @@ export class CollabManager {
     this.boundBoardId = null
     this.initHandled = false
     this.pendingDiff = null
+    this.pendingInboundDiffs = []
+    this.bufferingInitialDiffs = false
   }
 
   private clearTimers(): void {
@@ -625,7 +708,7 @@ export class CollabManager {
    */
   async saveAsLocalCopy(): Promise<string> {
     const bridge = this.bridge
-    const srcEd = this.editor || bridge?.getEditor()
+    const srcEd = (this.isActive() ? this.editor : null) || bridge?.getEditor() || this.editor
     if (!bridge || !srcEd) throw new Error('画布尚未就绪')
     const snapshot = srcEd.store.getStoreSnapshot()
     const pageId = srcEd.getCurrentPageId()

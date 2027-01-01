@@ -314,6 +314,7 @@ try {
   await waitFor(A, 'A 收到 bye 进入 ended', `window.__dshCollab.status === 'ended'`, 10000)
   expect('一方主动结束后另一方也自动结束并保留画面', true, true)
   expect('结束后对端光标隐藏', await A.ev(`window.__dshCollab.cursor.visible`), false)
+  expect('结束后管理器释放旧协同 editor 引用（boundBoardId 清空且 getEditor 回退当前板）', await A.ev(`window.__dshCollab.boundBoardId === null && window.__dshCollab.getEditor() === window.__editor`), true)
 
   // B 切换离开协同板再切回（强制从 IndexedDB 重新加载），验证远端合入的内容已持久化到本地 IndexedDB
   const bMirrorId = bCurBoard

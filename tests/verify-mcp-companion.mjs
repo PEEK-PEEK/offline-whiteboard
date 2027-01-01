@@ -171,6 +171,36 @@ try {
     const overlapNext = await callTool({ action: 'companion_next', timeout_ms: 2500 }, 10000)
     expect('AI 打字播放期间 companion_next 可同时等待用户输入不冲突', overlapNext.ok === true && typeof overlapNext.timeout === 'boolean', true)
 
+    // 5b) 审查回归 C：客户端中途断开 companion_next（如 MCP 超时掐断）→ 孤儿轮询不得消费后续用户消息，新连接必须能收到
+    const infoBridge = JSON.parse(fs.readFileSync(path.join(agentDir, 'ai-companion-bridge.json'), 'utf8'))
+    const ac = new AbortController()
+    const orphanFetch = fetch(`http://127.0.0.1:${infoBridge.port}/next-turn?t=${encodeURIComponent(infoBridge.token)}&timeoutMs=30000&quietMs=800`, { signal: ac.signal }).catch(() => null)
+    await sleep(700)
+    ac.abort() // 模拟 DSH MCP 客户端超时中止请求
+    await sleep(600) // 等守护进程感知 res close 并退出循环
+
+    await ev(`window.__editor.setCurrentTool('draw'); 1`)
+    const strokePts = [[260, 560], [320, 610], [390, 555], [460, 605], [530, 560]]
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: strokePts[0][0], y: strokePts[0][1], button: 'left', clickCount: 1, buttons: 1 })
+    for (let k = 1; k < strokePts.length; k++) {
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: strokePts[k][0], y: strokePts[k][1], button: 'left', buttons: 1 })
+      await sleep(35)
+    }
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: strokePts[strokePts.length - 1][0], y: strokePts[strokePts.length - 1][1], button: 'left', clickCount: 1, buttons: 0 })
+    await orphanFetch
+
+    // 5c) 单飞约束：一个 next 还在长轮询时并发第二个应快速返回 another-next-in-flight，不抢同一批消息
+    const firstNext = callTool({ action: 'companion_next', timeout_ms: 15000 }, 30000)
+    await sleep(500)
+    const secondNext = await callTool({ action: 'companion_next', timeout_ms: 15000 }, 10000)
+    expect('并发第二个 companion_next 返回明确的 another-next-in-flight 而不抢占队列',
+      secondNext.ok === false && secondNext.error === 'another-next-in-flight', true)
+
+    // 第一个挂着的 next 应当收到刚才断开期间写的那批（若被旧死请求吃了，这里就会 timeout:true）
+    const afterAbortTurn = await firstNext
+    console.log('断连后首轮回放结果:', JSON.stringify({ timeout: afterAbortTurn.timeout, text: afterAbortTurn.text, turnSeq: afterAbortTurn.turnSeq }))
+    expect('客户端断开后用户写的消息不丢失（下一个活跃 next 能拿到）', afterAbortTurn.ok === true && afterAbortTurn.timeout === false, true)
+
     // 6) companion_stop 清理
     const stopR = await callTool({ action: 'companion_stop' })
     expect('companion_stop 返回成功', stopR.ok === true, true)

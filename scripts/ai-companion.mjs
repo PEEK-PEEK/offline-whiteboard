@@ -53,11 +53,18 @@ try {
     if (existing) {
       try {
         const h = await callBridge('GET', '/health', undefined, 2000)
-        if (h?.ok) {
-          const reg = await callBridge('POST', '/register', {})
-          console.log(JSON.stringify({ ok: true, reused: true, port: existing.port, register: reg }))
-          process.exit(0)
+        // 复用前必须核对桥的实时端点文件与当前实例一致（防多实例跨板误连）
+        const sameTarget = h?.appEndpointFile && path.resolve(String(h.appEndpointFile)) === path.resolve(appEpFile)
+        if (h?.ok && sameTarget) {
+          const reg = await callBridge('POST', '/register', {}, 5000)
+          if (reg?.ok) {
+            console.log(JSON.stringify({ ok: true, reused: true, port: existing.port, register: reg }))
+            process.exit(0)
+          }
         }
+        // 属于别的实例或已失效：先温和通知旧桥停止，再清理本地信息文件
+        try { await callBridge('POST', '/stop', {}, 1500) } catch {}
+        await sleep(300)
       } catch {}
       try { fs.unlinkSync(infoFile) } catch {}
     }
@@ -82,7 +89,9 @@ try {
         } catch {}
       }
     }
-    console.log(JSON.stringify({ ok: false, error: '桥接守护进程启动超时' }))
+    try { await callBridge('POST', '/stop', {}, 1500) } catch {}
+    try { fs.unlinkSync(infoFile) } catch {}
+    console.log(JSON.stringify({ ok: false, error: '桥接守护进程启动或光标注册超时' }))
     process.exit(1)
   }
 
