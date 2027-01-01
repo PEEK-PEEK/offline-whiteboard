@@ -381,7 +381,12 @@ export function mountAiLivePainter(editor: Editor): () => void {
     if (replyPlaying) interruptReply('user-pointerdown')
   }
 
+  const isAgentSwitchOn = () => {
+    try { return localStorage.getItem('dsh-agent-enabled-v1') === '1' } catch { return true }
+  }
   const startCompanion = (url: string, token: string) => {
+    // 「AI 协作」总开关关闭时绝不启动/重亮光标（即使残留桥的心跳发来 active:true 也拒绝）
+    if (!isAgentSwitchOn()) { if (companionActive || cursor.active) stopCompanion(); return }
     if (companionActive && bridgeUrl === url && token === bridgeToken) {
       // 幂等心跳重连：已挂接且正常时不重置光标位置、不重新发 baseline（避免新画的笔迹被当成存量吞掉）
       cursor.active = true
@@ -454,6 +459,10 @@ export function mountAiLivePainter(editor: Editor): () => void {
     companionActive = false
     cursor.active = false
     cursor.mode = 'idle'
+    cursor.focusBox = null
+    // 立即同步隐藏光标 DOM（不等下一帧 rAF）
+    try { aiEl.style.display = 'none' } catch {}
+    lastDomDisplay = 'none'
     unsubTelStore?.(); unsubTelStore = null
     if (telTimer) { clearTimeout(telTimer); telTimer = null }
     if (userThinkTimer) { clearTimeout(userThinkTimer); userThinkTimer = null }
@@ -774,9 +783,23 @@ export function mountAiLivePainter(editor: Editor): () => void {
     }
   })
 
+  const onAgentSwitchChanged = (ev: Event) => {
+    const enabled = (ev as CustomEvent<{ enabled?: boolean }>)?.detail?.enabled
+    if (enabled === false || !isAgentSwitchOn()) stopCompanion()
+  }
+  window.addEventListener('dsh-ai-collab-changed', onAgentSwitchChanged)
+  // 双保险：每秒核对一次本地「AI 协作」总开关状态（关开关即停光标，防任何迟到心跳重开）
+  const switchGuardTimer = setInterval(() => {
+    if (!isAgentSwitchOn() && (companionActive || cursor.active)) stopCompanion()
+  }, 1000)
+  // 若启动时开关本来就是关的，但之前收到过残留配置，确保不亮
+  if (!isAgentSwitchOn() && (companionActive || cursor.active)) stopCompanion()
+
   return () => {
     disposed = true
-    if (companionActive) stopCompanion()
+    window.removeEventListener('dsh-ai-collab-changed', onAgentSwitchChanged)
+    clearInterval(switchGuardTimer)
+    stopCompanion()
     interruptReply('dispose')
     if (cursorRaf) cancelAnimationFrame(cursorRaf)
     aiEl.remove()

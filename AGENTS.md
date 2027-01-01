@@ -55,6 +55,10 @@
 
 - **AI 实时白板伙伴（对话式）**：由 `scripts/ai-companion.mjs`（CLI 客户端）/ `scripts/ai-companion-daemon.mjs`（本机回环守护进程）/ `scripts/win-ocr-worker.ps1`（常驻 PowerShell 5.1 `zh-Hans-CN` OCR）协作实现。大脑由 DSH 中的主 Agent（我）担任，经 `ai-companion.mjs next` 长轮询（用户停笔 `quietMs` 默认 850ms 后渲染层回传该批笔迹的高清白底 PNG → 常驻 OCR ~100ms 识别，回路总延迟约 1.1~1.5s）拿到用户输入；用户画图/OCR 为空时大脑用视觉模型读取返回的 `imagePath`。回答经 `reply` 下发 `reply_play` 由渲染层逐字更新单个 `text` 形状（`meta.dshAgent.source='ai-live', kind='reply-text'`）并用 P2P 同款光标样式（紫色 `#7c3aed` 箭头 + 名牌）实时跟笔；用户书写时渲染层本地 650ms 自动进入 `think` 扫视态；用户 `pointerdown` 立即打断剩余回答。关闭 AI 协作或 stop 必须隐藏 AI 光标并清理守护进程与临时截图。
 
+## 滚轮缩放与 AI 开关铁律（用户反馈修复）
+- `src/main.tsx` `setupWheelZoom` 的 `resetAnim()` **必须同时重置 `lastApplied = null`**：外部相机变化（平移/快捷键/zoomToFit）打断缩放动画时会调用 `resetAnim()`，若 `lastApplied` 残留旧相机值，后续每次滚轮缩放第一帧都会被 `cam !== lastApplied` 检测误判而取消，形成永久滚轮缩放死锁（由 `tests/verify-ai-companion.mjs` 回归覆盖）。
+- 「AI 协作」总开关（`localStorage['dsh-agent-enabled-v1']`）关闭时，`aiLivePainter` 必须**立即隐藏 AI 光标并停止遥测/思考定时器**，且 `startCompanion` 必须检查该开关为 `'1'` 才启动，防止残留桥守护进程每 2.5s 心跳 `companion_config {active:true}` 把光标重新点亮。`main.tsx` `toggleAgent` 通过 `window` 自定义事件 `dsh-ai-collab-changed` 广播即时通知。
+
 ## 测试安全铁律（务必严格遵守）
 - 所有正式测试位于 `tests/`（入口 `pnpm test` / `node tests/run-all.mjs`）。**绝不修改根目录之外用户正在用的白板内容**：
   - 只在 `withTempBoard` 新建的临时白板上创建/擦除形状；删除形状一律带 `ignoreShapeLock: true`；

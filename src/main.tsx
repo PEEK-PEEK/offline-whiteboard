@@ -199,6 +199,9 @@ function setupWheelZoom(editor: Editor): () => void {
     anchor = null
     anchorPage = null
     lastAnchor = null
+    // 关键：必须同时清 lastApplied！否则外部相机变化打断缩放后，旧的 lastApplied 永久残留，
+    // 导致后续每次滚轮缩放第一帧都被误判为“外部打断”而立刻取消（滚轮缩放死锁失灵）。
+    lastApplied = null
   }
 
   const tick = () => {
@@ -1406,6 +1409,8 @@ function App() {
     setAgentEnabled(next)
     try { localStorage.setItem(AGENT_ENABLED_KEY, next ? '1' : '0') } catch {}
     if (!next) setAgentStatus('')
+    // 立即广播给 aiLivePainter 等渲染层组件（关开关即隐藏 AI 光标并停止遥测/定时器）
+    try { window.dispatchEvent(new CustomEvent('dsh-ai-collab-changed', { detail: { enabled: next } })) } catch {}
   }
   // 橡皮速度感应开关(默认开): 快速划过时按速度放大擦除半径, 放慢自动收窄; 圆环光标同步显示实际半径
   const toggleEraserSpeed = () => {

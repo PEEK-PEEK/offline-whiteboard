@@ -223,6 +223,46 @@ try {
     console.log('实时打断测试：打断瞬间长度=', lenAtInterrupt, '再等 700ms 后长度=', lenAfterWait, '完整长度应为=', longReply.length)
     expect('用户一落笔 AI 立刻停止继续打字（不再继续增长）', lenAfterWait === lenAtInterrupt && lenAtInterrupt < longReply.length, true)
 
+    // 回归 A：滚轮平滑缩放动画途中被外部相机平移打断后，后续滚轮缩放绝不能锁死
+    await ev(`(() => { const ed = window.__editor; ed.stopCameraAnimation(); ed.setCamera({ x: 0, y: 0, z: 1 }, { immediate: true, force: true }); return 1 })()`)
+    await sleep(200)
+    // 先来一次完整滚轮缩放确保状态干净
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 640, y: 400 })
+    await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 640, y: 400, deltaX: 0, deltaY: -120 })
+    await sleep(1300)
+    // 再来一次滚轮，动画途中（50ms）做中键平移打断
+    await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 640, y: 400, deltaX: 0, deltaY: -120 })
+    await sleep(50)
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 400, button: 'middle', buttons: 4 })
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 690, y: 425, button: 'middle', buttons: 4 })
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 690, y: 425, button: 'middle', buttons: 0 })
+    await sleep(300)
+    const zBeforeRetry = await ev(`window.__editor.getCamera().z`)
+    for (let i = 0; i < 6; i++) {
+      await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 640, y: 400, deltaX: 0, deltaY: -120 })
+      await sleep(50)
+    }
+    await sleep(1000)
+    const zAfterRetry = await ev(`window.__editor.getCamera().z`)
+    console.log('缩放打断恢复测试：再滚轮前 z=', zBeforeRetry, '再滚轮后 z=', zAfterRetry, '比值=', (zAfterRetry / zBeforeRetry).toFixed(3))
+    expect('滚轮缩放动画被平移打断后再次滚轮缩放不锁死（正常放大 >1.3 倍）', zAfterRetry / zBeforeRetry > 1.3, true)
+    // 恢复相机到 1.0 避免影响后续元素位置断言
+    await ev(`(() => { const ed = window.__editor; ed.stopCameraAnimation(); ed.setCamera({ x: 0, y: 0, z: 1 }, { immediate: true, force: true }); return 1 })()`)
+    await sleep(150)
+
+    // 回归 B：桥守护进程仍在心跳推送 active:true 的情况下，用户关闭「AI 协作」开关 → 光标立即消失且跨心跳周期不复活
+    await setAiEnabled(false)
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+    await sleep(300)
+    const hiddenRightAfterOff = await ev(`(() => { const el = document.querySelector('[data-testid="dsh-ai-peer-cursor"]'); return !el || el.style.display === 'none' })()`)
+    expect('关闭「AI 协作」开关后 AI 光标立即隐藏（即使桥仍在运行）', hiddenRightAfterOff, true)
+    await sleep(3000) // 跨过至少一个 2.5s 桥心跳周期
+    const stillHiddenAfterHeartbeat = await ev(`(() => { const el = document.querySelector('[data-testid="dsh-ai-peer-cursor"]'); return !el || el.style.display === 'none' })()`)
+    expect('关闭「AI 协作」后跨过桥心跳周期光标也不会被心跳重新点亮', stillHiddenAfterHeartbeat, true)
+    await setAiEnabled(true)
+    await sleep(2500) // 等桥重新注册、光标恢复
+
     // 停止伙伴会话
     const stopped = await runCli(['stop'])
     bridgeStarted = false
