@@ -357,6 +357,14 @@ class InkEngine {
   private rebuildPending = false
   // 缩放预算构建期间使用的「带擦除遮罩的笔迹 id」集合（null 表示需要逐笔询问 eraseMasksForDrawShape，例如旧式无目标擦痕）
   private currentMaskedIds: Set<string> | null = null
+  // 预算构建仍有未完成瓦片时保持预算模式（即使相机早已停下），避免剩余瓦片突然同步建满产生尖峰
+  private pendingBuildActive = false
+  // 视口（页面坐标）上次绘制值：用于识别平移等相机变化，平移期也启用瓦片预算
+  private lastViewMinX = NaN
+  private lastViewMinY = NaN
+  private lastViewMaxX = NaN
+  private lastViewMaxY = NaN
+  private lastCameraChangeAt = 0
 
   constructor(editor: Editor) {
     this.editor = editor
@@ -378,6 +386,7 @@ class InkEngine {
     this.bandDrawn.clear()
     this.retiredBucket = 0
     this.rebuildPending = false
+    this.pendingBuildActive = false
     stats.tileHits = 0; stats.tileBuilds = 0
   }
 
@@ -389,6 +398,7 @@ class InkEngine {
     this.bandDrawn.clear()
     this.retiredBucket = 0
     this.rebuildPending = false
+    this.pendingBuildActive = false
   }
 
   private getBounds(id: string): Bounds | null {
@@ -1290,7 +1300,8 @@ class InkEngine {
       const idleFor = nowMs - this.lastZoomChangeAt
       const hasAnyTiles = this.tiles.size > 0
       const ratio = wantBucket / this.bucket
-      const extreme = ratio >= 2.01 || ratio <= 0.499
+      // 跨档即尽快换档（约 1.45× 阈值 / 停稳 70ms），缩短旧档栅格被拉伸的模糊时间；重建本身仍在后台分帧完成，不阻塞缩放动画
+      const extreme = ratio >= 1.45 || ratio <= 0.689
       if (this.rebuildPending) {
         // 重建进行中目标档位又变化：更新目标，保留旧档显示瓦片与目标档已建瓦片，其余丢弃
         for (const [k, t] of this.tiles) {
@@ -1305,9 +1316,10 @@ class InkEngine {
         this.bucket = wantBucket
         this.tilePage = TILE_PX / wantBucket
         this.bandDrawn.clear()
-      } else if (idleFor >= 140 || extreme) {
+      } else if (idleFor >= 70 || extreme) {
         // 开始换档重建：旧档瓦片保留且旧画布维持原样显示（浏览器随相机缩放，帧内几乎零重绘）；
-        // 新档瓦片分帧后台构建（预算 ~3ms/帧），构建期间不碰画布，全部可见瓦片就绪后一帧切换到新瓦片。
+        // 新档瓦片分帧后台构建（预算 ~5ms/帧、视口内瓦片优先），视口内瓦片全部就绪即一帧切换到清晰的新档画面，
+        // 视口外边缘瓦片由随后各帧预算补齐（不阻塞清晰化）。
         const oldBucket = this.bucket
         for (const [k, t] of this.tiles) {
           if (t.bucket !== oldBucket) { this.tileBytes -= t.bytes; this.tiles.delete(k) }
@@ -1322,7 +1334,7 @@ class InkEngine {
         this.bucketCheckTimer = setTimeout(() => {
           this.bucketCheckTimer = null
           this.schedule()
-        }, Math.max(30, 170 - idleFor))
+        }, Math.max(25, 90 - idleFor))
       }
     }
     const bucket = this.bucket
@@ -1344,11 +1356,22 @@ class InkEngine {
     const tyGrid1 = tyGrid0 + tyCountGrid - 1
     const padPage = tilePage
     const visB = { minX: vpB.minX - padPage, minY: vpB.minY - padPage, maxX: vpB.maxX + padPage, maxY: vpB.maxY + padPage }
+    // 相机（含平移）变化跟踪：平移期间新进入视口的瓦片同样走每帧预算 + 视口内矢量兜底，避免同步建多张瓦片造成 low 帧
+    if (vpB.minX !== this.lastViewMinX || vpB.minY !== this.lastViewMinY || vpB.maxX !== this.lastViewMaxX || vpB.maxY !== this.lastViewMaxY) {
+      this.lastViewMinX = vpB.minX
+      this.lastViewMinY = vpB.minY
+      this.lastViewMaxX = vpB.maxX
+      this.lastViewMaxY = vpB.maxY
+      this.lastCameraChangeAt = nowMs
+    }
+    const cameraRecently = nowMs - this.lastCameraChangeAt < 350
 
     // 换档重建期：只按预算构建新档瓦片，不改动画布；旧画布继续显示旧档栅格（随相机 CSS 缩放）。
+    // 先建与当前视口相交的瓦片，视口内全部就绪立刻切换（清晰化不等视口外 pad 区域）；视口外瓦片随后分帧补齐。
     if (this.rebuildPending) {
-      const budget = { deadline: performance.now() + 3.0, built: 0, deferred: false }
-      let pendingAny = false
+      const budget = { deadline: performance.now() + 5.0, built: 0, deferred: false }
+      let viewportPending = false
+      const padCells: Array<{ bg: BandGroup; grid: BandGrid; tx: number; ty: number; vectorOnly: Set<string> }> = []
       for (const bg of bands) {
         const vectorOnly = new Set<string>()
         for (const s of bg.shapes) if (this.isVectorOnlyShape(s, vectorOnly)) vectorOnly.add(s.id)
@@ -1357,14 +1380,21 @@ class InkEngine {
         if (!range) continue
         for (let iy = 0; iy < range.bTyCount; iy++) {
           for (let ix = 0; ix < range.bTxCount; ix++) {
+            const tx = range.bx0 + ix, ty = range.by0 + iy
+            const cx0 = tx * tilePage, cy0 = ty * tilePage
+            const cx1 = cx0 + tilePage, cy1 = cy0 + tilePage
+            const inViewport = cx0 < vpB.maxX && cx1 > vpB.minX && cy0 < vpB.maxY && cy1 > vpB.minY
+            if (!inViewport) { padCells.push({ bg, grid, tx, ty, vectorOnly }); continue }
+            if (viewportPending) continue // 本帧预算已用完，视口内仍有待建，不再继续尝试
             budget.deferred = false
-            const tile = this.buildTile(bg, grid, range.bx0 + ix, range.by0 + iy, bucket, tilePage, zoom, dark, vectorOnly, budget)
-            if (!tile && budget.deferred) pendingAny = true
+            const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly, budget)
+            if (!tile && budget.deferred) viewportPending = true
           }
         }
       }
-      if (pendingAny) { this.schedule(); return }
-      // 全部可见瓦片就绪：丢弃旧档瓦片（旧画布马上会被新瓦片覆盖），退出重建态并在同一帧走正常绘制
+      if (viewportPending) { this.schedule(); return }
+      // 视口内瓦片全部就绪：丢弃旧档瓦片（旧画布马上会被新瓦片覆盖），退出重建态并在同一帧走正常绘制。
+      // 视口外的 pad 瓦片若尚未建出，由主循环按预算在后续帧补齐（不可见区域不阻塞清晰化）。
       for (const [k, t] of this.tiles) {
         if (t.bucket === this.retiredBucket) { this.tileBytes -= t.bytes; this.tiles.delete(k) }
       }
@@ -1403,7 +1433,9 @@ class InkEngine {
     // 纯平移/编辑/冷启动则同步建满（不产生逐帧矢量兜底开销）。
     const rawTileBudget = (globalThis as Record<string, unknown>).__dshTileBudgetMs
     const tileBudgetMs = typeof rawTileBudget === 'number' ? rawTileBudget : 3.2
-    const buildBudget = (zoomingRecently && this.tiles.size > 0) ? { deadline: performance.now() + tileBudgetMs, built: 0, deferred: false } : undefined
+    const buildBudget = ((zoomingRecently || cameraRecently || this.pendingBuildActive) && this.tiles.size > 0)
+      ? { deadline: performance.now() + tileBudgetMs, built: 0, deferred: false }
+      : undefined
     let anyPending = false
 
     let drawn = 0, culled = 0
@@ -1501,6 +1533,8 @@ class InkEngine {
         bandDrawnCount++
         if (!vectorOnly.has(s.id)) {
           if (!bandPending || !pendingShapeIds.has(s.id)) continue
+          // 视口外（仅位于 pad 预取带内）的待建瓦片无需矢量兜底：不可见，逐帧画它只会浪费主线程
+          if (bd && (bd.maxX < vpB.minX || bd.minX > vpB.maxX || bd.maxY < vpB.minY || bd.minY > vpB.maxY)) continue
         }
         this.drawShapeVectorOnBand(ctx, s, zoom, dark, erasing.has(s.id))
       }
@@ -1531,6 +1565,7 @@ class InkEngine {
       const liveKeys = new Set(bands.map((b) => b.key))
       for (const key of [...this.bandDrawn.keys()]) if (!liveKeys.has(key)) this.bandDrawn.delete(key)
     }
+    this.pendingBuildActive = anyPending
     if (anyPending) this.schedule() // 继续分帧构建剩余瓦片（相机静止时也要推进）
     stats.bands = bands.length
     stats.drawnShapes = drawn

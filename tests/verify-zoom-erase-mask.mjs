@@ -96,6 +96,14 @@ try {
         window.__zmProbe.vecTotal++
         return ov.call(this, ctx, shape, zoom, dark, grey)
       }
+      // 记录 buildTile 每次调用（tx,ty,bucket,是否成功建出）：用于断言预算耗尽时普通新瓦片被延后、带遮罩瓦片仍同步建出
+      window.__zmBuildLog = []
+      const ob = e.buildTile
+      e.buildTile = function (band, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly, budget) {
+        const r = ob.call(this, band, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly, budget)
+        if (window.__zmBuildLog.length < 500) window.__zmBuildLog.push({ tx, ty, bucket, got: !!r, deferred: !!(budget && budget.deferred) })
+        return r
+      }
       window.__dshTileBudgetMs = -1
       return 1
     })()`)
@@ -114,8 +122,13 @@ try {
     const after = JSON.parse(await ev(`JSON.stringify({ z: window.__editor.getZoomLevel(), cam: window.__editor.getCamera(), probe: window.__zmProbe, stats: (() => { const s = window.__inkCanvasStats(); return { tiles: s.tiles, tb: s.tileBuilds, bands: s.bands } })() })`))
     console.log('   强制预算耗尽后的缩放探测:', JSON.stringify({ z: +after.z.toFixed(4), probe: after.probe, tiles: after.stats.tiles }))
     expect('滚轮缩小已发生且仍在 0.5 桶内', `${after.z < 0.44 && after.z > 0.354}`, 'true')
+    const zlog = JSON.parse(await ev(`JSON.stringify(window.__zmBuildLog)`))
+    const maskedCell = zlog.filter(e => e.bucket === 0.5 && e.tx === 0 && e.ty === 1)
+    const padCell = zlog.filter(e => e.bucket === 0.5 && e.tx === 1 && e.ty === 1)
+    console.log('   预算耗尽帧瓦片构建日志:', JSON.stringify({ maskedCell, padCell }))
     expect('含擦除遮罩的目标笔迹从未走无遮罩矢量直绘（不闪回）', `${after.probe.maskedVec}/${after.probe.maskedIds.join(',')}`, '0/')
-    expect('普通待建瓦片确实走了矢量兜底（兜底机制被真实触发）', after.probe.vecTotal > 0, true)
+    expect('预算耗尽时带遮罩的瓦片仍被同步建出（(0,1) 桶0.5 有成功构建）', maskedCell.some(e => e.got), true)
+    expect('预算耗尽时普通新瓦片确实被延后（(1,1) 桶0.5 出现 deferred 的未建出调用）', padCell.some(e => !e.got && e.deferred), true)
 
     // 5) 恢复真实预算后，再来回缩放几次，同样不得让带遮罩目标走无遮罩矢量直绘
     await ev(`delete window.__dshTileBudgetMs; window.__zmProbe.maskedVec = 0; window.__zmProbe.maskedIds = []; 1`)

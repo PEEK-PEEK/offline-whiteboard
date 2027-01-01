@@ -125,12 +125,76 @@ function setupMiddlePan(editor: Editor): () => void {
   let activePointerId: number | null = null
   let lastX = 0
   let lastY = 0
+  // 每帧只提交一次相机：真实鼠标一帧可能派发多个 pointermove，逐事件 setCamera 会触发多次 store 更新/React 重渲染，
+  // 这是平移时偶发 low 帧与僵硬感的来源之一。
+  let pendingDX = 0
+  let pendingDY = 0
+  let applyRaf = 0
+  let inertiaRaf = 0
+  let velX = 0 // px / ms
+  let velY = 0
+  let lastMoveT = 0
+  const INERTIA_GAIN = 0.16 // 松手后的初速度比例（一丢丢惯性，快速拖动也只多滑约二三十像素）
+  const INERTIA_TAU = 80 // ms，速度指数衰减时间常数
+  const INERTIA_MIN_SPEED = 0.025 // px/ms，低于此速度停止惯性
+
+  const applyDelta = (dx: number, dy: number) => {
+    if (!dx && !dy) return
+    const cam = editor.getCamera()
+    editor.setCamera({ x: cam.x + dx / cam.z, y: cam.y + dy / cam.z, z: cam.z }, { immediate: true })
+  }
+  const flushPan = () => {
+    applyRaf = 0
+    const dx = pendingDX, dy = pendingDY
+    pendingDX = 0
+    pendingDY = 0
+    applyDelta(dx, dy)
+  }
+  const schedulePan = () => { if (!applyRaf) applyRaf = requestAnimationFrame(flushPan) }
+  const stopInertia = () => {
+    if (inertiaRaf) { cancelAnimationFrame(inertiaRaf); inertiaRaf = 0 }
+    ;(globalThis as Record<string, unknown>).__dshPanInertia = false
+    velX = 0
+    velY = 0
+  }
+  const startInertia = () => {
+    // 注意：必须先按松手速度算出惯性初速度，再 stopInertia()（它会清零 velX/velY 并取消旧惯性 rAF）
+    const ivx = velX * INERTIA_GAIN
+    const ivy = velY * INERTIA_GAIN
+    stopInertia()
+    let vx = ivx
+    let vy = ivy
+    if (Math.hypot(vx, vy) < INERTIA_MIN_SPEED) return
+    ;(globalThis as Record<string, unknown>).__dshPanInertia = true
+    let prev = performance.now()
+    const step = (now: number) => {
+      inertiaRaf = 0
+      const dt = Math.min(Math.max(now - prev, 1), 32)
+      prev = now
+      const decay = Math.exp(-dt / INERTIA_TAU)
+      vx *= decay
+      vy *= decay
+      if (Math.hypot(vx, vy) < INERTIA_MIN_SPEED) {
+        ;(globalThis as Record<string, unknown>).__dshPanInertia = false
+        return
+      }
+      applyDelta(vx * dt, vy * dt)
+      inertiaRaf = requestAnimationFrame(step)
+    }
+    inertiaRaf = requestAnimationFrame(step)
+  }
 
   const startPan = (e: PointerEvent) => {
+    stopInertia()
     panning = true
     activePointerId = e.pointerId
     lastX = e.clientX
     lastY = e.clientY
+    pendingDX = 0
+    pendingDY = 0
+    velX = 0
+    velY = 0
+    lastMoveT = performance.now()
     try { container.setPointerCapture(e.pointerId) } catch {}
     try { document.body.classList.add('dsh-middle-panning') } catch {}
     try { window.dispatchEvent(new CustomEvent('dsh-middle-pan-state', { detail: true })) } catch {}
@@ -147,8 +211,18 @@ function setupMiddlePan(editor: Editor): () => void {
     const dy = e.clientY - lastY
     lastX = e.clientX
     lastY = e.clientY
-    const cam = editor.getCamera()
-    editor.setCamera({ x: cam.x + dx / cam.z, y: cam.y + dy / cam.z, z: cam.z }, { immediate: true })
+    if (!dx && !dy) return
+    pendingDX += dx
+    pendingDY += dy
+    // 速度估计（px/ms）：对稀疏事件降低权重，避免长时间停顿后的一次大跳被当成高速拖拽
+    const now = performance.now()
+    const dt = Math.max(1, now - lastMoveT)
+    const capDt = Math.min(dt, 48)
+    const k = dt > 100 ? 0.25 : 0.5
+    velX = velX * (1 - k) + (dx / capDt) * k
+    velY = velY * (1 - k) + (dy / capDt) * k
+    lastMoveT = now
+    schedulePan()
   }
   const endPan = (e?: PointerEvent) => {
     if (!panning) return
@@ -164,6 +238,12 @@ function setupMiddlePan(editor: Editor): () => void {
     try { document.body.classList.remove('dsh-middle-panning') } catch {}
     try { window.dispatchEvent(new CustomEvent('dsh-middle-pan-state', { detail: false })) } catch {}
     ;(globalThis as Record<string, unknown>).__dshMiddlePanning = false
+    // 先把本帧未提交的位移落完，再按松手瞬间的速度决定是否进入短暂惯性
+    if (applyRaf) { cancelAnimationFrame(applyRaf); applyRaf = 0 }
+    flushPan()
+    const isRelease = !!e && e.type === 'pointerup' && performance.now() - lastMoveT < 80
+    if (isRelease) startInertia()
+    else stopInertia()
   }
   const onDown = (e: PointerEvent) => {
     if (e.button === 1 && (e.pointerType === 'mouse' || e.pointerType === 'pen')) {
@@ -175,6 +255,8 @@ function setupMiddlePan(editor: Editor): () => void {
   const onMDown = (e: MouseEvent) => { if (e.button === 1) e.preventDefault() }
   const onAux = (e: MouseEvent) => { if (e.button === 1) { e.preventDefault(); e.stopImmediatePropagation() } }
   const onBlur = () => { endPan() }
+  const onWheelCapture = () => { stopInertia() }
+  const onAnyPointerDown = (e: PointerEvent) => { if (e.button !== 1) stopInertia() }
 
   container.addEventListener('pointerdown', onDown, true)
   container.addEventListener('pointermove', movePan, true)
@@ -182,6 +264,9 @@ function setupMiddlePan(editor: Editor): () => void {
   container.addEventListener('pointercancel', endPan, true)
   container.addEventListener('mousedown', onMDown, true)
   container.addEventListener('auxclick', onAux, true)
+  // 注意：滚轮缩放处理器在容器捕获阶段会 stopImmediatePropagation，必须挂在 window 捕获阶段先于它执行，才能可靠取消惯性
+  window.addEventListener('wheel', onWheelCapture, { capture: true, passive: true })
+  window.addEventListener('pointerdown', onAnyPointerDown, true)
   window.addEventListener('blur', onBlur)
 
   return () => {
@@ -191,7 +276,12 @@ function setupMiddlePan(editor: Editor): () => void {
     container.removeEventListener('pointercancel', endPan, true)
     container.removeEventListener('mousedown', onMDown, true)
     container.removeEventListener('auxclick', onAux, true)
+    window.removeEventListener('wheel', onWheelCapture, true)
+    window.removeEventListener('pointerdown', onAnyPointerDown, true)
     window.removeEventListener('blur', onBlur)
+    if (applyRaf) { cancelAnimationFrame(applyRaf); applyRaf = 0 }
+    if (inertiaRaf) { cancelAnimationFrame(inertiaRaf); inertiaRaf = 0 }
+    ;(globalThis as Record<string, unknown>).__dshPanInertia = false
     ;(globalThis as Record<string, unknown>).__dshMiddlePanning = false
   }
 }
