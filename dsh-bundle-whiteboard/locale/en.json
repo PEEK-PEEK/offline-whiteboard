@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Offline Whiteboard Canvas",
-    "description": "Connects the local Offline Whiteboard app through one MCP tool, whiteboard_canvas (structured read, outline mode, write), 4 Chinese workflow prompts with trimmed canvas context (review / organize / outline / continue), and read-only resources (current summary, JSON, PNG, boards index, board/{id}). Enable AI collaboration at the bottom of the app's My Boards panel first (off by default); data stays on this machine, writes affect only the active board, and each AI write is one Ctrl+Z undo step.",
+    "description": "Connects the local Offline Whiteboard app through one MCP tool, whiteboard_canvas (structured read, outline mode, write), 4 Chinese workflow prompts with trimmed canvas context (review / organize / outline / continue), and read-only resources (current summary, JSON, PNG, boards index, board/{id}). Enable AI collaboration at the bottom of the top-left hamburger menu → 白板与备份… panel first (off by default); update/delete only touch AI-created (meta.dshAgent) shapes by default — user shapes need explicit user consent and allowUserShapes:true, locked shapes are never touched; data stays on this machine, writes are bound to the target board id (a board switch returns BOARD_MISMATCH), and each AI write is one Ctrl+Z undo step.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -2,6 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: file:; font-src 'self' data: blob:; connect-src 'self' data: blob: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='2' width='28' height='28' rx='6' fill='%232563eb'/%3E%3Ccircle cx='11' cy='12' r='4' fill='%23fff'/%3E%3Crect x='17' y='17' width='9' height='9' rx='2' fill='%23ffd54a'/%3E%3C/svg%3E" />
     <title>离线白板</title>
@@ -137,7 +138,7 @@
         -webkit-user-select: none;
       }
 
-      /* ---- 极简自定义工具条(仅 FPS) ---- */
+      /* ---- 极简自定义工具条（背景 / 专注模式 / FPS） ---- */
       .dsh-app { position: fixed; inset: 0; }
       .dsh-toolbar {
         position: fixed;

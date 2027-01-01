@@ -1,48 +1,27 @@
+// 自定义小地图：不画 dsh-erase 擦痕形状本身；对每条 draw 只画「扣除适用擦痕后仍然可见的连续墨段」包围盒。
+// 内容范围（含平移边界框）只按可见墨迹计算，避免被擦空区域或擦痕轨迹撑出大块灰区。
 import * as React from 'react'
-import { Box, useContainer, useEditor, useIsDarkMode, type Editor, type TLShape } from 'tldraw'
-// @ts-ignore 直接引用 tldraw 内部模块（与 inkCanvas.ts 一致的方式，绕开 package exports 限制）
+import { Box, useContainer, useEditor, useIsDarkMode, type Editor, type TLShape, type Vec } from 'tldraw'
+// @ts-ignore 直接引用 tldraw 内部模块（MinimapManager 未在包入口导出）
 import { MinimapManager } from '../node_modules/tldraw/dist-esm/lib/ui/components/Minimap/MinimapManager.mjs'
 // @ts-ignore
-import { appendVertices } from '../node_modules/tldraw/dist-esm/lib/ui/components/Minimap/minimap-webgl-setup.mjs'
-// @ts-ignore
 import { rectangle } from '../node_modules/tldraw/dist-esm/lib/ui/components/Minimap/minimap-webgl-shapes.mjs'
-import { applicableEraseShapesForDraw, getShapeInkHalfWidthPage, isEraseShape } from './eraseShape'
+import { applicableEraseShapesForDraw, getShapeInkHalfWidth } from './eraseShape'
+import { objectRev, segSegDist } from './geometry'
 
 type ESeg = { ax: number; ay: number; bx: number; by: number; r: number }
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number }
+type VisibleEntry = { arr: Float32Array | null; bounds: Bounds | null }
 
-/** 纯欧氏：线段 AB 到线段 CD 的最短距离（与 partialEraser 同一套精确几何） */
-function pSegD(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
-  const dx = bx - ax, dy = by - ay
-  const l2 = dx * dx + dy * dy
-  let t = l2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0
-  t = t < 0 ? 0 : t > 1 ? 1 : t
-  return Math.hypot(px - (ax + dx * t), py - (ay + dy * t))
-}
-function cross(x1: number, y1: number, x2: number, y2: number) { return x1 * y2 - y1 * x2 }
-function segD(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number): number {
-  const den = cross(bx - ax, by - ay, dx - cx, dy - cy)
-  if (den !== 0) {
-    const wx = cx - ax, wy = cy - ay
-    const t = cross(wx, wy, dx - cx, dy - cy) / den
-    const s = cross(wx, wy, bx - ax, by - ay) / den
-    if (t >= 0 && t <= 1 && s >= 0 && s <= 1) return 0
-  }
-  return Math.min(pSegD(ax, ay, cx, cy, dx, dy), pSegD(bx, by, cx, cy, dx, dy), pSegD(cx, cy, ax, ay, bx, by), pSegD(dx, dy, ax, ay, bx, by))
-}
-
-/**
- * 计算一条 draw 笔迹在减去所有作用在它上面的擦痕后，「仍然可见的连续线段」的包围盒矩形集合。
- * 每个矩形 12 个浮点数（2 个三角形 6 个顶点），多个矩形拼成一个 Float32Array 交给原小地图渲染。
- */
-function computeDrawVisibleRects(editor: Editor, shape: TLShape): { arr: Float32Array | null; bounds: Bounds | null } {
+/** 计算一条 draw 笔迹在减去作用在它上面的擦痕后仍可见的连续线段矩形集合 */
+function computeDrawVisibleRects(editor: Editor, shape: TLShape): VisibleEntry {
   const props = shape.props as unknown as { segments?: { points?: { x: number; y: number }[] }[] }
   const segs = props.segments || []
   const tf = editor.getShapePageTransform(shape.id)
   if (!tf) return { arr: null, bounds: null }
-  const inkHalf = getShapeInkHalfWidthPage(shape)
+  const pageScale = Math.sqrt(Math.abs(tf.a * tf.d - tf.b * tf.c)) || 1
+  const inkHalf = getShapeInkHalfWidth(shape) * pageScale
 
-  // 把适用的擦痕展开成带有效半径的子线段（半径略收紧，避免小地图把边缘仍可看见的部分提前隐藏）
   const eSegs: ESeg[] = []
   const ap = applicableEraseShapesForDraw(editor, shape)
   for (const a of ap) {
@@ -72,7 +51,7 @@ function computeDrawVisibleRects(editor: Editor, shape: TLShape): { arr: Float32
     for (const e of eSegs) {
       if (Math.max(e.ax, e.bx) + e.r < minX || Math.min(e.ax, e.bx) - e.r > maxX) continue
       if (Math.max(e.ay, e.by) + e.r < minY || Math.min(e.ay, e.by) - e.r > maxY) continue
-      if (segD(p.x, p.y, q.x, q.y, e.ax, e.ay, e.bx, e.by) <= e.r) return true
+      if (segSegDist(p.x, p.y, q.x, q.y, e.ax, e.ay, e.bx, e.by) <= e.r) return true
     }
     return false
   }
@@ -113,24 +92,39 @@ function computeDrawVisibleRects(editor: Editor, shape: TLShape): { arr: Float32
   }
 }
 
-const rectCache = new Map<string, { shapeRef: unknown; sig: string; arr: Float32Array | null; bounds: Bounds | null }>()
+type CacheEntry = { shapeRef: TLShape; sig: string; entry: VisibleEntry }
+// 以 editor 实例为 WeakMap 键：切换白板销毁旧 editor 后缓存自动被 GC，绝不跨板残留
+const rectCaches = new WeakMap<Editor, Map<string, CacheEntry>>()
+const globalSigCache = new WeakMap<Editor, { t: number; sig: string }>()
 
-function getVisibleEntry(editor: Editor, shapeId: string): { arr: Float32Array | null; bounds: Bounds | null } {
-  const shape = editor.getShape(shapeId as never)
+/** 全局擦痕签名每帧最多算一次（小地图一帧内遍历所有形状时摊薄为 O(S)，不会退化成 O(S²)） */
+function globalEraseSig(editor: Editor): string {
+  const now = performance.now()
+  const prev = globalSigCache.get(editor)
+  if (prev && now - prev.t < 12) return prev.sig
+  let sig = ''
+  for (const s of editor.getCurrentPageShapes()) {
+    if (s.type !== 'dsh-erase') continue
+    sig += String(objectRev(s)) + ','
+  }
+  globalSigCache.set(editor, { t: now, sig })
+  return sig
+}
+
+function getVisibleEntry(editor: Editor, shapeId: string): VisibleEntry {
+  const shape = editor.getShape(shapeId as TLShape['id'])
   if (!shape) return { arr: null, bounds: null }
-  if (isEraseShape(shape)) return { arr: null, bounds: null } // 擦痕本身绝不画到小地图
+  if (shape.type === 'dsh-erase') return { arr: null, bounds: null }
 
   if (shape.type === 'draw') {
-    // 签名：包含当前页所有擦痕的 id + 笔画数据长度，任何擦痕新增/撤销/裁剪都会改变签名（同时让 react 订阅到变化）
-    const shapes = editor.getCurrentPageShapes()
-    let sig = ''
-    for (const s of shapes) {
-      if (s.type === 'dsh-erase') sig += `${s.id}:${(s.props as { data?: string })?.data?.length || 0};`
-    }
-    const cached = rectCache.get(shapeId)
-    if (cached && cached.shapeRef === shape && cached.sig === sig) return cached
+    let map = rectCaches.get(editor)
+    if (!map) { map = new Map(); rectCaches.set(editor, map) }
+    const sig = globalEraseSig(editor)
+    const cached = map.get(shapeId)
+    if (cached && cached.shapeRef === shape && cached.sig === sig) return cached.entry
     const entry = computeDrawVisibleRects(editor, shape)
-    rectCache.set(shapeId, { shapeRef: shape, sig, ...entry })
+    if (map.size > 6000) map.clear() // 极端大板安全阀，避免无限增长
+    map.set(shapeId, { shapeRef: shape, sig, entry })
     return entry
   }
   const b = editor.getShapeMaskedPageBounds(shape.id)
@@ -140,13 +134,12 @@ function getVisibleEntry(editor: Editor, shapeId: string): { arr: Float32Array |
   return { arr: tmp, bounds: { minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY } }
 }
 
-/** 内容范围只取「仍然可见的墨迹/形状」的包围盒 + 当前视口（不含擦痕形状和被擦光笔迹的原始包围盒） */
 function computeContentBounds(editor: Editor): Box {
   const vp = editor.getViewportPageBounds()
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-  const ids = editor.getCurrentPageShapeIdsSorted()
-  for (const id of ids) {
-    const { arr, bounds } = getVisibleEntry(editor, id)
+  const shapes = editor.getCurrentPageShapesSorted()
+  for (const s of shapes) {
+    const { arr, bounds } = getVisibleEntry(editor, s.id)
     if (!arr || !bounds) continue
     if (bounds.minX < minX) minX = bounds.minX
     if (bounds.minY < minY) minY = bounds.minY
@@ -154,17 +147,34 @@ function computeContentBounds(editor: Editor): Box {
     if (bounds.maxY > maxY) maxY = bounds.maxY
   }
   if (!(minX <= maxX)) return vp
-  const common = new Box(minX, minY, maxX - minX, maxY - minY)
-  return Box.Expand(common, vp)
+  return Box.Expand(new Box(minX, minY, maxX - minX, maxY - minY), vp)
+}
+
+/** tldraw 内部 MinimapManager 的未公开成员形状（仅做类型声明，运行时沿用原实例属性） */
+type MinimapInternals = {
+  shapeGeometryCache: { get(id: string): Float32Array | null }
+  getContentPageBounds: () => Box
+  render: () => void
+  close: () => void
+  minimapScreenPointToPagePoint: (x: number, y: number, clamp: boolean, isCenter?: boolean) => Vec
+  originPagePoint: Vec
+  originPageCenter: Vec
+  isInViewport: boolean
+  getMinimapPagePoint: (x: number, y: number) => Vec
+  updateColors: () => void
+}
+
+function asInternal(m: DshMinimapManager | null): MinimapInternals {
+  return m as unknown as MinimapInternals
 }
 
 class DshMinimapManager extends MinimapManager {
   constructor(editor: Editor, elem: HTMLCanvasElement, container: HTMLElement) {
     super(editor, elem, container)
-    // 基类 render() 动态读取 this.shapeGeometryCache 与 this.getContentPageBounds()，直接替换实例属性即可接管绘制内容
-    this.shapeGeometryCache = { get: (id: string) => getVisibleEntry(editor, id).arr }
-    this.getContentPageBounds = () => computeContentBounds(editor)
-    this.render()
+    const self = this as unknown as MinimapInternals
+    self.shapeGeometryCache = { get: (id: string) => getVisibleEntry(editor, id).arr }
+    self.getContentPageBounds = () => computeContentBounds(editor)
+    self.render()
   }
 }
 
@@ -180,42 +190,44 @@ export function DshMinimap() {
     try {
       const minimap = new DshMinimapManager(editor, rCanvas.current, container as HTMLElement)
       minimapRef.current = minimap
-      return () => { minimap.close(); minimapRef.current = null }
+      return () => { asInternal(minimap).close(); minimapRef.current = null }
     } catch (e) {
-      editor.annotateError(e, { origin: 'minimap', willCrashApp: false })
+      console.warn('[dshMinimap] init failed', e)
     }
   }, [editor, container])
 
   const onDoubleClick = React.useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!editor.getCurrentPageShapeIds().size || !minimapRef.current) return
-    const pt = minimapRef.current.minimapScreenPointToPagePoint(e.clientX, e.clientY, false, false)
-    const clamped = minimapRef.current.minimapScreenPointToPagePoint(e.clientX, e.clientY, false, true)
-    minimapRef.current.originPagePoint.setTo(clamped)
-    minimapRef.current.originPageCenter.setTo(editor.getViewportPageBounds().center)
+    const mm = asInternal(minimapRef.current)
+    if (!editor.getCurrentPageShapeIds().size || !mm) return
+    const pt = mm.minimapScreenPointToPagePoint(e.clientX, e.clientY, false, false)
+    const clamped = mm.minimapScreenPointToPagePoint(e.clientX, e.clientY, false, true)
+    mm.originPagePoint.setTo(clamped)
+    mm.originPageCenter.setTo(editor.getViewportPageBounds().center)
     editor.centerOnPoint(pt, { animation: { duration: editor.options.animationMediumMs } })
   }, [editor])
 
   const onPointerDown = React.useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!minimapRef.current || !editor.getCurrentPageShapeIds().size) return
+    const mm = asInternal(minimapRef.current)
+    if (!mm || !editor.getCurrentPageShapeIds().size) return
     const elm = e.currentTarget
     elm.setPointerCapture(e.pointerId)
     rPointing.current = true
-    minimapRef.current.isInViewport = false
-    const point = minimapRef.current.minimapScreenPointToPagePoint(e.clientX, e.clientY, false, false)
+    mm.isInViewport = false
+    const point = mm.minimapScreenPointToPagePoint(e.clientX, e.clientY, false, false)
     const vp = editor.getViewportPageBounds()
-    const common = minimapRef.current.getContentPageBounds()
+    const common = mm.getContentPageBounds()
     const allowed = new Box(common.x - vp.width / 2, common.y - vp.height / 2, common.width + vp.width, common.height + vp.height)
     if (allowed.containsPoint(point) && !vp.containsPoint(point)) {
-      minimapRef.current.isInViewport = vp.containsPoint(point)
+      mm.isInViewport = vp.containsPoint(point)
       const delta = vp.center.clone().sub(vp.point)
-      minimapRef.current.originPagePoint.setTo(point.clone().add(delta))
-      minimapRef.current.originPageCenter.setTo(point)
+      mm.originPagePoint.setTo(point.clone().add(delta))
+      mm.originPageCenter.setTo(point)
       editor.centerOnPoint(point, { animation: { duration: editor.options.animationMediumMs } })
     } else {
-      const clampedPoint = minimapRef.current.minimapScreenPointToPagePoint(e.clientX, e.clientY, false, true)
-      minimapRef.current.isInViewport = vp.containsPoint(clampedPoint)
-      minimapRef.current.originPagePoint.setTo(clampedPoint)
-      minimapRef.current.originPageCenter.setTo(clampedPoint)
+      const clampedPoint = mm.minimapScreenPointToPagePoint(e.clientX, e.clientY, false, true)
+      mm.isInViewport = vp.containsPoint(clampedPoint)
+      mm.originPagePoint.setTo(clampedPoint)
+      mm.originPageCenter.setTo(clampedPoint)
     }
     const release = (ev: PointerEvent) => {
       try { elm.releasePointerCapture(ev.pointerId) } catch {}
@@ -226,24 +238,26 @@ export function DshMinimap() {
   }, [editor])
 
   const onPointerMove = React.useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
-    const mm = minimapRef.current
-    if (!mm) return
+    const rawMm = minimapRef.current
+    if (!rawMm) return
     // 正在画布上写字时掠过/按住小地图，不把鼠标位置派发给正在绘制的笔迹（防笔迹突然拐向小地图）
     if (editor.inputs.isPointing) return
+    const mm = asInternal(rawMm)
     const point = mm.getMinimapPagePoint(e.clientX, e.clientY)
     if (rPointing.current) {
       if (mm.isInViewport) {
         const delta = point.clone().sub(mm.originPageCenter)
-        editor.centerOnPoint(mm.originPagePoint.clone().sub(delta))
+        const origin = (mm.originPagePoint as unknown as Vec)
+        editor.centerOnPoint(origin.clone().sub(delta))
         return
       }
       editor.centerOnPoint(point)
       return
     }
-    const screenPoint = editor.pageToScreen(point)
+    const screenPoint = editor.pageToScreen(point as { x: number; y: number })
     editor.dispatch({
       type: 'pointer', target: 'canvas', name: 'pointer_move', point: { x: screenPoint.x, y: screenPoint.y, z: 0.5 },
-      shiftKey: e.shiftKey, altKey: e.altKey, ctrlKey: e.metaKey || e.ctrlKey, metaKey: e.metaKey, accelKey: e.metaKey || e.ctrlKey,
+      shiftKey: e.shiftKey, altKey: e.altKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, accelKey: e.metaKey || e.ctrlKey,
       pointerId: e.pointerId, button: e.button, isPen: e.pointerType === 'pen',
     } as never)
   }, [editor])
@@ -254,16 +268,15 @@ export function DshMinimap() {
       type: 'wheel', name: 'wheel',
       delta: { x: e.deltaX, y: e.deltaY, z: e.deltaZ || 1 },
       point: { x: e.clientX, y: e.clientY },
-      shiftKey: e.shiftKey, altKey: e.altKey, ctrlKey: e.metaKey || e.ctrlKey, metaKey: e.metaKey,
+      shiftKey: e.shiftKey, altKey: e.altKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey,
     } as never)
   }, [editor])
 
   const isDarkMode = useIsDarkMode()
   React.useEffect(() => {
-    editor.timers.setTimeout(() => { minimapRef.current?.updateColors(); minimapRef.current?.render() })
+    editor.timers.setTimeout(() => { const mm = asInternal(minimapRef.current); mm?.updateColors(); mm?.render() })
   }, [isDarkMode, editor])
 
-  // 保持与原生 DefaultMinimap 完全相同的 className，专注模式等样式行为不变
   return React.createElement(
     'div',
     { className: 'tlui-minimap' },

@@ -1,5 +1,6 @@
 // 内置插件：插件管理器（列出 builtin / local，启用禁用持久化，打开目录与重载）
-import { definePlugin, isPluginDisabled, setPluginDisabled, type PluginAPI, type PluginRecord } from '../runtime'
+import { definePlugin, isPluginDisabled, setPluginDisabled } from '../runtime'
+import type { PluginAPI, PluginRecord } from '../types'
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag)
@@ -24,15 +25,20 @@ export function renderPluginManager(container: HTMLElement, api: PluginAPI): () 
     reload.dataset.testid = 'dsh-plugins-reload'
     reload.title = '重新扫描本地插件目录并刷新命令'
     reload.addEventListener('click', async () => {
-      const res = await api.reloadLocalPlugins()
-      api.toast(`已加载 ${res.loaded} 个本地插件${res.errors ? `，${res.errors} 个失败` : ''}`)
-      api.emit('runtimeRefresh')
-      render()
+      reload.disabled = true
+      try {
+        const res = await api.reloadLocalPlugins()
+        api.toast(`已加载 ${res.loaded} 个本地插件${res.errors ? `，${res.errors} 个失败` : ''}`)
+      } finally {
+        reload.disabled = false
+        // runtimeRefresh 会通知本面板的 render 订阅；只走这一处刷新，避免重复重绘
+        api.emit('runtimeRefresh')
+      }
     })
     bar.append(folder, reload)
     root.appendChild(bar)
 
-    root.appendChild(el('div', 'dsh-pm-tip', '内置插件与本地 *.js 插件共用同一套 API。本地插件是您信任的 JS 代码，见 docs/插件开发.md。'))
+    root.appendChild(el('div', 'dsh-pm-tip', '内置插件与本地 *.js 插件共用同一套 API。本地插件是您信任的 JS 代码，在主页面上下文执行；请勿运行来源不明或含死循环的脚本，详见 docs/插件开发.md。'))
 
     const list = el('div', 'dsh-pm-list')
     const plugins: PluginRecord[] = api.listPlugins()
@@ -55,16 +61,21 @@ export function renderPluginManager(container: HTMLElement, api: PluginAPI): () 
       toggle.setAttribute('aria-label', `${enabled ? '禁用' : '启用'}插件 ${p.name}`)
       toggle.setAttribute('aria-pressed', String(enabled))
       toggle.appendChild(el('span', 'dsh-pm-knob'))
-      toggle.addEventListener('click', () => {
-        const next = !enabled
-        setPluginDisabled(key, !next)
-        if (p.source === 'local') {
-          api.reloadLocalPlugins()
-        } else {
-          api.setPluginEnabled(p.id, next)
+      toggle.addEventListener('click', async () => {
+        toggle.disabled = true
+        try {
+          const next = !enabled
+          if (p.source === 'local') {
+            setPluginDisabled(key, !next)
+            await api.reloadLocalPlugins()
+          } else {
+            api.setPluginEnabled(p.id, next)
+          }
+        } finally {
+          toggle.disabled = false
+          // 由 runtimeRefresh 的订阅统一重绘，确保本地插件 await 加载完成后列表状态已更新
+          api.emit('runtimeRefresh')
         }
-        api.emit('runtimeRefresh')
-        render()
       })
       row.append(info, toggle)
       list.appendChild(row)

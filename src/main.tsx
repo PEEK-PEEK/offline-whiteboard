@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { DshMinimap } from './dshMinimap'
+import { offlineAssetUrls } from './offlineAssetUrls'
 import { createRoot } from 'react-dom/client'
 import { Tldraw, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
 import { mountInkCanvas } from './inkCanvas'
-import { EraseShapeUtil, convertLegacyMasksToEraseShapes, sweepInvisibleDrawsAndEraseMarks } from './eraseShape'
-import { pluginRuntime, type AppBridge, type PluginAPI } from './plugins/runtime'
+import { EraseShapeUtil, maintainEraseDataOnLoad } from './eraseShape'
+import { pluginRuntime } from './plugins/runtime'
+import type { AppBridge, PluginAPI } from './plugins/types'
 import { registerBuiltinPlugins } from './plugins/builtins'
-import { CommandPalette, DshMainMenu, dispatchUiAction, PluginPanelHost, useRuntimeVersion } from './commands'
+import { CommandPalette, DshMainMenu, PluginPanelHost, useRuntimeVersion } from './commands'
 import {
   ERASER_BASE_RADII,
   PartialDrawShapeUtil,
@@ -46,10 +48,11 @@ type BackupPayload = {
   snapshot: unknown
 }
 type DesktopBridge = {
-  backup: (payload: BackupPayload) => Promise<{ ok: boolean; error?: string; savedAt?: string; file?: string }>
+  backup: (payload: BackupPayload) => Promise<{ ok: boolean; skipped?: boolean; error?: string; savedAt?: string; file?: string }>
   listBackups: () => Promise<{ ok: boolean; backups: { file: string; mtime: number; size: number }[]; dir?: string }>
-  loadBackup: (boardId: string) => Promise<{ ok: boolean; payload?: BackupPayload; error?: string; mtime?: number }>
+  loadBackup: (boardId: string, which?: 'latest' | 'prev' | 'prev2') => Promise<{ ok: boolean; payload?: BackupPayload; error?: string; mtime?: number }>
   openBackups: () => Promise<{ ok: boolean; dir?: string }>
+  deleteBoardBackups?: (boardId: string) => Promise<{ ok: boolean; error?: string }>
   saveAgentExport: (payload: {
     boardId: string
     boardName: string
@@ -62,8 +65,9 @@ type DesktopBridge = {
   pollAgentCommands: () => Promise<{
     ok: boolean
     error?: string
-    commands: Array<{ id: string; items?: unknown; createdAt?: string }>
+    commands: Array<{ id: string; boardId?: string | null; items?: unknown; createdAt?: string }>
   }>
+  isAgentCommandCancelled?: (id: string) => Promise<{ ok: boolean; cancelled?: boolean }>
   finishAgentCommand: (id: string, result: unknown) => Promise<{ ok: boolean; error?: string }>
   setAgentEnabled?: (enabled: boolean) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>
   listPlugins?: () => Promise<{ ok: boolean; dir?: string; plugins?: Array<{ id: string; file: string; source: string }>; error?: string }>
@@ -85,7 +89,16 @@ function loadBoards(): Board[] {
     const raw = localStorage.getItem(BOARDS_KEY)
     if (raw) {
       const arr = JSON.parse(raw)
-      if (Array.isArray(arr) && arr.length > 0) return arr
+      if (Array.isArray(arr) && arr.length > 0) {
+        const seen = new Set<string>()
+        const clean: Board[] = []
+        for (const b of arr) {
+          if (!b || typeof b.id !== 'string' || !b.id || typeof b.name !== 'string' || seen.has(b.id)) continue
+          seen.add(b.id)
+          clean.push({ id: b.id, name: b.name })
+        }
+        if (clean.length) return clean
+      }
     }
   } catch {}
   // 迁移兼容:沿用旧版 persistenceKey,老数据无缝保留
@@ -101,11 +114,13 @@ function loadBg(): BgMode {
 function setupMiddlePan(editor: Editor): () => void {
   const container = editor.getContainer()
   let panning = false
+  let activePointerId: number | null = null
   let lastX = 0
   let lastY = 0
 
   const startPan = (e: PointerEvent) => {
     panning = true
+    activePointerId = e.pointerId
     lastX = e.clientX
     lastY = e.clientY
     try { container.setPointerCapture(e.pointerId) } catch {}
@@ -119,17 +134,19 @@ function setupMiddlePan(editor: Editor): () => void {
     lastX = e.clientX
     lastY = e.clientY
     const cam = editor.getCamera()
-    editor.setCamera(
-      { x: cam.x + dx / cam.z, y: cam.y + dy / cam.z, z: cam.z },
-      { immediate: true },
-    )
+    editor.setCamera({ x: cam.x + dx / cam.z, y: cam.y + dy / cam.z, z: cam.z }, { immediate: true })
   }
-  const endPan = (e: PointerEvent) => {
+  const endPan = (e?: PointerEvent) => {
     if (!panning) return
-    e.preventDefault()
-    e.stopImmediatePropagation()
+    if (e) {
+      e.preventDefault()
+      e.stopImmediatePropagation()
+    }
     panning = false
-    try { container.releasePointerCapture(e.pointerId) } catch {}
+    if (e && activePointerId != null) {
+      try { container.releasePointerCapture(activePointerId) } catch {}
+    }
+    activePointerId = null
   }
   const onDown = (e: PointerEvent) => {
     if (e.button === 1 && (e.pointerType === 'mouse' || e.pointerType === 'pen')) {
@@ -139,25 +156,25 @@ function setupMiddlePan(editor: Editor): () => void {
     }
   }
   const onMDown = (e: MouseEvent) => { if (e.button === 1) e.preventDefault() }
-  const onAux = (e: MouseEvent) => {
-    if (e.button === 1) { e.preventDefault(); e.stopImmediatePropagation() }
-  }
-  const onCancel = () => { panning = false }
+  const onAux = (e: MouseEvent) => { if (e.button === 1) { e.preventDefault(); e.stopImmediatePropagation() } }
+  const onBlur = () => { endPan() }
 
   container.addEventListener('pointerdown', onDown, true)
   container.addEventListener('pointermove', movePan, true)
   container.addEventListener('pointerup', endPan, true)
-  container.addEventListener('pointercancel', onCancel, true)
+  container.addEventListener('pointercancel', endPan, true)
   container.addEventListener('mousedown', onMDown, true)
   container.addEventListener('auxclick', onAux, true)
+  window.addEventListener('blur', onBlur)
 
   return () => {
     container.removeEventListener('pointerdown', onDown, true)
     container.removeEventListener('pointermove', movePan, true)
     container.removeEventListener('pointerup', endPan, true)
-    container.removeEventListener('pointercancel', onCancel, true)
+    container.removeEventListener('pointercancel', endPan, true)
     container.removeEventListener('mousedown', onMDown, true)
     container.removeEventListener('auxclick', onAux, true)
+    window.removeEventListener('blur', onBlur)
   }
 }
 
@@ -168,19 +185,37 @@ function setupWheelZoom(editor: Editor): () => void {
   let anchor: { x: number; y: number } | null = null
   let anchorPage: { x: number; y: number } | null = null
   let lastAnchor: { x: number; y: number } | null = null
+  let lastApplied: { x: number; y: number; z: number } | null = null
   let raf = 0
+
+  const resetAnim = () => {
+    targetZ = null
+    anchor = null
+    anchorPage = null
+    lastAnchor = null
+  }
 
   const tick = () => {
     raf = 0
     if (targetZ == null || !anchor || !anchorPage) return
     const cam = editor.getCamera()
+    // 外部相机操作（中键平移/快捷键缩放）打断了缩放动画 → 放弃旧锚点
+    if (lastApplied && (Math.abs(cam.z - lastApplied.z) > 0.005 || Math.abs(cam.x - lastApplied.x) > 0.5 || Math.abs(cam.y - lastApplied.y) > 0.5)) {
+      resetAnim()
+      return
+    }
     let z = cam.z + (targetZ - cam.z) * 0.14
     if (Math.abs(targetZ - z) < 0.0005) z = targetZ
-    editor.setCamera(
-      { x: anchor.x / z - anchorPage.x, y: anchor.y / z - anchorPage.y, z },
-      { immediate: true },
-    )
-    if (z !== targetZ) raf = requestAnimationFrame(tick)
+    const nextCam = { x: anchor.x / z - anchorPage.x, y: anchor.y / z - anchorPage.y, z }
+    editor.setCamera(nextCam, { immediate: true })
+    lastApplied = nextCam
+    if (z !== targetZ) {
+      raf = requestAnimationFrame(tick)
+    } else {
+      // 收敛后立即清空锚点状态：之后中键平移再滚轮绝不会被拉回旧锚点
+      resetAnim()
+      lastApplied = null
+    }
   }
 
   const onWheel = (e: WheelEvent) => {
@@ -190,15 +225,14 @@ function setupWheelZoom(editor: Editor): () => void {
     const cam = editor.getCamera()
     const rect = container.getBoundingClientRect()
     anchor = { x: e.clientX - rect.left, y: e.clientY - rect.top }
-    // 锚点 page 坐标仅在光标移动时重算;连续滚动期间保持固定,
-    // 否则动画中途未收敛的相机状态会让锚点漂移,缩放路径抖动。
     if (
       !lastAnchor ||
+      !anchorPage ||
       Math.abs(anchor.x - lastAnchor.x) > 0.5 ||
       Math.abs(anchor.y - lastAnchor.y) > 0.5
     ) {
       anchorPage = { x: anchor.x / cam.z - cam.x, y: anchor.y / cam.z - cam.y }
-      lastAnchor = anchor
+      lastAnchor = { ...anchor }
     }
     const factor = Math.exp(-delta * 0.0018)
     const current = targetZ ?? cam.z
@@ -213,31 +247,48 @@ function setupWheelZoom(editor: Editor): () => void {
   }
 }
 
-/* ================= 数位笔手势(双通道) ================= */
+/* ================= 数位笔手势 ================= */
 type PenTool = 'draw' | 'select' | 'hand' | 'eraser'
+
+function isEditableTarget(t: EventTarget | null): boolean {
+  const el = t as HTMLElement | null
+  return !!(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable || el.closest?.('[contenteditable="true"]')))
+}
 
 function setupPenButtons(editor: Editor): () => void {
   const container = editor.getContainer()
-  let restingTool = 'select'
+  let restingTool = editor.getCurrentToolId()
   let gestureActive = false
-  let gestureTool: PenTool | null = null
   let penMod: PenTool | null = null
   let eraserHeld = false
   let penTipDown = false
-  let lastPenAt = 0
+  let lastPenContactAt = 0
+  let lastMouseRightDownAt = 0
   let ctrlAlt1Down = false
   let ctrlAlt2Down = false
+  let disposed = false
+  const timers = new Set<ReturnType<typeof setTimeout>>()
+  const later = (fn: () => void, ms: number) => {
+    const t = setTimeout(() => { timers.delete(t); if (!disposed) fn() }, ms)
+    timers.add(t)
+  }
 
-  // 工具镜像:本模块设定时立即更新;外部变化(工具栏点击等)由轮询同步。
-  // 不在手势激活时读 getCurrentToolId()——setCurrentTool 有异步提交窗口。
-  let toolMirror = 'select'
-  const pollTimer = setInterval(() => {
-    toolMirror = editor.getCurrentToolId()
-    if (gestureTool == null && !eraserHeld) restingTool = toolMirror
-  }, 100)
+  let toolMirror = restingTool
+  // 用 session store 监听替代 100ms 常驻轮询：只在实例状态（含当前工具）变化时同步镜像
+  const unsubTool = editor.store.listen(() => {
+    const id = editor.getCurrentToolId()
+    if (id !== toolMirror) {
+      toolMirror = id
+      if (!gestureActive && penMod == null && !eraserHeld && !ctrlAlt1Down && !ctrlAlt2Down) restingTool = id
+    }
+  }, { scope: 'session' })
   const setToolTracked = (t: string) => {
     toolMirror = t
     editor.setCurrentTool(t)
+  }
+
+  const strokeInProgress = () => {
+    try { return editor.inputs.isPointing || editor.getPath().indexOf('draw.drawing') !== -1 } catch { return false }
   }
 
   const keyModNow = (): PenTool | null =>
@@ -245,16 +296,17 @@ function setupPenButtons(editor: Editor): () => void {
   const modNow = (): PenTool | null => penMod ?? keyModNow()
 
   const applyGesture = () => {
+    if (disposed) return
+    // 落笔中绝不切换工具（防止松侧键立即打断当前笔画）；由收笔后的定时回调再调用本函数
+    if (strokeInProgress()) return
     const m = modNow()
     if (m != null) {
       if (!gestureActive) {
         restingTool = toolMirror
         gestureActive = true
       }
-      gestureTool = m
       setToolTracked(m)
     } else if (gestureActive) {
-      gestureTool = null
       gestureActive = false
       setToolTracked(restingTool)
     }
@@ -270,46 +322,58 @@ function setupPenButtons(editor: Editor): () => void {
   }
 
   const onPen = (e: PointerEvent) => {
+    if (e.pointerType === 'mouse') {
+      if (e.type === 'pointerdown' && e.button === 2) lastMouseRightDownAt = performance.now()
+      return
+    }
     if (e.pointerType !== 'pen') return
-    lastPenAt = performance.now()
+    if (e.type === 'pointerdown' || (e.type === 'pointermove' && e.buttons !== 0)) lastPenContactAt = performance.now()
     if (e.type === 'pointerdown' && e.button === 5) eraserHeld = true
-    if ((e.type === 'pointerup' || e.type === 'pointercancel') && (e.button === 5 || e.buttons === 0)) {
-      eraserHeld = false
-    }
+    if ((e.type === 'pointerup' || e.type === 'pointercancel') && (e.button === 5 || e.buttons === 0)) eraserHeld = false
     if (e.type === 'pointerdown' && e.button === 0) penTipDown = true
-    if ((e.type === 'pointerup' || e.type === 'pointercancel') && (e.button === 0 || e.buttons === 0)) {
-      penTipDown = false
-    }
+    if ((e.type === 'pointerup' || e.type === 'pointercancel') && (e.button === 0 || e.buttons === 0)) penTipDown = false
 
     const next = decide(e)
     if (next !== penMod) {
-      // 落笔绘画中忽略新的侧键手势,防止误碰打断当前笔画
-      if (penMod == null && next != null && penTipDown) return
+      // 落笔中忽略新按下的侧键；松侧键也推迟到收笔后再切回原工具
+      if (penMod == null && next != null && (penTipDown || strokeInProgress())) return
       penMod = next
-      applyGesture()
+      if (strokeInProgress()) later(applyGesture, 0)
+      else applyGesture()
+    } else if (e.type === 'pointerup' || e.type === 'pointercancel') {
+      // 收笔完成后把延迟的手势状态补齐应用
+      later(applyGesture, 0)
     }
   }
 
   const onKey = (e: KeyboardEvent) => {
+    if (e.getModifierState && e.getModifierState('AltGraph')) return // AltGr 不等同 Ctrl+Alt
     if (e.type === 'keydown') {
-      if (e.repeat) return
+      if (e.repeat || isEditableTarget(e.target)) return
       if (e.ctrlKey && e.altKey && e.code === 'Digit1') ctrlAlt1Down = true
       else if (e.ctrlKey && e.altKey && e.code === 'Digit2') ctrlAlt2Down = true
       if (ctrlAlt1Down || ctrlAlt2Down) applyGesture()
     } else if (e.type === 'keyup') {
-      if (e.code === 'Digit1' && ctrlAlt1Down) {
-        ctrlAlt1Down = false
-        applyGesture()
-      } else if (e.code === 'Digit2' && ctrlAlt2Down) {
-        ctrlAlt2Down = false
-        applyGesture()
-      }
+      // keyup 无论焦点在哪都释放标志，杜绝卡键
+      if (e.code === 'Digit1' && ctrlAlt1Down) { ctrlAlt1Down = false; applyGesture() }
+      else if (e.code === 'Digit2' && ctrlAlt2Down) { ctrlAlt2Down = false; applyGesture() }
     }
   }
 
-  // 屏蔽 pen 引发的右键菜单(长按笔尖 / 桶键映射右键);鼠标右键不受影响
+  const resetModifiers = () => {
+    ctrlAlt1Down = false
+    ctrlAlt2Down = false
+    eraserHeld = false
+    penTipDown = false
+    penMod = null
+    later(applyGesture, 50)
+  }
+
+  // 只屏蔽数位笔真实接触/按压后极短时间内的右键菜单；刚用完笔后鼠标右键立即正常
   const onCtx = (e: MouseEvent) => {
-    if (performance.now() - lastPenAt < 1500) {
+    const now = performance.now()
+    if (now - lastMouseRightDownAt < 300) return
+    if (now - lastPenContactAt < 900) {
       e.preventDefault()
       e.stopImmediatePropagation()
     }
@@ -322,8 +386,13 @@ function setupPenButtons(editor: Editor): () => void {
   container.addEventListener('contextmenu', onCtx, true)
   window.addEventListener('keydown', onKey, true)
   window.addEventListener('keyup', onKey, true)
+  window.addEventListener('blur', resetModifiers)
 
   return () => {
+    disposed = true
+    for (const t of timers) clearTimeout(t)
+    timers.clear()
+    unsubTool()
     container.removeEventListener('pointermove', onPen, true)
     container.removeEventListener('pointerdown', onPen, true)
     container.removeEventListener('pointerup', onPen, true)
@@ -331,26 +400,18 @@ function setupPenButtons(editor: Editor): () => void {
     container.removeEventListener('contextmenu', onCtx, true)
     window.removeEventListener('keydown', onKey, true)
     window.removeEventListener('keyup', onKey, true)
-    clearInterval(pollTimer)
+    window.removeEventListener('blur', resetModifiers)
   }
 }
 
-
-
-/* ================= 点阵质感层 ================= */
-// 两种模式自动切换:
-// 1) GPU transform 模式(常用缩放级别):点阵层只更新 CSS transform(translate+scale),
-//    由合成器直接完成,不触发重绘;相位用 modulo 24 对齐到 tldraw 页面网格。
-//    pageToScreen = (page + cam) * z,点阵中心落在 z*(cam + 12 + 24k),与笔画层严格同步。
-// 2) 重绘模式(缩放到很小,transform 模式覆盖不全屏时兜底):保持 v1.1 的
-//    background-size/position 更新方式,任意缩放级别都保证全屏覆盖。
+/* ================= 点阵质感层（事件驱动，无空闲 rAF） ================= */
 function setupDots(editor: Editor): () => void {
   const container = editor.getContainer()
   const dots = document.createElement('div')
   dots.className = 'dsh-dots'
   container.insertBefore(dots, container.firstChild)
 
-  const PAD = 300 // transform 模式下的覆盖余量(px,局部坐标)
+  const PAD = 300
   const PERIOD = DOT_SPACING
   let lastKey = ''
   let mode: 'transform' | 'bg' | '' = ''
@@ -374,8 +435,7 @@ function setupDots(editor: Editor): () => void {
   }
 
   const applyTransformMode = (rect: DOMRect, cam: { x: number; y: number; z: number }) => {
-    const W = rect.width
-    const H = rect.height
+    const W = rect.width, H = rect.height
     if (mode !== 'transform') {
       mode = 'transform'
       dots.style.left = `${-PAD}px`
@@ -388,46 +448,43 @@ function setupDots(editor: Editor): () => void {
       dots.style.backgroundPosition = '0 0'
     }
     const z = cam.z
-    // A ∈ (-24, 0]:只吸收整数个 24 周期,格点不变(相位等价),但保证左/上边缘覆盖到 0
     const A = cam.x - PERIOD * Math.ceil(cam.x / PERIOD)
     const B = cam.y - PERIOD * Math.ceil(cam.y / PERIOD)
-    // 元素左上角在容器 (-PAD,-PAD);transform-origin 0 0;
-    // 局部点 p 的容器坐标 = -PAD + z*p + t;取 t = PAD + z*A 使格点落在 z*(cam+12+24k)
     dots.style.transform = `translate(${(PAD + z * A).toFixed(2)}px, ${(PAD + z * B).toFixed(2)}px) scale(${z})`
   }
 
-  const tick = () => {
+  const update = () => {
     const cam = editor.getCamera()
-    const key = `${cam.x},${cam.y},${cam.z}`
-    if (key !== lastKey) {
-      lastKey = key
-      const rect = container.getBoundingClientRect()
-      const W = rect.width
-      const H = rect.height
-      const z = cam.z
-      // transform 模式覆盖条件:z*(W+2PAD-24) >= W 且 z*(H+2PAD-24) >= H
-      const minZ = Math.max(W / (W + 2 * PAD - PERIOD), H / (H + 2 * PAD - PERIOD))
-      if (z >= minZ) applyTransformMode(rect, cam)
-      else applyBgMode(rect, z)
-    }
-    raf = requestAnimationFrame(tick)
+    const key = `${cam.x},${cam.y},${cam.z},${dots.style.display}`
+    if (key === lastKey) return
+    lastKey = key
+    const rect = container.getBoundingClientRect()
+    const z = cam.z
+    const minZ = Math.max(rect.width / (rect.width + 2 * PAD - PERIOD), rect.height / (rect.height + 2 * PAD - PERIOD))
+    if (z >= minZ) applyTransformMode(rect, cam)
+    else applyBgMode(rect, z)
   }
-  raf = requestAnimationFrame(tick)
+  const schedule = () => {
+    if (!raf) raf = requestAnimationFrame(() => { raf = 0; update() })
+  }
 
-  // 窗口缩放后下一次 tick 重算尺寸
-  const ro = typeof ResizeObserver !== 'undefined'
-    ? new ResizeObserver(() => { lastKey = '' })
-    : null
+  const unsub = editor.store.listen(() => schedule(), { scope: 'session' })
+  const onResize = () => { lastKey = ''; schedule() }
+  window.addEventListener('resize', onResize)
+  const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => { lastKey = ''; schedule() }) : null
   ro?.observe(container)
+  schedule()
 
   return () => {
     if (raf) cancelAnimationFrame(raf)
+    unsub()
+    window.removeEventListener('resize', onResize)
     ro?.disconnect()
     dots.remove()
   }
 }
 
-// 局部橡皮的“所见即所得”圆环光标: 直径与真实擦除直径一致(屏幕常量), 仅在橡皮工具激活且指针在画布内时显示
+// 橡皮圆环光标：pointer 事件 + session store 驱动，空闲不跑 rAF
 function setupEraserCursor(editor: Editor): () => void {
   const container = editor.getContainer()
   const ring = document.createElement('div')
@@ -440,9 +497,7 @@ function setupEraserCursor(editor: Editor): () => void {
   document.body.appendChild(ring)
   let inside = false
   let raf = 0
-  const onEnter = () => { inside = true }
-  const onLeave = () => { inside = false }
-  const tick = () => {
+  const update = () => {
     const active = editor.getCurrentToolId() === 'eraser' && inside
     ring.style.display = active ? 'block' : 'none'
     if (active) {
@@ -453,25 +508,26 @@ function setupEraserCursor(editor: Editor): () => void {
       ring.style.height = d.toFixed(1) + 'px'
       ring.style.transform = `translate(${(rect.left + p.x - d / 2).toFixed(1)}px, ${(rect.top + p.y - d / 2).toFixed(1)}px)`
     }
-    raf = requestAnimationFrame(tick)
   }
+  const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; update() }) }
+  const onEnter = () => { inside = true; schedule() }
+  const onLeave = () => { inside = false; schedule() }
+  const onMove = () => { schedule() }
   container.addEventListener('pointerenter', onEnter)
   container.addEventListener('pointerleave', onLeave)
-  raf = requestAnimationFrame(tick)
+  container.addEventListener('pointermove', onMove, { passive: true })
+  const unsub = editor.store.listen(() => schedule(), { scope: 'session' })
+  schedule()
   return () => {
-    cancelAnimationFrame(raf)
+    if (raf) cancelAnimationFrame(raf)
+    unsub()
     container.removeEventListener('pointerenter', onEnter)
     container.removeEventListener('pointerleave', onLeave)
+    container.removeEventListener('pointermove', onMove)
     ring.remove()
   }
 }
 
-// tldraw 在检测到数位笔按下后会自动打开 isPenMode（防手掌误触，并显示「退出钢笔模式」按钮）。
-// 铁律：绝不能在 pointermove 上退出 isPenMode！数位笔抬起/悬停离开数位板瞬间，Windows/数位板驱动
-// 会补发 pointerType === 'mouse' 的移动事件。如果此时把 isPenMode 改成 false，tldraw 不再丢弃该 mouse move，
-// Drawing 状态机里 `this.isPen && !inputs.isPen` 成立 → bailToMark(把刚写的笔迹删掉) + startShape(用鼠标点重起一笔)
-// ——这就是“写完一笔闪一下/笔一离开数位板就退出钢笔模式/偶尔少一笔”的真正根因。
-// 正确做法：只在真正的鼠标左键按下（且当前没有正在书写的手势）时退出 isPenMode，鼠标第一次点击即可正常使用。
 function setupPenModeRelease(editor: Editor): () => void {
   const release = (e: PointerEvent) => {
     if (e.pointerType !== 'mouse' || e.button !== 0) return
@@ -484,14 +540,10 @@ function setupPenModeRelease(editor: Editor): () => void {
   return () => { window.removeEventListener('pointerdown', release, true) }
 }
 
-// 数位笔手势完整性守护：
-// 1) 手势进行中，过滤掉非起手 pointerId 的 move/up（触控第二指、手掌误触或驱动合成鼠标事件不得打断当前笔迹）；
-// 2) 手势进行中锁定 info.isPen 与起手一致，杜绝 Drawing 因输入源误判切换而 bailToMark 重画；
-// 3) tldraw useCanvasEvents 原生没有监听 pointercancel：数位笔被系统/驱动 cancel 时补发标准 pointer_up 正常收笔，
-//    避免卡在 draw.drawing 与 isComplete=false（后者会让笔迹永远游离在瓦片之外，缩放/重绘时闪烁或消失）；
-// 4) 兜底把任何不在 draw.drawing 状态下的 isComplete===false 残留笔迹标为完成并烘焙进瓦片（不进撤销历史）。
+// 数位笔手势完整性守护 + 指针取消/失焦后的按钮状态兜底
 function setupPenGestureGuard(editor: Editor): () => void {
-  const orig = editor.dispatch.bind(editor)
+  const origBound = editor.dispatch.bind(editor)
+  const origProp = editor.dispatch
   const guarded = ((info: any) => {
     try {
       if (info && info.type === 'pointer' && editor.inputs.isPointing) {
@@ -505,9 +557,24 @@ function setupPenGestureGuard(editor: Editor): () => void {
         }
       }
     } catch {}
-    return orig(info)
+    return origBound(info)
   }) as Editor['dispatch']
   editor.dispatch = guarded
+
+  const timers = new Set<ReturnType<typeof setTimeout>>()
+  const later = (fn: () => void, ms: number) => {
+    const t = setTimeout(() => { timers.delete(t); fn() }, ms)
+    timers.add(t)
+  }
+
+  const clearStaleButtons = () => {
+    try {
+      if (!editor.inputs.isPointing) {
+        const b = (editor.inputs as unknown as { buttons?: Set<number> }).buttons
+        if (b && b.size > 0) b.clear()
+      }
+    } catch {}
+  }
 
   const finalizeOrphanIncomplete = () => {
     try {
@@ -526,30 +593,140 @@ function setupPenGestureGuard(editor: Editor): () => void {
   const container = editor.getContainer()
   const onPointerCancel = (e: PointerEvent) => {
     try {
-      if (!editor.inputs.isPointing) return
-      const captured = (editor as unknown as { capturedPointerId?: number | null }).capturedPointerId
-      if (captured != null && e.pointerId !== captured) return
-      orig({
-        type: 'pointer', target: 'canvas', name: 'pointer_up',
-        point: { x: e.clientX, y: e.clientY, z: e.pressure || 0.5 },
-        shiftKey: e.shiftKey, altKey: e.altKey, ctrlKey: e.metaKey || e.ctrlKey, metaKey: e.metaKey,
-        accelKey: e.metaKey || e.ctrlKey, pointerId: e.pointerId, button: 0, isPen: e.pointerType === 'pen',
-      } as never)
+      if (editor.inputs.isPointing) {
+        const captured = (editor as unknown as { capturedPointerId?: number | null }).capturedPointerId
+        if (captured == null || e.pointerId === captured) {
+          // 保留真实 button（不能写死 0，否则笔桶键 5 会残留在 inputs.buttons 卡死备份与 AI 轮询）
+          origBound({
+            type: 'pointer', target: 'canvas', name: 'pointer_up',
+            point: { x: e.clientX, y: e.clientY, z: e.pointerType === 'pen' ? (e.pressure || 0.5) : 0.5 },
+            shiftKey: e.shiftKey, altKey: e.altKey, ctrlKey: e.metaKey || e.ctrlKey, metaKey: e.metaKey,
+            accelKey: e.metaKey || e.ctrlKey, pointerId: e.pointerId,
+            button: e.button >= 0 ? e.button : 0, isPen: e.pointerType === 'pen',
+          } as never)
+        }
+      }
     } catch {}
-    setTimeout(finalizeOrphanIncomplete, 0)
+    clearStaleButtons()
+    later(finalizeOrphanIncomplete, 0)
   }
-  const onPointerUpOrBlur = () => { setTimeout(finalizeOrphanIncomplete, 0) }
-  const onBlur = () => { setTimeout(finalizeOrphanIncomplete, 80) }
+  const onPointerUpOrBlur = (e?: Event) => {
+    const pe = e as PointerEvent | undefined
+    if (pe && pe.buttons === 0) clearStaleButtons()
+    later(() => { clearStaleButtons(); finalizeOrphanIncomplete() }, 0)
+  }
 
   container.addEventListener('pointercancel', onPointerCancel, true)
   window.addEventListener('pointerup', onPointerUpOrBlur)
-  window.addEventListener('blur', onBlur)
+  window.addEventListener('blur', onPointerUpOrBlur)
 
   return () => {
-    try { editor.dispatch = orig } catch {}
+    try { if (editor.dispatch === guarded) delete (editor as unknown as Record<string, unknown>).dispatch } catch {
+      try { if (editor.dispatch === guarded) editor.dispatch = origProp } catch {}
+    }
+    for (const t of timers) clearTimeout(t)
+    timers.clear()
     container.removeEventListener('pointercancel', onPointerCancel, true)
     window.removeEventListener('pointerup', onPointerUpOrBlur)
-    window.removeEventListener('blur', onBlur)
+    window.removeEventListener('blur', onPointerUpOrBlur)
+  }
+}
+
+/* ================= 切板/关窗前落盘 tldraw 节流队列（防丢最后 350ms） ================= */
+type SyncDiff = {
+  added?: Record<string, { id: string }>
+  updated?: Record<string, [{ id: string }, { id: string }]>
+  removed?: Record<string, { id: string }>
+}
+type LocalSyncClientLike = {
+  store: Editor['store']
+  didDispose?: boolean
+  shouldDoFullDBWrite?: boolean
+  diffQueue?: unknown[]
+  scheduledPersistTimeout?: ReturnType<typeof setTimeout> | null
+  sessionId?: string
+  $sessionStateSnapshot?: { get(): unknown }
+  schema?: unknown
+  db?: {
+    storeChanges(a: { changes: unknown; schema: unknown; sessionId?: string; sessionStateSnapshot: unknown }): Promise<unknown>
+    storeSnapshot(a: { snapshot: unknown; schema: unknown; sessionId?: string; sessionStateSnapshot: unknown }): Promise<unknown>
+  }
+  close: () => void
+}
+
+function squashSyncDiffs(list: SyncDiff[]) {
+  const added: Record<string, { id: string }> = {}
+  const updated: Record<string, [{ id: string }, { id: string }]> = {}
+  const removed: Record<string, { id: string }> = {}
+  for (const d of list) {
+    if (!d || typeof d !== 'object') continue
+    for (const [id, rec] of Object.entries(d.added || {})) {
+      if (removed[id]) delete removed[id]
+      added[id] = rec
+    }
+    for (const [id, pair] of Object.entries(d.updated || {})) {
+      if (!Array.isArray(pair) || pair.length < 2) continue
+      if (removed[id]) continue
+      if (added[id]) added[id] = pair[1]
+      else updated[id] = [updated[id] ? updated[id][0] : pair[0], pair[1]]
+    }
+    for (const [id, rec] of Object.entries(d.removed || {})) {
+      delete added[id]
+      delete updated[id]
+      removed[id] = rec
+    }
+  }
+  return { added, updated, removed }
+}
+
+async function flushClientPersist(client: LocalSyncClientLike): Promise<void> {
+  if (!client || client.didDispose || !client.db || !client.store) return
+  if (client.scheduledPersistTimeout) {
+    clearTimeout(client.scheduledPersistTimeout)
+    client.scheduledPersistTimeout = null
+  }
+  const rawQueue = Array.isArray(client.diffQueue) ? client.diffQueue : []
+  const diffs: SyncDiff[] = []
+  for (const d of rawQueue) if (d && typeof d === 'object') diffs.push(d as SyncDiff)
+  if (!diffs.length && !client.shouldDoFullDBWrite) return
+  const st = client.store as unknown as { isPossiblyCorrupted?: () => boolean; serialize(): unknown; schema: unknown }
+  try { if (st.isPossiblyCorrupted && st.isPossiblyCorrupted()) return } catch {}
+  const changes = squashSyncDiffs(diffs)
+  client.diffQueue = []
+  const snap = client.$sessionStateSnapshot ? client.$sessionStateSnapshot.get() : undefined
+  if (client.shouldDoFullDBWrite) {
+    client.shouldDoFullDBWrite = false
+    await client.db.storeSnapshot({ snapshot: st.serialize(), schema: st.schema, sessionId: client.sessionId, sessionStateSnapshot: snap })
+  } else if (Object.keys(changes.added).length || Object.keys(changes.updated).length || Object.keys(changes.removed).length) {
+    await client.db.storeChanges({ changes, schema: st.schema, sessionId: client.sessionId, sessionStateSnapshot: snap })
+  }
+}
+
+/** 包装 TLLocalSyncClient 实例的 close：先把 pending diff 写入 IndexedDB 完成后再关闭连接（防 close 立即 abort 事务） */
+function wrapClientCloseForFlush(editor: Editor): () => void {
+  const client = (window as unknown as { tlsync?: LocalSyncClientLike }).tlsync
+  if (!client || client.store !== editor.store) return () => {}
+  const flag = client as LocalSyncClientLike & { __dshCloseWrapped?: boolean; __dshOrigClose?: () => void }
+  if (flag.__dshCloseWrapped) return () => {}
+  const origClose = client.close.bind(client)
+  flag.__dshCloseWrapped = true
+  flag.__dshOrigClose = origClose
+  client.close = () => {
+    if (client.didDispose) return
+    Promise.race([
+      flushClientPersist(client).catch(() => {}),
+      new Promise<void>((r) => setTimeout(r, 180)),
+    ]).then(() => { try { origClose() } catch {} }, () => { try { origClose() } catch {} })
+  }
+  // 注意：本编辑器卸载时不能把 close 还原成原版——子组件 effect cleanup 先于父组件 useLocalStore 的 cleanup 执行，
+  // 必须保留包装后的 close 让 useLocalStore 稍后调用 client.close() 时先完成 flush。
+  return () => {}
+}
+
+if (typeof window !== 'undefined') {
+  ;(window as unknown as { __dshFlushBeforeQuit?: () => Promise<void> }).__dshFlushBeforeQuit = async () => {
+    const client = (window as unknown as { tlsync?: LocalSyncClientLike }).tlsync
+    if (client && !client.didDispose) await flushClientPersist(client)
   }
 }
 
@@ -564,7 +741,10 @@ function App() {
   const [fpsOn, setFpsOn] = useState(() => typeof location !== 'undefined' && location.search.includes('fps'))
   const fpsRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<Editor | null>(null)
-  const lastBackupRef = useRef<string>('')
+  const editorBoardIdRef = useRef<string | null>(null)
+  const docVersionRef = useRef<number>(0)
+  const lastBackupVerRef = useRef<number>(-1)
+  const lastBackupBoardsRef = useRef<string>('')
   const [backupStatus, setBackupStatus] = useState<string>('')
   const [agentStatus, setAgentStatus] = useState<string>('')
   const [agentEnabled, setAgentEnabled] = useState<boolean>(() => {
@@ -620,8 +800,10 @@ function App() {
   cycleBgRef.current = cycleBg
 
   const createBoard = (name?: string) => {
-    const id = 'b' + Date.now().toString(36)
+    const id = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
     const finalName = name && name.trim() ? name.trim() : `白板 ${boardsRef.current.length + 1}`
+    editorRef.current = null
+    editorBoardIdRef.current = null
     persistBoards([...boardsRef.current, { id, name: finalName }])
     setCurrentId(id)
     currentIdRef.current = id
@@ -630,6 +812,10 @@ function App() {
 
   const switchBoard = (id: string) => {
     if (!boardsRef.current.some((b) => b.id === id)) return
+    if (id === currentIdRef.current) { setPanelOpen(false); return }
+    // 切板期间立即清空 editorRef 并绑定目标 boardId：新板未挂载前任何备份/AI 导出/命令轮询都不得拿旧板数据写新板
+    editorRef.current = null
+    editorBoardIdRef.current = null
     setCurrentId(id)
     currentIdRef.current = id
     setPanelOpen(false)
@@ -657,7 +843,7 @@ function App() {
     }
     pluginRuntime.setBridge(bridge)
     // 启动后异步读取本地插件，单个脚本出错仅 toast，不影响主程序
-    pluginRuntime.reloadLocalPlugins()
+    void pluginRuntime.autoLoadLocalPlugins()
     return () => pluginRuntime.clearBridge()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -669,7 +855,13 @@ function App() {
     if (!window.confirm(`删除白板「${b.name}」?其中所有内容将丢失,不可恢复。`)) return
     const next = boards.filter((x) => x.id !== id)
     persistBoards(next)
-    if (currentId === id) setCurrentId(next[0].id)
+    if (currentId === id) {
+      editorRef.current = null
+      editorBoardIdRef.current = null
+      setCurrentId(next[0].id)
+      currentIdRef.current = next[0].id
+    }
+    try { window.dshDesktop?.deleteBoardBackups?.(id)?.catch(() => {}) } catch {}
     try {
       // tldraw 3.x 实际库名为 TLDRAW_DOCUMENT_v2<persistenceKey>；同时兼容旧前缀清理
       const known = ['TLDRAW_DOCUMENT_v2offline-whiteboard-' + id, 'TLDRAW_DOCUMENT_offline-whiteboard-' + id]
@@ -693,71 +885,97 @@ function App() {
   }
 
   const handleMount = (editor: Editor) => {
-    ;(globalThis as Record<string, unknown>).__editor = editor
-    ;(globalThis as Record<string, unknown>).__dshMigrateLegacyMasks = () => convertLegacyMasksToEraseShapes(editor)
+    const mountedBoardId = currentId
     editorRef.current = editor
-    applyBg(editor, bgRef.current)
-    // 启动后把旧版 per-shape 遮罩 (meta.dshMasks) 迁移为页面坐标的擦除痕形状（视觉等价、不进撤销历史）。
-    // tldraw 从 IndexedDB 异步加载，分几次兜底。
-    const compactNow = () => {
+    editorBoardIdRef.current = mountedBoardId
+    docVersionRef.current++
+    lastBackupVerRef.current = -1
+    setToolId(editor.getCurrentToolId())
+
+    const cleanups: Array<() => void> = []
+    const safeSetup = (label: string, fn: () => void | (() => void)) => {
       try {
-        const r = convertLegacyMasksToEraseShapes(editor)
-        if (r.shapes > 0) console.info(`[eraser] migrated legacy masks: ${r.shapes} shapes → ${r.strokes} erase strokes`)
-        const sw = sweepInvisibleDrawsAndEraseMarks(editor)
-        if (sw.removedDraws || sw.removedEraseShapes || sw.trimmedEraseShapes) {
-          console.info(`[eraser] swept invisible draws=${sw.removedDraws} empty eraseMarks=${sw.removedEraseShapes} trimmed=${sw.trimmedEraseShapes}`)
-        }
-      } catch (err) { console.warn('[eraser] compact failed', err) }
+        const c = fn()
+        if (typeof c === 'function') cleanups.push(c)
+      } catch (err) {
+        console.warn(`[dsh] setup failed: ${label}`, err)
+      }
     }
-    // IndexedDB 异步加载时长不固定：前 15 秒每 1.5 秒幂等执行一次迁移+清扫（幂等，无遗留时开销极小）
-    const compactTimer1 = setInterval(compactNow, 1500)
-    const compactTimer2 = setTimeout(() => clearInterval(compactTimer1), 15000)
-    const compactTimer3 = setTimeout(compactNow, 20000)
-    // 清理历史遗留的遮盖线(meta.dshMask):tldraw 从 IndexedDB 异步加载,
-    // 挂载后前 8 秒轮询检查即可,之后停止,避免长期后台扫描
-    let maskCleanupTicks = 0
-    const maskCleanupTimer = setInterval(() => {
-      maskCleanupTicks++
-      if (maskCleanupTicks > 20) { clearInterval(maskCleanupTimer); return }
+
+    const g = globalThis as Record<string, unknown>
+    g.__editor = editor
+    g.__dshMigrateLegacyMasks = () => maintainEraseDataOnLoad(editor)
+    cleanups.push(() => {
+      try { if (g.__editor === editor) delete g.__editor } catch {}
+      try { delete g.__dshMigrateLegacyMasks } catch {}
+    })
+
+    safeSetup('applyBg', () => { applyBg(editor, bgRef.current) })
+    // 包装 tldraw 本地同步客户端 close：关板/切板卸载时先落盘最后 350ms 节流队列再关闭 IndexedDB 连接
+    safeSetup('wrapClientClose', () => wrapClientCloseForFlush(editor))
+
+    // 一次性安全启动维护（仅迁移遗留 meta.dshMasks 为按目标绑定的擦痕、清理空擦痕壳；绝不删 draw 原笔迹）
+    // 若触发时用户正在落笔则稍后重试（最多 4 次），无任何常驻 interval。
+    let maintainTry = 0
+    const maintainTimerRef: { t: ReturnType<typeof setTimeout> | null } = { t: null }
+    const runMaintain = () => {
+      if (maintainTimerRef.t) { clearTimeout(maintainTimerRef.t); maintainTimerRef.t = null }
       try {
-        for (const sh of editor.getCurrentPageShapes()) {
-          if ((sh.meta as Record<string, unknown> | undefined)?.dshMask) {
-            // 遮盖线是锁定的(isLocked),先解锁再删
-            try {
-              editor.updateShape({ id: sh.id, type: sh.type, isLocked: false } as never)
-            } catch (err) {
-              console.warn('[cleanup] unlock failed', err)
-            }
-            try {
-              editor.deleteShape(sh.id)
-            } catch (err) {
-              console.warn('[cleanup] delete failed', err)
-            }
+        if (editor.inputs.isPointing || editor.getPath().indexOf('draw.drawing') !== -1) {
+          if (maintainTry++ < 4) maintainTimerRef.t = setTimeout(runMaintain, 2500)
+          return
+        }
+        // 修复因极速切板/异常关闭留下 isComplete:false 的孤儿未完成笔迹（点已全部落盘，标完成即可正常烘焙进瓦片）
+        if (!editor.inputs.isPointing) {
+          const orphans = editor.getCurrentPageShapes().filter(
+            (sh) => (sh.type === 'draw' || sh.type === 'highlight') && (sh.props as { isComplete?: boolean })?.isComplete === false,
+          )
+          if (orphans.length) {
+            editor.run(() => {
+              editor.updateShapes(orphans.map((sh) => ({ id: sh.id, type: sh.type, props: { isComplete: true } })) as never)
+            }, { history: 'ignore' })
+            docVersionRef.current++
           }
         }
-      } catch {}
-    }, 400)
-    const cleanups = [
-      setupWheelZoom(editor),
-      setupMiddlePan(editor),
-      setupPenButtons(editor),
-      setupDots(editor),
-      setupEraserCursor(editor),
-      setupPenModeRelease(editor),
-      setupPenGestureGuard(editor),
-      mountInkCanvas(editor),
-      () => { clearInterval(compactTimer1); clearTimeout(compactTimer2); clearTimeout(compactTimer3) },
-      () => clearInterval(maskCleanupTimer),
-    ]
-    // 插件事件：形状变化（事件驱动，无常驻轮询）
-    try {
-      const unsub = editor.store.listen(
-        () => pluginRuntime.emit('shapesChange', { editor }),
-        { source: 'user', scope: 'document' },
-      )
-      cleanups.push(() => unsub())
-    } catch {}
-    return () => cleanups.forEach((c) => c())
+        const r = maintainEraseDataOnLoad(editor)
+        if (r.migratedMasks || r.removedEraseShapes || r.removedLegacyMarks) {
+          console.info(`[eraser] legacy maintenance migrated=${r.migratedMasks} removedEmptyErase=${r.removedEraseShapes}`)
+          // 迁移写入了擦痕形状，重启备份周期落盘新备份
+          docVersionRef.current++
+        }
+      } catch (err) { console.warn('[eraser] maintain failed', err) }
+    }
+    maintainTimerRef.t = setTimeout(runMaintain, 650)
+    cleanups.push(() => { if (maintainTimerRef.t) clearTimeout(maintainTimerRef.t) })
+
+    safeSetup('wheelZoom', () => setupWheelZoom(editor))
+    safeSetup('middlePan', () => setupMiddlePan(editor))
+    safeSetup('penButtons', () => setupPenButtons(editor))
+    safeSetup('dots', () => setupDots(editor))
+    safeSetup('eraserCursor', () => setupEraserCursor(editor))
+    safeSetup('penModeRelease', () => setupPenModeRelease(editor))
+    safeSetup('penGestureGuard', () => setupPenGestureGuard(editor))
+    safeSetup('inkCanvas', () => mountInkCanvas(editor))
+
+    // 插件事件 + 工具 id / 文档版本号同步（只监听真实 document 变化，空闲零开销）
+    safeSetup('storeListeners', () => {
+      const unsubDoc = editor.store.listen(() => {
+        docVersionRef.current++
+        pluginRuntime.emit('shapesChange', { editor })
+      }, { source: 'all', scope: 'document' })
+      const unsubSession = editor.store.listen(() => {
+        const id = editor.getCurrentToolId()
+        setToolId((prev) => (prev === id ? prev : id))
+      }, { scope: 'session' })
+      return () => { unsubDoc(); unsubSession() }
+    })
+
+    return () => {
+      if (editorRef.current === editor) { editorRef.current = null; editorBoardIdRef.current = null }
+      for (let i = cleanups.length - 1; i >= 0; i--) {
+        try { cleanups[i]() } catch {}
+      }
+    }
   }
 
   // 白板切换/列表变化 → 插件事件
@@ -869,26 +1087,26 @@ function App() {
     bridge.setAgentEnabled(agentEnabled).catch(() => {})
   }, [agentEnabled])
 
-  // Electron 自动备份:每 8 秒检查一次,白板内容/白板列表有变化才写盘
-  // (首次延迟 4 秒,避开白板切换后 tldraw 异步加载 IndexedDB 的空窗口)
+  // Electron 自动备份：监听 document 变更版本号（空闲时不做全库 JSON.stringify），仅在有变化且空闲时写盘
   useEffect(() => {
     const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
     if (!bridge) return
     let cancelled = false
+    let writing = false
     const doBackup = async () => {
+      if (cancelled || writing) return
       const ed = editorRef.current
-      if (!ed || cancelled) return
-      // 用户正在落笔/拖拽/编辑文字时不做快照序列化,避免写入卡顿;下个周期再备份
+      if (!ed || editorBoardIdRef.current !== currentId || currentIdRef.current !== currentId) return
+      const boardsJson = JSON.stringify(boards)
+      if (lastBackupVerRef.current === docVersionRef.current && lastBackupBoardsRef.current === boardsJson) return
       try {
         const inp = ed.inputs as unknown as { isPointing?: boolean; isDragging?: boolean; buttons?: Set<number> }
         if (inp.isPointing || inp.isDragging || (inp.buttons && inp.buttons.size > 0) || ed.getEditingShapeId()) return
       } catch {}
+      const verAtStart = docVersionRef.current
+      writing = true
       try {
         const snapshot = ed.store.getStoreSnapshot()
-        const snapJson = JSON.stringify(snapshot)
-        const boardsJson = JSON.stringify(boards)
-        const key = currentId + '|' + snapJson + '|' + boardsJson
-        if (key === lastBackupRef.current) return
         const res = await bridge.backup({
           format: 'dsh-whiteboard-backup-v1',
           savedAt: new Date().toISOString(),
@@ -899,16 +1117,21 @@ function App() {
         })
         if (cancelled) return
         if (res && res.ok) {
-          lastBackupRef.current = key
+          lastBackupVerRef.current = verAtStart
+          lastBackupBoardsRef.current = boardsJson
           setBackupStatus(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+        } else if (res && res.skipped) {
+          setBackupStatus('已启用空快照保护（未覆盖原备份）')
         } else {
           setBackupStatus('失败:' + ((res && res.error) || 'unknown'))
         }
       } catch (err) {
         if (!cancelled) setBackupStatus('失败:' + String(err))
+      } finally {
+        writing = false
       }
     }
-    const first = setTimeout(doBackup, 4000)
+    const first = setTimeout(doBackup, 5000)
     const timer = setInterval(doBackup, 8000)
     return () => {
       cancelled = true
@@ -917,54 +1140,45 @@ function App() {
     }
   }, [boards, currentId, current.name])
 
-  // Agent 友好导出:静默 1.5 秒后写 current.json / current.png / current.svg
-  // (给本机 DSH agent / MCP 读取画布内容与渲染图,不打扰绘制过程)
+  // Agent 画布导出：仅在内容/相机有变化且静默满 1.5s 后导出一次（不再每 700ms 全库序列化做 key）
   useEffect(() => {
     const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
     if (!bridge || !agentEnabled || typeof bridge.saveAgentExport !== 'function') return
     let cancelled = false
-    let lastKey = ''
+    let lastSig = ''
     let dirtyAt = 0
+    let lastExportedSig = ''
     let saving = false
     const tick = async () => {
       if (cancelled || saving) return
       const ed = editorRef.current
-      if (!ed) return
-      let key = ''
-      try {
-        const cam = ed.getCamera()
-        const sel = ed.getSelectedShapeIds().join(',')
-        key =
-          currentId +
-          '|' +
-          JSON.stringify(ed.store.getStoreSnapshot()) +
-          '|' +
-          `${cam.x.toFixed(2)},${cam.y.toFixed(2)},${cam.z.toFixed(4)}` +
-          '|' +
-          sel
-      } catch {
-        return
-      }
+      if (!ed || editorBoardIdRef.current !== currentId || currentIdRef.current !== currentId) return
+      try { if (ed.inputs.isPointing) return } catch {}
+      const cam = ed.getCamera()
+      const sel = ed.getSelectedShapeIds().join(',')
+      const sig = `${currentId}|${docVersionRef.current}|${cam.x.toFixed(1)},${cam.y.toFixed(1)},${cam.z.toFixed(3)}|${sel}`
       const now = Date.now()
-      if (key !== lastKey) {
-        lastKey = key
+      if (sig !== lastSig) {
+        lastSig = sig
         dirtyAt = now
         return
       }
-      if (!dirtyAt || now - dirtyAt < 1500) return
+      if (!dirtyAt || now - dirtyAt < 1500 || sig === lastExportedSig) return
       dirtyAt = 0
       saving = true
+      lastExportedSig = sig
       try {
         const exp = buildCanvasExport(ed, { boardId: currentId, boardName: current.name })
         const art = await renderCanvasArtifacts(ed)
+        if (cancelled || editorRef.current !== ed || currentIdRef.current !== currentId) return
         if (art.pngBase64) exp.artifacts.image = { format: 'png', width: art.width, height: art.height, file: 'current.png' }
         if (art.svg) exp.artifacts.svg = { format: 'svg', file: 'current.svg' }
         const res = await bridge.saveAgentExport({
           boardId: currentId,
           boardName: current.name,
           json: JSON.stringify(exp),
-          pngBase64: art.pngBase64,
-          svg: art.svg,
+          pngBase64: art.pngBase64 ?? undefined,
+          svg: art.svg ?? undefined,
           boards,
         })
         if (!cancelled) {
@@ -985,7 +1199,7 @@ function App() {
     }
   }, [boards, currentId, current.name, agentEnabled])
 
-  // Agent 写回:轮询命令队列,在用户未落笔时执行(与用户共用同一画布,一步可撤销)
+  // Agent 写回：仅处理认领的命令；严格绑定 boardId 与当前 editor，切板后立即停止对旧 ed 的写入
   useEffect(() => {
     const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
     if (!bridge || !agentEnabled || typeof bridge.pollAgentCommands !== 'function') return
@@ -994,7 +1208,7 @@ function App() {
     const tick = async () => {
       if (cancelled || busy) return
       const ed = editorRef.current
-      if (!ed) return
+      if (!ed || editorBoardIdRef.current !== currentId || currentIdRef.current !== currentId) return
       try {
         const inp = ed.inputs as unknown as { isPointing?: boolean; isDragging?: boolean; buttons?: Set<number> }
         if (inp.isPointing || inp.isDragging || (inp.buttons && inp.buttons.size > 0)) return
@@ -1005,14 +1219,35 @@ function App() {
         if (cancelled || !res || !res.ok || !Array.isArray(res.commands) || res.commands.length === 0) return
         for (const cmd of res.commands) {
           if (!cmd || !cmd.id) continue
+          if (editorRef.current !== ed || currentIdRef.current !== currentId) break
+          // 已认领但尚未执行前检查 MCP 超时撤回标记：若已撤回，主进程已顺手清理 processing 文件，直接跳过且不写晚到结果
+          if (typeof bridge.isAgentCommandCancelled === 'function') {
+            try {
+              const chk = await bridge.isAgentCommandCancelled(cmd.id)
+              if (chk && chk.cancelled) continue
+            } catch {}
+          }
+          if (editorRef.current !== ed || currentIdRef.current !== currentId) break
           let result: unknown
           try {
-            result = executeAgentCommand(ed, cmd)
+            if (typeof cmd.boardId === 'string' && cmd.boardId && cmd.boardId !== currentId) {
+              result = {
+                ok: false,
+                error: `BOARD_MISMATCH: 命令目标白板(${cmd.boardId})与当前活跃白板(${currentId})不一致，已拒绝写入`,
+                code: 'BOARD_MISMATCH',
+                targetBoardId: cmd.boardId,
+                activeBoardId: currentId,
+              }
+            } else {
+              result = executeAgentCommand(ed, cmd, {
+                isStillCurrent: () => !cancelled && editorRef.current === ed && currentIdRef.current === currentId,
+              })
+            }
           } catch (err) {
             result = { ok: false, error: String(err) }
           }
           try { await bridge.finishAgentCommand(cmd.id, result) } catch {}
-          if (!cancelled && (result as { ok?: boolean } | null)?.ok) {
+          if (!cancelled && editorRef.current === ed && (result as { ok?: boolean } | null)?.ok) {
             setAgentStatus('收到 AI 写入 · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }))
           }
         }
@@ -1028,21 +1263,46 @@ function App() {
     }
   }, [currentId, agentEnabled])
 
-  // 手动恢复当前白板的最近备份(确认后覆盖当前内容)
-  const restoreBackup = async () => {
+  // 手动恢复当前白板备份（'latest' 最近一份 / 'prev' 上一代）：先校验格式与对象数、保护当前内容备份、恢复后清空撤销栈
+  const restoreBackup = async (which: 'latest' | 'prev' = 'latest') => {
     const bridge = typeof window !== 'undefined' ? window.dshDesktop : undefined
     const ed = editorRef.current
-    if (!bridge || !ed) return
-    const res = await bridge.loadBackup(currentId)
+    if (!bridge || !ed || editorBoardIdRef.current !== currentId) return
+    const res = await bridge.loadBackup(currentId, which)
     if (!res || !res.ok || !res.payload) {
-      window.alert(`没有找到白板「${current.name}」的备份`)
+      window.alert(`没有找到白板「${current.name}」的${which === 'prev' ? '上一代（.prev）' : '最近'}备份`)
       return
     }
+    const snap = res.payload.snapshot as { store?: Record<string, { typeName?: string; type?: string }> } | undefined
+    if (!snap || typeof snap !== 'object' || !snap.store || typeof snap.store !== 'object') {
+      window.alert('备份文件格式不完整（缺少 snapshot.store），已取消恢复')
+      return
+    }
+    if (res.payload.boardId && res.payload.boardId !== currentId) {
+      window.alert(`该备份属于白板「${res.payload.boardId}」，不属于当前白板「${currentId}」，已拒绝跨板覆盖`)
+      return
+    }
+    const shapeCount = Object.values(snap.store).filter((r) => r && r.typeName === 'shape' && r.type !== 'dsh-erase').length
     const savedAt = res.payload.savedAt ? new Date(res.payload.savedAt).toLocaleString() : '未知时间'
-    if (!window.confirm(`将用备份(保存于 ${savedAt})覆盖白板「${current.name}」的当前内容,继续?`)) return
+    if (!window.confirm(`将用${which === 'prev' ? '上一代' : '最近'}备份覆盖白板「${current.name}」当前内容。
+备份保存时间：${savedAt}
+备份包含对象数：${shapeCount} 个
+（覆盖前会把当前内容自动另存一份保护备份，恢复后不可再按 Ctrl+Z 回到恢复前）
+继续?`)) return
     try {
+      // 覆盖前先把当前内容落一份安全备份（会轮转到 .prev/.prev2，方便后悔时找回当前状态）
+      const curSnap = ed.store.getStoreSnapshot()
+      const curNonEmpty = ed.getCurrentPageShapes().some((s) => s.type !== 'dsh-erase')
+      if (curNonEmpty) {
+        try {
+          await bridge.backup({ format: 'dsh-whiteboard-backup-v1', savedAt: new Date().toISOString(), boardId: currentId, boardName: current.name, boards, snapshot: curSnap })
+        } catch {}
+      }
       ed.store.loadStoreSnapshot(res.payload.snapshot as never)
-      lastBackupRef.current = ''
+      ed.clearHistory()
+      docVersionRef.current++
+      lastBackupVerRef.current = -1
+      try { ed.zoomToFit({ animation: { duration: 200 } }) } catch {}
       setBackupStatus('已恢复 ' + savedAt)
     } catch (err) {
       window.alert('恢复失败: ' + String(err))
@@ -1070,16 +1330,7 @@ function App() {
     setEraserSize(z)
     setEraserSizeState(z)
   }
-  // 轮询当前工具, 用于在激活橡皮时弹出工具选项面板(像画笔的样式面板一样)
-  useEffect(() => {
-    const t = setInterval(() => {
-      try {
-        const id = editorRef.current?.getCurrentToolId() || 'select'
-        setToolId((prev) => (prev === id ? prev : id))
-      } catch {}
-    }, 120)
-    return () => clearInterval(t)
-  }, [])
+
 
   // FPS 性能表(?fps 或工具栏 FPS 按钮):统计 rAF 帧率、平均帧间隔、最慢帧
   useEffect(() => {
@@ -1123,6 +1374,7 @@ function App() {
       <Tldraw
         key={currentId}
         persistenceKey={`offline-whiteboard-${currentId}`}
+        assetUrls={offlineAssetUrls}
         inferDarkMode
         shapeUtils={SHAPE_UTILS}
         tools={CUSTOM_TOOLS}
@@ -1137,7 +1389,7 @@ function App() {
               data-testid="dsh-eraser-mode-partial"
               aria-label="局部擦除"
               aria-pressed={eraserMode === 'partial'}
-              title="局部擦除：只擦圆环划过的墨迹，原笔迹不丢，可撤销恢复"
+              title="局部擦除：只擦圆环划过的墨迹；新写的字不会被老擦痕误擦，笔迹移动时擦痕跟随，可撤销恢复"
               onClick={() => changeEraserMode('partial')}
             >
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1297,10 +1549,18 @@ function App() {
                 <button
                   className="dsh-backup-btn"
                   data-testid="dsh-restore-backup"
-                  onClick={restoreBackup}
+                  onClick={() => { void restoreBackup('latest') }}
                   title="用最近一次自动备份恢复当前白板"
                 >
                   恢复最近备份
+                </button>
+                <button
+                  className="dsh-backup-btn"
+                  data-testid="dsh-restore-prev-backup"
+                  onClick={() => { void restoreBackup('prev') }}
+                  title="恢复上一代自动备份（.prev），最近备份出问题时备用"
+                >
+                  上一份
                 </button>
               </div>
               <div className="dsh-backup-status" data-testid="dsh-backup-status">
@@ -1323,13 +1583,13 @@ function App() {
                       className="dsh-backup-btn"
                       data-testid="dsh-agent-toggle"
                       onClick={toggleAgent}
-                      title="开启后允许本机 DSH agent 读取/写回画布；关闭时零后台开销"
+                      title="开启后允许本机 DSH agent 读取当前白板导出并写回画布（写入仅限 AI 自建形状，除非你明确授权）；关闭时不导出、不接收 AI 指令"
                     >
                       AI 协作：{agentEnabled ? '开' : '关'}
                     </button>
                   </div>
                   <div className="dsh-backup-status" data-testid="dsh-agent-status">
-                    {agentEnabled ? `Agent 视图${agentStatus ? ' · 上次 ' + agentStatus : ' …'}` : 'AI 协作已关闭（纯用户模式，零后台开销）'}
+                    {agentEnabled ? `Agent 视图${agentStatus ? ' · 上次 ' + agentStatus : ' …'}` : 'AI 协作已关闭（不导出画布、不执行 AI 写入指令）'}
                   </div>
                 </>
               )}
@@ -1344,19 +1604,19 @@ function App() {
             <div className="dsh-help-title">使用帮助 <button className="dsh-help-close" data-testid="dsh-help-close" onClick={() => setHelpOpen(false)}>×</button></div>
             <div className="dsh-help-sec">鼠标 / 画布</div>
             <div>中键拖拽 = 平移画布 · 滚轮 = 围绕光标平滑缩放 · 空格 + 拖拽 = 平移</div>
-            <div>工具栏 = 选择 / 画笔 / 橡皮 / 图形 / 箭头 / 文字 / 便签 / 图片。选中橡皮后右上角出现图标面板：橡皮图标=局部擦除（只擦划过的地方，原笔迹不丢）、垃圾桶图标=整笔擦除（碰到先变灰提示，松手整笔删除）、4 个圆点=橡皮大小 小(16px)/中(26px)/大(40px)/特大(58px)、闪电+开关=快速滑动放大；悬停图标可看说明。一次按下→拖动→抬起 = 一步撤销；整条被擦光会自动删除整条笔迹，不留遮罩</div>
+            <div>工具栏 = 选择 / 画笔 / 橡皮 / 图形 / 箭头 / 文字 / 便签 / 图片。选中橡皮后右上角出现图标面板：橡皮图标=局部擦除（只擦划过的墨迹，新写的字不被老擦痕误擦）、垃圾桶图标=整笔擦除（碰到先变灰提示，松手整笔删除）、4 个圆点=橡皮大小 小(16px)/中(26px)/大(40px)/特大(58px)、闪电+开关=快速滑动放大；悬停图标可看说明。一次按下→拖动→抬起 = 一步撤销；整条被擦光会自动删除整条笔迹，不留遮罩</div>
             <div className="dsh-help-sec">数位笔(Windows Ink)</div>
             <div>靠近笔尖键按住 = 画笔 · 靠后键按住 = 套索框选 · 两键同按 = 平移 · 笔尾 = 橡皮</div>
             <div>也可在驱动里映射 Ctrl+Alt+1(画笔) / Ctrl+Alt+2(框选);落笔中误触不会打断。鼠标和数位笔可混用：鼠标移动/按下会自动退出防误触的 pen mode，左键选择/涂鸦/点击正常；再落笔时防误触自动恢复</div>
             <div className="dsh-help-sec">入口</div>
             <div>左上角三横杠菜单：白板与备份、插件管理、命令面板、专注模式、切换背景、帮助；FPS 按钮在左上</div>
-            <div>画布用久了：新白板记一个新草稿，旧板留在列表里不占运行性能；单板超过 800 个形状会在画布体检里提示分板。启动时会自动压缩旧遮罩数据、清理“整条已擦光”的残留形状</div>
+            <div>画布用久了：新白板记一个新草稿，旧板留在列表里不占运行性能；单板超过 800 个形状会在画布体检里提示分板。局部擦除会自动删除被完全擦光的笔迹原对象（一步撤销可恢复），空擦不留痕迹</div>
             <div className="dsh-help-sec">通用快捷键</div>
             <div>Ctrl+Z / Ctrl+Shift+Z = 撤销 / 重做 · Del = 删除选中 · Ctrl+D = 复制 · Esc = 取消选择</div>
             <div className="dsh-help-sec">命令面板 / 插件 / 自制模板</div>
             <div>Ctrl+K = 命令面板（核心命令、专注模式、插件命令与用户自制模板）；Ctrl+Shift+F = 专注模式。左上方三横杠 →「插件管理…」可打开插件文件夹与重载。用户模板写法见 docs/插件开发.md 与 plugins-examples/my-template.js，装好后用 Ctrl+K 搜索模板名调用</div>
             <div className="dsh-help-sec">Agent / DSH</div>
-            <div>AI 协作默认关闭（零后台）。在「白板与备份…」底部打开「AI 协作：开」后，软件会导出当前画布 current.json/png/svg 并心跳，DSH 通过 MCP 工具 whiteboard_canvas 读写同一块白板：读结构/图片，写便签、文字、图形、箭头、自由笔迹，update 改已有便签，delete/clear_agent 清理 AI 自己写的内容；写入可 Ctrl+Z 撤销</div>
+            <div>AI 协作默认关闭（关闭时不导出画布、不执行 AI 写入指令）。在「白板与备份…」底部打开「AI 协作：开」后，软件会导出当前画布 current.json/png/svg 并心跳，DSH 通过 MCP 工具 whiteboard_canvas 读写同一块白板：读结构/图片，写便签、文字、图形、箭头、自由笔迹，update/delete 默认只能改删 AI 自己写入的形状（用户已锁定形状绝不动），clear_agent 清理全部 AI 写入内容；写入绑定当前白板并支持一步 Ctrl+Z 撤销</div>
             <div className="dsh-help-sec">其他</div>
             <div>完整说明书: docs/使用说明书.md · 浏览器版地址后加 ?pdebug 可显示笔事件原始值</div>
           </div>

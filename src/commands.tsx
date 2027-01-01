@@ -64,7 +64,7 @@ export function DshMainMenu(props: TLUiMainMenuProps) {
         />
         <TldrawUiMenuItem
           id="dsh-render-mode"
-          label={renderMode === 'canvas' ? '墨迹引擎：Canvas 瓦片（点击切到 SVG 矢量）' : '墨迹引擎：SVG 矢量·默认（点击切到 Canvas）'}
+          label={renderMode === 'canvas' ? '墨迹引擎：Canvas 瓦片（点击切到 SVG 矢量）' : '墨迹引擎：SVG 矢量（点击切到 Canvas）'}
           onSelect={toggleRenderMode}
         />
         <TldrawUiMenuItem id="dsh-help" label="帮助…" onSelect={() => dispatchUiAction('help')} />

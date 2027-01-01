@@ -14,8 +14,10 @@ import {
   type TemplateDefinition,
   type ToolbarButtonDefinition,
 } from './types'
+export type { AppBridge, PluginAPI } from './types'
 
 const DISABLED_KEY = 'dsh-plugins-disabled-v1'
+const LOAD_WATCHDOG_KEY = 'dsh-plugin-load-watchdog-v1'
 
 type InternalRecord = PluginRecord & {
   def?: PluginDefinition
@@ -33,6 +35,7 @@ class Scope {
   source: 'builtin' | 'local'
   file?: string
   implicitPluginId: string | null = null
+  currentPluginId: string | null = null
   hasDeclared = false
   pluginIds = new Set<string>()
   constructor(key: string, source: 'builtin' | 'local', file?: string) {
@@ -54,6 +57,18 @@ function readDisabled(): Set<string> {
 
 function writeDisabled(set: Set<string>) {
   try { localStorage.setItem(DISABLED_KEY, JSON.stringify([...set])) } catch {}
+}
+
+function writeLoadWatchdog(files: string[]): void {
+  try { localStorage.setItem(LOAD_WATCHDOG_KEY, JSON.stringify({ startedAt: Date.now(), files })) } catch {}
+}
+
+function clearLoadWatchdog(): void {
+  try { localStorage.removeItem(LOAD_WATCHDOG_KEY) } catch {}
+}
+
+function readLoadWatchdog(): string | null {
+  try { return localStorage.getItem(LOAD_WATCHDOG_KEY) } catch { return null }
 }
 
 export function isPluginDisabled(key: string): boolean {
@@ -105,6 +120,7 @@ export class PluginRuntime {
   private bridge: AppBridge | null = null
   private activePanelId: string | null = null
   private focusMode = false
+  private reloadChain: Promise<unknown> = Promise.resolve()
   localErrors: Record<string, string> = {}
 
   /* ---------- 订阅/通知（供 React 轻量刷新） ---------- */
@@ -166,21 +182,42 @@ export class PluginRuntime {
 
   apiForScope(scope: Scope): PluginAPI {
     const activePluginId = () =>
-      scope.hasDeclared ? scope.currentPluginId ?? scope.key : scope.implicitPluginId ?? scope.key
-    const attach = <T,>(map: Map<string, Owned<T>>, def: T & { id: string }) => {
+      scope.currentPluginId ?? scope.implicitPluginId ?? scope.key
+    const rejectConflict = (existing: { scope: Scope }, id: string) => {
+      const msg = existing.scope.source === 'builtin'
+        ? '注册被拒绝：id 已被内置功能占用 ' + id
+        : '注册被拒绝：id 已被其他插件占用 ' + id
+      console.warn('[plugins] ' + msg, { id, existingScope: existing.scope.key, incomingScope: scope.key })
+      showToast(msg)
+    }
+    const attach = <T,>(map: Map<string, Owned<T>>, def: T & { id: string }): boolean => {
       if (!def || typeof def.id !== 'string' || !def.id) throw new Error('缺少 id')
+      const existing = map.get(def.id)
+      // 跨作用域不允许覆盖：内置功能与其它插件已占用的 id 受保护；同一作用域内重复注册允许更新
+      if (existing && existing.scope !== scope) {
+        rejectConflict(existing, def.id)
+        return false
+      }
       const pluginId = activePluginId()
       map.set(def.id, { def, scope, pluginId })
       this.notify()
+      return true
     }
     return {
       version: PLUGINS_API_VERSION,
       registerPlugin: (def) => this.registerPlugin(def, scope),
-      registerCommand: (def) => attach(this.commands, def),
-      registerToolbarButton: (def) => attach(this.buttons, def),
-      registerPanel: (def) => attach(this.panels, def),
+      registerCommand: (def) => { attach(this.commands, def) },
+      registerToolbarButton: (def) => { attach(this.buttons, def) },
+      registerPanel: (def) => { attach(this.panels, def) },
       registerTemplate: (def) => {
-        attach(this.templates, def)
+        if (!def || typeof def.id !== 'string' || !def.id) throw new Error('缺少 id')
+        // 模板会自动注册同名命令：先检查命令 id 是否已被其它作用域占用（含内置命令）
+        const existingCmd = this.commands.get(def.id)
+        if (existingCmd && existingCmd.scope !== scope) {
+          rejectConflict(existingCmd, def.id)
+          return
+        }
+        if (!attach(this.templates, def)) return
         // 用户自制模板自动进入命令面板（category「我的模板」），无需再手写一条命令
         if (!this.commands.has(def.id)) {
           attach(this.commands, {
@@ -208,6 +245,7 @@ export class PluginRuntime {
       on: (event, handler) => this.on(event, handler, scope, activePluginId()),
       emit: (event, payload) => this.emit(event, payload),
       getEditor: () => this.getEditor(),
+      getBridge: () => this.getBridge(),
       getContext: () => this.getContext(),
       toast: showToast,
       openPanel: (id) => this.openPanel(id),
@@ -223,7 +261,7 @@ export class PluginRuntime {
       setPluginEnabled: (id, enabled) => this.setPluginEnabled(id, enabled),
       reloadLocalPlugins: () => this.reloadLocalPlugins(),
       openPluginsFolder: () => {
-        const bridge = this.bridge as unknown as { openPluginsFolder?: () => void } | null
+        const bridge = this.bridge
         if (typeof bridge?.openPluginsFolder === 'function') bridge.openPluginsFolder()
         else showToast('仅在桌面版可用')
       },
@@ -240,21 +278,37 @@ export class PluginRuntime {
     if (!def || typeof def.id !== 'string' || !def.id || typeof def.setup !== 'function') {
       throw new Error('插件需要 id 与 setup(api)')
     }
+    // 通过全局 API（publicAPI / window.dshPlugins）注册的插件归入独立的 builtin:<id> 作用域，
+    // 不再占用共享的 'global' 作用域（全局 API 直接注册的命令等仍归 'global'）。
+    if (scope.key === 'global') scope = this.ensureScope(`builtin:${def.id}`, 'builtin')
+
+    const existingScope = [...this.scopes.values()].find((s) => s.pluginIds.has(def.id) || s.implicitPluginId === def.id)
+    if (existingScope && existingScope !== scope) {
+      const msg = '注册被拒绝：插件 id 已被占用 ' + def.id
+      console.warn('[plugins] ' + msg, { existingScope: existingScope.key, incomingScope: scope.key })
+      showToast(msg)
+      return
+    }
+    // 即使该内置插件本次因被禁用而跳过加载，也要缓存定义，保证之后能重新启用
+    if (scope.source === 'builtin') this.builtinDefs.set(def.id, def)
     if (isPluginDisabled(def.id) || isPluginDisabled(scope.key)) return
-    if (this.plugins.has(def.id)) this.unregisterPlugin(def.id, false)
+    if (this.plugins.has(def.id)) {
+      this.unregisterPlugin(def.id, false)
+      // unregisterPlugin 在插件是作用域内唯一成员时会移除该作用域；重新挂回原对象保持注册连续
+      if (scope.key !== 'global' && this.scopes.get(scope.key) !== scope) this.scopes.set(scope.key, scope)
+    }
 
     // 本地脚本先直接调用 registerCommand 再调用 registerPlugin 时，把先前注册归到正式插件名下
     if (!scope.hasDeclared && scope.implicitPluginId && this.plugins.has(scope.implicitPluginId)) {
       const implicit = scope.implicitPluginId
-      for (const [k, v] of this.commands) if (v.scope === scope && v.pluginId === implicit) v.pluginId = def.id
-      for (const [k, v] of this.buttons) if (v.scope === scope && v.pluginId === implicit) v.pluginId = def.id
-      for (const [k, v] of this.panels) if (v.scope === scope && v.pluginId === implicit) v.pluginId = def.id
-      for (const [k, v] of this.templates) if (v.scope === scope && v.pluginId === implicit) v.pluginId = def.id
+      for (const v of this.commands.values()) if (v.scope === scope && v.pluginId === implicit) v.pluginId = def.id
+      for (const v of this.buttons.values()) if (v.scope === scope && v.pluginId === implicit) v.pluginId = def.id
+      for (const v of this.panels.values()) if (v.scope === scope && v.pluginId === implicit) v.pluginId = def.id
+      for (const v of this.templates.values()) if (v.scope === scope && v.pluginId === implicit) v.pluginId = def.id
       for (const l of this.listeners) if (l.scope === scope && l.pluginId === implicit) l.pluginId = def.id
       this.plugins.delete(implicit)
     }
     scope.hasDeclared = true
-    scope.currentPluginId = def.id
     scope.pluginIds.add(def.id)
 
     const rec: InternalRecord = {
@@ -268,13 +322,17 @@ export class PluginRuntime {
       def,
     }
     this.plugins.set(def.id, rec)
-    if (scope.source === 'builtin') this.builtinDefs.set(def.id, def)
+    const prevPluginId = scope.currentPluginId
+    scope.currentPluginId = def.id
     try {
       const cleanup = def.setup(this.apiForScope(scope))
       if (typeof cleanup === 'function') rec.cleanup = cleanup
     } catch (err) {
       rec.error = String(err)
       showToast(`插件「${rec.name}」初始化失败：${rec.error}`)
+    } finally {
+      // setup 期间注册的命令/面板/模板/监听器按调用时刻归属 def.id；返回后恢复作用域原状态
+      scope.currentPluginId = prevPluginId
     }
     this.notify()
   }
@@ -282,18 +340,23 @@ export class PluginRuntime {
   unregisterPlugin(id: string, disabled = false): void {
     const rec = this.plugins.get(id)
     if (!rec) return
-    const scope = [...this.scopes.values()].find((s) => s.pluginIds.has(id))
+    const affectedScopes = [...this.scopes.values()].filter((s) => s.pluginIds.has(id) || s.implicitPluginId === id)
     if (disabled) setPluginDisabled(id, true)
     try { rec.cleanup?.() } catch {}
-    for (const l of this.listeners) {
+    for (const l of this.listeners.slice()) {
       if (l.pluginId === id && l.event === 'dispose') {
         try { l.handler({ pluginId: id, reason: disabled ? 'disabled' : 'unloaded' }) } catch {}
       }
     }
     this.removeByPluginId(id)
-    if (scope) {
+    for (const scope of affectedScopes) {
       scope.pluginIds.delete(id)
-      if (scope.source === 'builtin') this.scopes.delete(scope.key)
+      // 共享的 'global' 作用域永不删除；非共享作用域在最后一个插件卸载后清理并移除
+      if (scope.key !== 'global' && scope.pluginIds.size === 0) {
+        this.removeByScope(scope)
+        if (scope.implicitPluginId) this.plugins.delete(scope.implicitPluginId)
+        this.scopes.delete(scope.key)
+      }
     }
     this.plugins.delete(id)
     this.notify()
@@ -301,21 +364,24 @@ export class PluginRuntime {
 
   setPluginEnabled(id: string, enabled: boolean): void {
     const rec = this.plugins.get(id)
-    setPluginDisabled(id, !enabled)
     if (!enabled) {
+      setPluginDisabled(id, true)
       if (rec) this.unregisterPlugin(id, false)
       this.notify()
       return
     }
-    if (rec?.source === 'local' && rec.file) {
-      this.loadLocalPlugin(rec.file, undefined, true)
-    } else if (rec?.def) {
-      this.registerPlugin(rec.def)
-    } else if (id.startsWith('local:')) {
-      this.loadLocalPlugin(id.slice(6), undefined, true)
+    setPluginDisabled(id, false)
+    if (rec) {
+      // 已经加载的插件无需重复 setup
+      this.notify()
+      return
+    }
+    if (id.startsWith('local:')) {
+      void this.loadLocalPluginFromBridge(id.slice(6))
     } else {
       const def = this.builtinDefs.get(id)
-      if (def) this.registerPlugin(def)
+      // 内置插件重新启用：固定回到它最初的 builtin:<id> 作用域
+      if (def) this.registerPlugin(def, this.ensureScope(`builtin:${def.id}`, 'builtin'))
     }
     this.notify()
   }
@@ -335,18 +401,21 @@ export class PluginRuntime {
   }
 
   disposeScope(scope: Scope): void {
-    // 通知本作用域插件释放资源
-    for (const l of this.listeners) {
+    // 通知本作用域插件释放资源（快照遍历：dispose 回调里调用 off 修改监听器也安全）
+    for (const l of this.listeners.slice()) {
       if (l.scope === scope && l.event === 'dispose') {
         try { l.handler({ reason: 'unload' }) } catch {}
       }
     }
-    for (const id of scope.pluginIds) {
+    for (const id of [...scope.pluginIds]) {
       try { this.plugins.get(id)?.cleanup?.() } catch {}
       this.plugins.delete(id)
     }
+    if (scope.implicitPluginId) this.plugins.delete(scope.implicitPluginId)
     this.removeByScope(scope)
-    this.scopes.delete(scope.key)
+    scope.pluginIds.clear()
+    // 共享的 'global' 作用域永不删除
+    if (scope.key !== 'global') this.scopes.delete(scope.key)
     this.notify()
   }
 
@@ -368,7 +437,8 @@ export class PluginRuntime {
         if (rec) rec.error = String(err)
       }
     }
-    this.notify()
+    // 仅注册表刷新事件通知 React 订阅者；shapesChange 等高频画布事件不再触发顶层 App 重渲染
+    if (event === 'runtimeRefresh') this.notify()
   }
 
   /* ---------- 查询 ---------- */
@@ -408,6 +478,7 @@ export class PluginRuntime {
       showToast(`未找到命令：${id}`)
       return
     }
+    const panelBefore = this.activePanelId
     try {
       const r = cmd.def.run(this.getContext())
       if (r && typeof (r as Promise<unknown>).catch === 'function') {
@@ -416,7 +487,8 @@ export class PluginRuntime {
     } catch (err) {
       showToast(`命令执行失败：${String(err)}`)
     }
-    this.notify()
+    // 普通命令不再无条件触发顶层重渲染；只有打开了/关闭了面板才需要刷新
+    if (this.activePanelId !== panelBefore) this.notify()
   }
 
   /* ---------- 面板 / 专注模式 ---------- */
@@ -443,6 +515,36 @@ export class PluginRuntime {
   isFocusMode(): boolean { return this.focusMode }
 
   /* ---------- 本地插件加载 ---------- */
+  private getLocalBridge(): LocalPluginBridge | undefined {
+    return typeof window !== 'undefined' ? (window as unknown as { dshDesktop?: LocalPluginBridge }).dshDesktop : undefined
+  }
+
+  private async loadLocalPluginFromBridge(file: string): Promise<boolean> {
+    const bridge = this.getLocalBridge()
+    if (!bridge || typeof bridge.listPlugins !== 'function') {
+      showToast('仅在桌面版可用')
+      return false
+    }
+    try {
+      const res = await bridge.listPlugins()
+      const item = res && res.ok && Array.isArray(res.plugins)
+        ? res.plugins.find((p) => p && p.file === file)
+        : undefined
+      if (!item) {
+        showToast(`未找到本地插件：${file}`)
+        this.notify()
+        return false
+      }
+      const ok = this.loadLocalPlugin(file, item.source, true)
+      this.notify()
+      return ok
+    } catch (err) {
+      showToast('加载本地插件失败：' + String(err))
+      this.notify()
+      return false
+    }
+  }
+
   private makeLocalScope(file: string): Scope {
     const key = `local:${file}`
     const scope = this.ensureScope(key, 'local', file)
@@ -505,12 +607,41 @@ export class PluginRuntime {
     }
   }
 
-  async reloadLocalPlugins(): Promise<{ loaded: number; errors: number }> {
-    for (const [key, scope] of this.scopes) {
+  /**
+   * 重新扫描并加载本地插件。多次调用会排队串行执行，避免并发 dispose/load 交错打乱作用域。
+   * 手动重载不受看门狗拦截（用于异常中断后的恢复）；启动自动加载请用 autoLoadLocalPlugins()。
+   */
+  reloadLocalPlugins(_initial = false): Promise<{ loaded: number; errors: number }> {
+    const runReload = () => this.doReloadLocalPlugins()
+    const next = this.reloadChain.then(runReload, runReload)
+    this.reloadChain = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  /**
+   * 启动时的本地插件自动加载入口：
+   * 若上次加载批处理留下的看门狗标记仍在（说明上次执行中断/卡死），跳过本次自动加载并清除标记，
+   * 让用户仍能进入白板；需要时可在插件管理器中手动「重新加载插件」。
+   */
+  async autoLoadLocalPlugins(): Promise<{ loaded: number; errors: number }> {
+    const marker = readLoadWatchdog()
+    if (marker !== null) {
+      clearLoadWatchdog()
+      let detail: unknown = marker
+      try { detail = JSON.parse(marker) } catch {}
+      console.warn('[plugins] 检测到上次加载本地插件未正常结束，已跳过本次自动加载', detail)
+      showToast('检测到上次加载本地插件后异常中断，本次已暂停自动加载；如需启用请在插件管理中手动点击「重新加载插件」')
+      return { loaded: 0, errors: 0 }
+    }
+    return this.reloadLocalPlugins()
+  }
+
+  private async doReloadLocalPlugins(): Promise<{ loaded: number; errors: number }> {
+    for (const scope of [...this.scopes.values()]) {
       if (scope.source === 'local') this.disposeScope(scope)
     }
     this.localErrors = {}
-    const bridge = typeof window !== 'undefined' ? (window as unknown as { dshDesktop?: LocalPluginBridge }).dshDesktop : undefined
+    const bridge = this.getLocalBridge()
     if (!bridge || typeof bridge.listPlugins !== 'function') {
       this.notify()
       return { loaded: 0, errors: 0 }
@@ -523,10 +654,20 @@ export class PluginRuntime {
         return { loaded: 0, errors: 1 }
       }
       let loaded = 0, errors = 0
-      for (const p of res.plugins) {
-        if (!p || !p.file) continue
-        const ok = this.loadLocalPlugin(p.file, p.source)
-        ok ? loaded++ : errors++
+      const files = res.plugins.filter((p) => p && p.file).map((p) => p.file)
+      // 启动看门狗：批处理开始前写入，正常结束（含单文件抛错被捕获）后清除；
+      // 若某个脚本死循环把渲染进程卡死/被杀，标记会残留到下次启动。
+      writeLoadWatchdog(files)
+      try {
+        for (const p of res.plugins) {
+          if (!p || !p.file) continue
+          // 被禁用的本地文件直接跳过，不计入失败
+          if (isPluginDisabled(`local:${p.file}`)) continue
+          const ok = this.loadLocalPlugin(p.file, p.source)
+          ok ? loaded++ : errors++
+        }
+      } finally {
+        clearLoadWatchdog()
       }
       this.notify()
       return { loaded, errors }

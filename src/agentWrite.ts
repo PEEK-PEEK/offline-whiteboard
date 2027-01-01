@@ -1,7 +1,22 @@
 // 执行 agent 写入命令:在白板上添加/删除形状,一步可撤销,不打断用户当前笔画
-import type { Editor } from 'tldraw'
+import type { Editor, TLShapeId } from 'tldraw'
 
 type AgentItem = Record<string, unknown>
+type AgentShapeLike = {
+  id: TLShapeId
+  type: string
+  x: number
+  y: number
+  rotation: number
+  opacity: number
+  isLocked?: boolean
+  meta?: Record<string, unknown>
+  props: Record<string, unknown>
+}
+const isAgentOwnedShape = (s: { meta?: Record<string, unknown> }): boolean => {
+  const meta = s.meta
+  return !!(meta && typeof meta === 'object' && meta.dshAgent)
+}
 
 const VALID_COLORS = new Set([
   'black', 'grey', 'blue', 'light-blue', 'yellow', 'orange', 'green', 'light-green', 'red', 'light-red', 'violet', 'light-violet', 'white',
@@ -46,6 +61,30 @@ function validateItems(items: unknown): { ok: true; items: AgentItem[] } | { ok:
     const it = items[i] as AgentItem | null
     if (!it || typeof it !== 'object') return { ok: false, error: `items[${i}] 不是对象` }
     const op = str(it.op)
+    if (typeof it.text === 'string' && it.text.length > 10000) return { ok: false, error: `items[${i}] text 过长(最多 10000 字符)` }
+    if (typeof it.label === 'string' && it.label.length > 10000) return { ok: false, error: `items[${i}] label 过长(最多 10000 字符)` }
+    if (typeof it.fontFamily === 'string' && it.fontFamily.length > 120) return { ok: false, error: `items[${i}] fontFamily 过长(最多 120 字符)` }
+    const wVal = num(it.w)
+    if (wVal != null && wVal > 20000) return { ok: false, error: `items[${i}] w 不能超过 20000` }
+    const hVal = num(it.h)
+    if (hVal != null && hVal > 20000) return { ok: false, error: `items[${i}] h 不能超过 20000` }
+    const fontSizeVal = num(it.fontSize)
+    if (fontSizeVal != null && (fontSizeVal < 12 || fontSizeVal > 600)) {
+      return { ok: false, error: `items[${i}] fontSize 超出范围(12~600)` }
+    }
+    for (const k of ['x', 'y', 'x1', 'y1', 'x2', 'y2']) {
+      const v = num(it[k])
+      if (v != null && Math.abs(v) > 1e7) return { ok: false, error: `items[${i}] ${k} 超出坐标范围(|${k}|<=1e7)` }
+    }
+    for (const arrKey of ['from', 'to']) {
+      const arr = it[arrKey]
+      if (Array.isArray(arr)) {
+        for (let k = 0; k < 2; k++) {
+          const v = num(arr[k])
+          if (v != null && Math.abs(v) > 1e7) return { ok: false, error: `items[${i}] ${arrKey}[${k}] 超出坐标范围(|坐标|<=1e7)` }
+        }
+      }
+    }
     if (op === 'note' || op === 'text') {
       if (typeof it.text !== 'string' || it.text.trim() === '') return { ok: false, error: `items[${i}](${op}) 需要非空 text` }
       if (num(it.x) == null || num(it.y) == null) return { ok: false, error: `items[${i}](${op}) 需要数字 x, y` }
@@ -94,7 +133,7 @@ function skeletonChainsFromLine(
   line: string,
   internalFontSize: number,
   fontFamily: string,
-): { chains: { points: { x: number; y: number }[] }[]; pad: number; width: number; height: number } {
+): { chains: { points: { x: number; y: number; p: number }[] }[]; pad: number; width: number; height: number } {
   const measure = document.createElement('canvas').getContext('2d')
   if (!measure) throw new Error('canvas unavailable')
   measure.font = `${internalFontSize}px ${fontFamily}`
@@ -338,7 +377,10 @@ function brushTextStrokes(
   return { count }
 }
 
-export function executeAgentCommand(editor: Editor, command: { id?: string; items?: unknown }) {
+export function executeAgentCommand(editor: Editor, command: { id?: string; items?: unknown }, opts?: { isStillCurrent?: () => boolean }) {
+  if (opts?.isStillCurrent && !opts.isStillCurrent()) {
+    return { ok: false, error: '当前白板已切换，已拒绝跨白板写入' }
+  }
   const checked = validateItems(command.items)
   if (!checked.ok) return { ok: false, error: checked.error }
   const items = checked.items
@@ -360,6 +402,10 @@ export function executeAgentCommand(editor: Editor, command: { id?: string; item
   const snapshotBefore = new Set(beforeIds)
   try {
     for (let i = 0; i < items.length; i++) {
+      if (i > 0 && i % 10 === 0 && opts?.isStillCurrent && !opts.isStillCurrent()) {
+        errors.push({ index: i, error: '当前白板已切换，已中止后续操作' })
+        break
+      }
       const it = items[i]
       const op = str(it.op)
       try {
@@ -524,9 +570,13 @@ export function executeAgentCommand(editor: Editor, command: { id?: string; item
             })
           }
         } else if (op === 'update') {
-          const id = str(it.id)
-          const shape = editor.getShape(id as never) as unknown as { id: string; type: string; x: number; y: number; rotation: number; opacity: number; props: Record<string, unknown> } | undefined
+          const id = str(it.id) as TLShapeId
+          const shape = editor.getShape(id) as unknown as AgentShapeLike | undefined
           if (!shape) throw new Error(`形状不存在: ${id}`)
+          if (shape.isLocked) throw new Error('形状已锁定，AI 不允许修改/删除（请用户先解锁）')
+          if (!isAgentOwnedShape(shape) && it.allowUserShapes !== true) {
+            throw new Error(`拒绝修改/删除非 AI 创建的用户形状 ${id}；如用户已明确同意，请在该项传 allowUserShapes:true`)
+          }
           const partial: Record<string, unknown> = { id: shape.id, type: shape.type }
           if (num(it.x) != null) partial.x = num(it.x)
           if (num(it.y) != null) partial.y = num(it.y)
@@ -536,21 +586,36 @@ export function executeAgentCommand(editor: Editor, command: { id?: string; item
           const has = (k: string) => Object.prototype.hasOwnProperty.call(shape.props || {}, k)
           if (it.color != null && has('color')) props.color = colorOf(it.color, String(shape.props.color || 'black'))
           if (it.size != null && has('size')) props.size = sizeOf(it.size, String(shape.props.size || 'm'))
-          if (num(it.w) != null && has('w') && shape.type !== 'image') props.w = num(it.w)
-          if (num(it.h) != null && has('h') && shape.type !== 'image') props.h = num(it.h)
+          if (num(it.w) != null && has('w') && shape.type !== 'image') props.w = Math.max(1, Math.min(20000, num(it.w) ?? 1))
+          if (num(it.h) != null && has('h') && shape.type !== 'image') props.h = Math.max(1, Math.min(20000, num(it.h) ?? 1))
           if (it.fill != null && has('fill')) props.fill = VALID_FILL.has(str(it.fill)) ? str(it.fill) : 'none'
           if (it.dash != null && has('dash')) props.dash = str(it.dash)
           if (typeof it.text === 'string') {
-            if (has('richText')) props.richText = richTextDoc(it.text)
-            else if (has('text')) props.text = it.text
+            const clippedText = it.text.length > 10000 ? it.text.slice(0, 10000) : it.text
+            if (has('richText')) props.richText = richTextDoc(clippedText)
+            else if (has('text')) props.text = clippedText
           }
           if (Object.keys(props).length) partial.props = props
           editor.updateShape(partial as never)
           if (!updatedIds.includes(id)) updatedIds.push(id)
         } else if (op === 'delete') {
           const ids = (it.ids as string[])
-          const existing = ids.filter((id) => !!editor.getShape(id))
-          if (existing.length) { editor.deleteShapes(existing); deletedIds.push(...existing) }
+          const allowed: TLShapeId[] = []
+          for (const rawId of ids) {
+            const id = rawId as TLShapeId
+            try {
+              const shape = editor.getShape(id) as unknown as AgentShapeLike | undefined
+              if (!shape) continue
+              if (shape.isLocked) throw new Error('形状已锁定，AI 不允许修改/删除（请用户先解锁）')
+              if (!isAgentOwnedShape(shape) && it.allowUserShapes !== true) {
+                throw new Error(`拒绝修改/删除非 AI 创建的用户形状 ${rawId}；如用户已明确同意，请在该项传 allowUserShapes:true`)
+              }
+              allowed.push(id)
+            } catch (err) {
+              errors.push({ index: i, error: err instanceof Error ? err.message : String(err) })
+            }
+          }
+          if (allowed.length) { editor.deleteShapes(allowed); deletedIds.push(...allowed) }
         } else if (op === 'clear_agent') {
           const agentIds = editor
             .getCurrentPageShapes()
@@ -567,7 +632,6 @@ export function executeAgentCommand(editor: Editor, command: { id?: string; item
     for (const s of after) {
       if (!snapshotBefore.has(s.id) && !createdIds.includes(s.id)) createdIds.push(s.id)
     }
-    if (createdIds.length === 0 && errors.length > 0) throw new Error(errors.map((e) => `#${e.index}: ${e.error}`).join('; '))
   } finally {
     try {
       if (markId && typeof anyEd.history?.squashToMark === 'function') anyEd.history.squashToMark(markId)

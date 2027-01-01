@@ -2,7 +2,7 @@
 
 「离线白板」把当前画布导出到本机，并通过一个零依赖 MCP server（`agent/whiteboard-mcp.mjs`）供 DSH agent 读取与写回。所有数据留在 `%APPDATA%\离线白板\agent\`，**不联网、不上传、不写其他白板**。
 
-> **默认关闭**：AI 协作开关默认关。只有你主动打开它，软件才会写心跳、导出 `current.json/png/svg` 并轮询 AI 命令；关闭时零后台开销，AI 写入会直接报错。
+> **默认关闭**：AI 协作开关默认关。只有你主动打开它，软件才会写心跳、导出 `current.json/png/svg` 并轮询 AI 命令；关闭时面板如实显示「AI 协作已关闭（不导出画布、不执行 AI 写入指令）」，AI 写入会直接报错。
 
 ---
 
@@ -11,7 +11,7 @@
 ### 1.1 安装并运行「离线白板」
 
 - 本机开发版：`software\离线白板\离线白板.exe`（或 `dist/index.html` 浏览器打开，但**浏览器模式没有桌面桥接，不支持 AI 写回**）。
-- 确认能在「▦ 我的白板」面板看到你的白板列表。
+- 确认能在左上角三横杠菜单 →「白板与备份…」面板看到你的白板列表。
 
 ### 1.2 在 DSH 安装本地插件 bundle
 
@@ -25,10 +25,10 @@
 
 ### 1.3 打开 AI 协作开关
 
-1. 点左上「▦ 我的白板」打开白板面板。
+1. 点左上角三横杠菜单 →「白板与备份…」打开白板面板。
 2. 拉到底部，点 `AI 协作：关` → 变成 `AI 协作：开`。
 3. 等约 1.5~2 秒：软件开始每 2 秒写 `app-heartbeat.json`，画布静默 1.5 秒后导出 `current.json` / `current.png` / `current.svg`。
-4. **新开一个 DSH 会话**，让 MCP 工具 `mcp__whiteboard__whiteboard_canvas` 挂载到当前会话（老会话可能看不到新加的 MCP 工具）。升级到 v1.2.0（新增 prompts / resources / `mode:"outline"`）后，若当前会话的 MCP 子进程仍是旧版，**需重启 DSH 或新开会话**才会重新加载 `whiteboard-mcp.mjs`。
+4. **新开一个 DSH 会话**，让 MCP 工具 `mcp__whiteboard__whiteboard_canvas` 挂载到当前会话（老会话可能看不到新加的 MCP 工具）。升级 MCP 服务器 / bundle（例如当前 `1.3.0`：新增权限边界、`boardId` 绑定、prompts / resources / `mode:"outline"`）后，若当前会话的 MCP 子进程仍是旧版，**需重启 DSH 或新开会话**才会重新加载 `whiteboard-mcp.mjs`。
 
 ### 1.4 验证成功
 
@@ -64,13 +64,15 @@ Agent 使用手册在 `agent/dsh-skill/SKILL.md`，已同步安装到 `$DSH_HOME
 | `stroke` | 任意自由笔迹 / 压感矢量绘制（`points`） |
 | `brush_text` | 用真实画笔笔迹写书法/汉字 |
 | `art_text` | 透明 PNG 艺术字图片 |
-| `update` | 修改/移动已有形状（`id` + 要改字段，不改归属标记） |
-| `delete` | 按 `ids` 删除指定形状 |
+| `update` | 修改/移动已有形状（`id` + 要改字段，不改归属标记）。**默认只允许操作 AI 自建（`meta.dshAgent`）形状**；改用户手动形状必须在该 item 显式传 `allowUserShapes: true`；锁定形状一律拒绝 |
+| `delete` | 按 `ids` 删除指定形状。**默认只允许删除 AI 自建（`meta.dshAgent`）形状**；删用户形状必须在该 item 显式传 `allowUserShapes: true`；锁定形状一律拒绝 |
 | `clear_agent` | 删除**所有** `meta.dshAgent` AI 形状（不删用户笔迹） |
 
+- **AI 权限边界（必须遵守）**：AI 不要擅自修改 / 删除用户已有的内容。`update` / `delete` 默认只作用于 AI 自己创建、带 `meta.dshAgent` 的形状；若用户**明确要求** AI 修改或删除某个用户形状，AI 应**先征得用户同意**，再在该 item 显式传 `allowUserShapes: true`。**锁定（`isLocked`）形状任何情况 AI 都不能改/删**（即使传了 `allowUserShapes: true` 也会被拒绝）。
 - 坐标是页面坐标（x 向右、y 向下，单位像素）；`bounds` 是 `{x,y,w,h}`。
 - 每次 `action:"write"` 合并为**一步 Ctrl+Z 撤销**；用户正在落笔时自动顺延到落笔间隙。
-- 写回只作用于**当前活跃白板**；命令走 `commands/*.json` → 渲染层执行 → `results/*.json` 回执，默认最多等 15 秒（`timeout_ms` 2s~60s）。
+- **`boardId` 绑定**：`action:"write"` 可带可选 `boardId`，默认绑定**入队时**读到的当前白板 id；执行时若用户已切到别的白板会拒绝执行并返回 `BOARD_MISMATCH`，防止切板串写。
+- 命令队列：`commands/*.json` → 主进程**原子认领**到 `processing/` → 渲染层执行 → `results/*.json` 回执，默认最多等 15 秒（`timeout_ms` 2s~60s）；超时撤回会写 `cancelled/<id>` 标记，防止已认领但未执行的命令晚到执行。
 
 ### 2.1 收尾大纲模式 `mode:"outline"`（只读）
 
@@ -80,7 +82,7 @@ Agent 使用手册在 `agent/dsh-skill/SKILL.md`，已同步安装到 `$DSH_HOME
 
 从 `current.json` 提取所有带文字的形状（便签/文字/图形标签/箭头标签），按空间位置分组（y 行分组、行内 x 排序）生成确定性 Markdown 大纲，返回 `{ outline, shapeCount, textCount, inkCount, rowCount, board, revision, _mcp }`。条目带形状 `id` 与页面坐标，便于后续 `update` 引用；`textCount:0` 时明确提示没有带文字的形状，建议改用 `include_image:true` 读图，不要编造手绘内容。
 
-### 2.2 MCP prompts 与 resources（v1.2.0 起）
+### 2.2 MCP prompts 与 resources（MCP 服务器 1.3.0）
 
 MCP `initialize` 声明 `tools` / `prompts` / `resources` 能力；`tools/list` **仍只暴露 `whiteboard_canvas` 一个工具**。
 
@@ -136,28 +138,31 @@ MCP `initialize` 声明 `tools` / `prompts` / `resources` 能力；`tools/list` 
   boards\<id>.json|png|svg                   # 各白板副本(只读参考)
   app-heartbeat.json                         # 仅 AI 协作开启时每 2s 写
   mcp-revision.json                          # MCP 上次读取的 revision 与形状指纹
-  commands\*.json / results\*.json           # 写回命令队列与回执
+  commands\*.json / processing\* / results\*.json / cancelled\*   # 命令队列（主进程原子认领）、回执与超时撤回标记
 ```
 
 ### 4.2 常见问题
 
 | 现象 | 原因与处理 |
 |---|---|
-| DSH 里没有 `whiteboard_canvas` 工具 / prompts / resources | 确认插件「离线白板画布」(`@local/offline-whiteboard-mcp` v1.2.0) 已启用，然后**新开会话**；MCP 子进程在 DSH 启动时加载，升级后需**重启 DSH**（无需重装） |
+| DSH 里没有 `whiteboard_canvas` 工具 / prompts / resources | 确认插件「离线白板画布」(`@local/offline-whiteboard-mcp`) 已启用，然后**新开会话**；MCP 子进程在 DSH 启动时加载，升级后需**重启 DSH**（无需重装） |
 | `未找到画布导出文件` | 软件没开，或刚打开/刚开开关还没导出；打开软件并开启「AI 协作」后等 2 秒 |
-| `无法写入：...「AI 协作」开关未开启` | 到「▦ 我的白板」底部把 `AI 协作：关` 点成 `开`；关闭时无心跳、无轮询 |
+| `无法写入：...「AI 协作」开关未开启` | 到左上角三横杠菜单「白板与备份…」面板底部把 `AI 协作：关` 点成 `开`；关闭时不导出、不写心跳、不轮询命令 |
 | 心跳过期 / 软件未响应 | `app-heartbeat.json` 超过 15 秒未更新（软件卡住/最小化无响应/开关被关）；恢复软件与开关后再试 |
 | **写入超时** | 命令可能已执行但回执丢失：**先 `read` 确认画布上是否已有目标内容**（看 `_mcp.revision` 是否递增），**不要盲目重试**，避免重复贴 |
 | `_mcp.dataAgeMs` 很大（>30s） | 导出防抖约 1.5 秒；稍等重读，或确认软件窗口正常 |
 | 想清理 AI 写的内容 | 优先 `Ctrl+Z` 撤销最近一次；`clear_agent` 会**清掉所有 `meta.dshAgent` 形状**（包括之前轮次写的），不是「清空白板」，用前先确认 |
-| 想操作另一块白板 | 工具只读写**当前活跃白板**；请先在白板面板切换到那块白板再让 AI 操作 |
+| 想操作另一块白板 | 写入绑定入队时的 `boardId`（或显式 `boardId`）；切板后旧命令会被拒绝（`BOARD_MISMATCH`）。请先在白板面板切到目标白板再让 AI 操作 |
+| AI 改 / 删用户形状被拒 | `update` / `delete` 默认只能改/删 AI 自建（`meta.dshAgent`）形状；用户明确同意后由 AI 在该 item 传 `allowUserShapes: true`；锁定形状任何情况都拒绝 |
 | 纯手绘草图 AI 读不懂 | 手绘笔迹没有语义标签；请开启 `include_image` 让视觉模型看图，或加文字/便签标注 |
 | 兜底只读 | 若 MCP 暂不可用，可直接读 `current.json` / `current.png`；该路径只读，写入仍需 MCP + 软件运行 |
 
 ### 4.3 安全边界
 
-- 默认关闭，开关持久化在 `localStorage['dsh-agent-enabled-v1']`（`'1'`=开，`'0'`=关）。
+- 默认关闭，开关持久化在 `localStorage['dsh-agent-enabled-v1']`（`'1'`=开，`'0'`=关）；关闭时文案如实写「AI 协作已关闭（不导出画布、不执行 AI 写入指令）」。
 - AI 写入的是普通形状（带 `meta.dshAgent`），用户可任意编辑、移动、删除；`update` 不会把用户形状改标成 AI 形状。
+- **权限边界**：`update` / `delete` 默认只允许操作 AI 自建（`meta.dshAgent`）形状；修改 / 删除用户手动形状必须在该 item 显式传 `allowUserShapes: true`（且应先征得用户明确同意）；锁定（`isLocked`）形状任何情况都禁动。
+- **`boardId` 绑定与队列认领**：写入命令默认绑定入队时当前白板 id（或显式 `boardId`）；主进程原子认领 `commands/` → `processing/`，超时撤回写 `cancelled/<id>` 标记防止已认领未执行的命令晚到执行；切板后 `BOARD_MISMATCH` 拒绝执行。
 - 不写其他白板、不访问网络、不自动删除用户内容；涉及 `delete` / `clear_agent` 时应先向用户确认。`clear_agent` 会清掉**所有** `meta.dshAgent` 形状（含之前轮次），用前先确认。
 - prompts / resources / `mode:"outline"` 均为本机只读，不把画布内容上传网络；读取 `whiteboard://board/{id}` 副本只作参考，不能写回非活跃白板。
-- 自动化回归测试脚本见 `verify-ai-plugin.mjs`：默认隔离协议级模式输出 84/84（不依赖活实例、不触碰用户画布）；`--live` 为活体临时白板端到端模式，需先确认 9223 未与其他代理冲突，测试后自动恢复 AI 关与白板列表、清理临时白板。
+- 自动化回归测试见 `tests/run-all.mjs`（`pnpm test`，需先在调试端口启动白板；全程临时白板，结束后核对白板列表）。早期 `verify-ai-plugin.mjs` 已随其他旧脚本归档到 `tests/legacy-quarantine/`（其中 `--live` 会操作运行中的白板与命令队列），**仅作历史参考，禁止在用户真实环境运行**。

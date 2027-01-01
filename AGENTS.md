@@ -2,23 +2,49 @@
 
 ## 发布铁律（最高优先级）
 1. **未经用户本地体验并明确同意，禁止执行任何发布动作**：
-   - 不得 `git push`（或只推送代码不得发 Release 也须先问；默认连 push 也等用户点头）；
-   - 不得创建、更新、覆盖 GitHub Release / tag，也不得上传 Release 附件；
-   - 不得打 tag。
-2. 本地迭代完成后，只做：
-   - `pnpm build`（同步到 `software/离线白板/resources/app/`）；
-   - 正常重启本地软件（无调试端口），告诉用户改了什么、让他亲手试用；
+   - 不得 `git push`（默认连 push 也等用户点头）；
+   - 不得创建、更新、覆盖 GitHub Release / tag，也不得打 tag 或上传 Release 附件。
+2. 本地迭代完成后只做：
+   - `pnpm build`（包含 `patch-tldraw.mjs` → `tsc --noEmit` → `vite build` → `sync-software.mjs`，同步到 `software/离线白板/resources/app/`）；
+   - 正常模式重启本地软件（无 `--remote-debugging-port`），告诉用户改了什么、让他亲手试用；
    - 用户确认满意并明确说“发布”后，再打包 zip / 生成校验和 / 推送 / 发 Release。
-3. 用户反馈优先于架构执念：模板、Markdown 整理、工具条按钮曾被用户否掉——不要在没有用户明确要求时加回去。
+3. 用户反馈优先于架构执念：**内置默认模板 UI、用户侧 Markdown 整理 UI、自定义工具条按钮均已被用户否掉——不要在没有用户明确要求时加回去**。（`src/plugins/runtime.ts` 的 `registerTemplate` 只是用户自制插件可选调用的 API（命令面板「我的模板」），不是默认 UI；MCP `mode:"outline"` 是给 DSH 的只读参数，均不属于用户侧模板/整理 UI。）
 
-## 当前架构要点（v1.3.1+）
-- 手绘 `draw` 笔迹统一由 `src/inkCanvas.ts` 的 Canvas 瓦片引擎渲染（不再逐条走 DOM/SVG）；只有特殊填充（如 pattern）回退 DOM。
-- 局部擦除（非破坏）用**页面级擦除痕形状**（`dsh-erase`，`src/eraseShape.ts`）：
-  - **空擦不生成擦除痕**（只保留真正擦到墨迹的连续段），避免小地图灰区增大和留下隐形擦痕。
-  - 擦除痕属于纸张位置（`dsh-erase` 不参与形状选中框，不画 indicator）。
-- 瓦片重建（`buildTile`）必须按 tldraw 形状渲染顺序（`orderMap`）交错重放「画笔迹 / 施加擦除痕」，**不能先画全部笔迹再统一擦除**——否则后写在新擦痕上的笔迹在缩放重建后会消失。
-- **瓦片绘制绝不依赖异步 store.listen 时序决定「画不画某条笔迹」**：tldraw `store.listen` diff 晚于 rAF 绘制时，若形状刚变 `isComplete:true` 而瓦片缓存又旧，会掉一帧。必须以本帧瓦片实际绘制的 `tile.shapeIds` 为准补画矢量（`hotSet` 热层直绘只是防抖体验优化）。`buildTile` 必须跳过 `hotSet` 成员。`indicator` 也必须先无条件调 `super.indicator`（含 useValue Hook）再做条件 return。
-- **数位笔与钢笔模式铁律**：禁止在 `pointermove`/`pointerleave` 上因 `pointerType==='mouse'` 退出 `isPenMode`（笔离板驱动会补发 mouse move，进而触发 tldraw `Drawing` 的 `bailToMark` 删笔重画）；只能在鼠标左键 `pointerdown` 且无进行中手势时退出。`editor.dispatch` 已被 `setupPenGestureGuard` 包裹保护手势中 `isPen` 一致性与 pointerId，勿绕过。小地图用自定义 `DshMinimap`（只画可见墨段矩形、不画擦痕）。组件内所有 Hook 必须在条件 return 之前调用。
-- 渲染模式支持 **Canvas 瓦片（默认）与 SVG 矢量**双模式（`dsh-render-mode-v1`，原生菜单可切）：**局部擦除和整笔擦除在两种模式下都必须过关**（运行 `node verify-dual-eraser.mjs` 做真实屏幕像素验证）。
-- 完全不可见的原 draw 笔迹要删除（合并历史擦痕 + 本次轨迹判断），否则小地图按原包围盒画灰块；SVG 临时预览形状**不要设 isLocked: true**（否则 updateShape/deleteShapes 会跳过锁定形状）。
-- 测试脚本只在**临时新建白板**或空白区测试，结束后删除临时白板及其 IndexedDB（库名 `TLDRAW_DOCUMENT_v2offline-whiteboard-<boardId>`）并核对用户白板形状数不变。
+## 工程化铁律
+- 项目已配 `tsconfig.json` 与 `typescript`（`pnpm typecheck` / `tsc --noEmit`）。`pnpm build` 强制先过 `tsc --noEmit`，**任何构建错误都必须先修类型再打包**，不得删 `tsc` 或绕过。
+- `package.json` 中 `tldraw` **精确锁定 `3.15.6`**（禁止写 `^`/`~`），因为 `inkCanvas.ts` / `eraseShape.ts` / `dshMinimap.tsx` 引用了 tldraw 内部未导出 ESM 模块（`getPath.mjs`、`freehand/*`、`MinimapManager.mjs` 等）。升级 tldraw 必须人工核对内部路径并同步修正 `scripts/patch-tldraw.mjs`（该脚本补丁后会断言生效，失败会直接让 build 失败）。
+- 共享几何计算一律用 `src/geometry.ts` 的**纯欧氏线段距离函数**（不要退回 tldraw `geometry.hitTestLineSegment`——后者平方/非平方距离量纲不一致会误判）。
+
+## 当前架构要点（审计三批整改后）
+- **双渲染模式**：Canvas 瓦片（**默认**，localStorage `dsh-render-mode-v1='canvas'`）与 SVG 矢量（`'svg'`）双模式，原生三横杠菜单项 `id="dsh-render-mode"` 切换，无需刷新页面。
+  - Canvas 模式：支持的 `draw` 笔迹由 `src/inkCanvas.ts` 瓦片引擎绘制（DOM 中 `PartialDrawShapeUtil.component` 返回空 Fragment）；`fill='pattern'` 等不支持样式回退 DOM。
+  - SVG 模式：走 `PartialDrawShapeUtil` 原生渲染 + `<SvgMaskedDraw>` 内 `<mask>` 遮罩。**`<SvgMaskedDraw>` 只在 SVG 模式挂载**，保证 Canvas 模式下绝不做遮罩重算；组件内所有 Hook（`useCanvasMode`、`super.component`、`super.indicator`）必须在任何条件 return 之前无条件调用。
+- **非破坏局部擦除模型（`dsh-erase`，`src/eraseShape.ts`）**：
+  - 新擦痕带 `meta.dshTargets`（只擦本手势实际擦到的目标 draw id 列表）与 `meta.dshTf`（各目标在擦除时的页面变换矩阵）以及 `meta.dshSeq`（单调逻辑时间序号）。
+    - 目标笔迹之后移动/缩放/旋转时，作用在它身上的擦痕按相对矩阵跟随；**新写的笔迹不在任何老擦痕的 `dshTargets` 里，永不被老擦痕误擦**。
+    - Canvas 瓦片绘制每条笔迹时，若它有适用遮罩，在共享 scratch 画布上单独绘制 + `destination-out` 再合成回瓦片，**绝不整张瓦片统一打洞穿透下层其它笔迹**。
+  - 兼容无 `dshTargets` 的旧擦痕（含测试手工创建的裸 `dsh-erase`）：按 `dshSeq`（初始化时按**不裁剪视口**的 `getCurrentPageShapesSorted()` 赋初值）比较先后——**禁用 `getCurrentPageRenderingShapesSorted` 来推擦除顺序**（它剔除视口外 culled 形状，会导致导出 PNG/SVG、小地图漏擦）。
+  - 局部擦除松手提交时：先一次 `editor.run` 创建擦痕（仅保留真正命中存活墨迹的连续段）并在同一事务内删除被完全擦光的原 draw（一步 Ctrl+Z 同时恢复两者），随后 `liveEraseEnd` 局部失效瓦片重建——`liveEraseBegin` 会先把热层笔段精确并入瓦片。完全覆盖判断用**平滑中心线**（`getShapeLocalCenterline` / `getStrokePoints`），不要用未平滑的原始 `seg.points` 连线误判。
+  - **后台定时器绝不删除 draw 原笔迹**：启动维护 `maintainEraseDataOnLoad` 只在空闲时按目标独立迁移旧 `meta.dshMasks`、清理空擦痕壳与旧 `meta.dshMask` 标记形状（`history:'ignore'`），跳过正在落笔手势与 `dsh-live-preview-` 临时预览形状。
+  - 局部橡皮**单击（不移动松开）也能擦**；非笔迹对象局部模式整块删除、整笔模式整块删除（支持圆环落在实心填充内部命中），锁定形状不擦。
+- **瓦片引擎防闪与防抖三条不变量（改 `inkCanvas.ts` 时绝不可回退）**：
+  1. **逐瓦片精确烘焙校验 + 互补矢量层（exact-once）**：`drawFrame` 每次真正绘制时同步用非裁剪列表 `computeBands()` 算出 `vectorOnly`（`isComplete===false` 或 `hotSet` 成员）——矢量层只画 `vectorOnly`，瓦片严格不画它们。每张瓦片记录 `tile.shapeProps`（实际画进去的 `props` 引用），`buildTile` 命中缓存前逐张校验：当前瓦片里形状集合与 `props` 引用必须与本帧应烘焙的 `tileShapes` **完全一致**（数量相等且每个 `shapeProps.get(id) === props`），不一致立即重建该瓦片——从机制上保证同一 band 中绝不会出现「部分旧瓦片没画 A、新瓦片画了 A」而矢量层跳过 A 的空窗帧，也绝不双份叠墨，完全不依赖异步 `store.listen` 与 rAF 时序。
+  2. 热矢量层 `hotSet`（`HOT_VEC_CAP=40`）里的笔段由矢量直绘，`buildTile` 跳过它们；热段出队或 `liveEraseBegin` 收回时只失效其包围盒内瓦片并立即补齐位图。
+  3. band 画布按整数瓦片网格对齐（同一 bucket 内 backing 与 CSS 尺寸恒定），瓦片以 `drawImage(tile.canvas, ix*TILE_PX, iy*TILE_PX)` **1:1 原图直贴**；矢量层共用同一像素变换。
+  - 非笔迹 DOM 形状（便签/文字/图形等）拖动/打字**绝不 `clearTiles()`**；band 内瓦片键含 band 锚点 `band.key`，增删非笔迹形状只改变受影响 band 的键。`shape.opacity` 是形状顶层字段（不是 `props.opacity`）。
+- **数位笔与钢笔模式铁律**：禁止在 `pointermove`/`pointerleave` 上因 `pointerType==='mouse'` 退出 `isPenMode`（笔离板驱动会补发 mouse move，导致 `Drawing` `bailToMark` 删笔重画）；只能在鼠标左键 `pointerdown` 且无进行中手势时退出。`editor.dispatch` 由 `setupPenGestureGuard` 包裹保护手势中 `isPen` 与 pointerId（cleanup 只在自己仍是当前 wrapper 时通过 `delete` 删除实例 own 属性恢复原型方法）。`pointercancel` 合成抬笔必须传**真实 `e.button`** 并在 `e.buttons===0` 时清空 `inputs.buttons`，避免残留按钮号卡死备份/AI 轮询。笔侧键手势在落笔中不切换工具，推迟到收笔后应用。
+- **离线资源**：tldraw 图标/字体/`zh-cn` 翻译已内联在 `src/offlineAssetUrls.ts`（由 `scripts/build-offline-assets.mjs` 生成），通过 `<Tldraw assetUrls={offlineAssetUrls}>` 传入，禁止改回在线 CDN。
+- **小地图**：使用自定义 `DshMinimap`（`src/dshMinimap.tsx`）——只画可见墨段矩形、不画 `dsh-erase`，内容包围盒只按可见墨迹计算；缓存以 `editor` 为 WeakMap 键随切板 GC。
+- **Electron / 数据安全 / AI**：
+  - `main.js` 有单实例锁、`setWindowOpenHandler`（外部 http(s) 一律交给系统默认浏览器、拒绝新窗口）、`will-navigate` 拦截、全部 IPC `senderFrame` 主框架校验、唯一 `.tmp` 名原子写、退出时删除 `app-heartbeat.json`、关窗前触发 `window.__dshFlushBeforeQuit` 落盘 IndexedDB；`index.html` 有 CSP。
+  - 切板 / 新建 / 删当前板时立即把 `editorRef.current` 置 null，并在 `handleMount` 用闭包 `mountedBoardId` 绑定 `editorBoardIdRef`；备份、AI 导出、AI 命令轮询都必须校验 `editorBoardIdRef.current === currentId`（AI 命令还校验 `cmd.boardId` 一致与 `isStillCurrent`）。切板后 `client.close` 被包装为先 flush 完 pending diff 再关库（防 `LocalIndexedDb.close` 立即 abort 事务）。
+  - 自动备份有主进程**空快照保护**（原备份非空、新快照 0 内容时拒绝覆盖 `.json`）与三代保留（`.json`、`.prev.json`、`.prev2.json`）；面板支持恢复最近备份和上一代备份（`dsh-restore-prev-backup`），恢复前校验格式/boardId/对象数、先另存当前内容保护备份、恢复后 `clearHistory()`；用户删除白板会同时调 `dsh:delete-board-backups` 清理该板三代备份文件；挂载维护会把孤儿 `isComplete:false` 笔迹标完成（空闲时、`history:'ignore'`）。
+  - AI 写入 `update`/`delete` 默认只能作用于带 `meta.dshAgent` 的 AI 自建形状；用户形状需调用方显式传 `allowUserShapes: true`；锁定形状 AI 一律禁动。MCP 命令入队带 `boardId`，主进程两阶段认领（`commands/` → `processing/`），撤回写 `cancelled/<id>` 标记。图片素材二进制存于 IndexedDB、不在 JSON 备份内（文档已如实说明）。
+  - 插件运行时在本地插件上次加载异常退出时有启动看门狗（`autoLoadLocalPlugins`）；本地插件与内置插件跨 scope 抢占同 id 会被拒绝；`emit('shapesChange')` 不再触发 `notify()` 全局 React 重渲染。
+
+## 测试安全铁律（务必严格遵守）
+- 所有正式测试位于 `tests/`（入口 `pnpm test` / `node tests/run-all.mjs`）。**绝不修改根目录之外用户正在用的白板内容**：
+  - 只在 `withTempBoard` 新建的临时白板上创建/擦除形状；删除形状一律带 `ignoreShapeLock: true`；
+  - 测试结束 `finally` 里先发 `mouseReleased`（释放笔/鼠标捕获），切回原白板 id、原样恢复 `localStorage['dsh-boards-v1']` 及相关设置键、删除临时白板的 IndexedDB（`TLDRAW_DOCUMENT_v2offline-whiteboard-<boardId>`）；
+  - 不要中途杀死后留下鼠标未松开（公共 `cdp.mjs` 已注册 SIGTERM/SIGINT 自动抬笔钩子），避免测试轮内随意 `location.reload()`；
+  - `tests/legacy-quarantine/` 是历史归档的危险旧脚本，**不要运行**。

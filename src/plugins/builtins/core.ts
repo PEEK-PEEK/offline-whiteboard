@@ -62,8 +62,7 @@ export function registerCorePlugins(api: PluginAPI): void {
         keywords: ['背景', '点阵', '网格', '素白'],
         run: () => {
           const bridge = api.getBridge()
-          const invoke = (bridge as unknown as { cycleBg?: () => void } | null)?.cycleBg
-          if (typeof invoke === 'function') invoke()
+          if (typeof bridge?.cycleBg === 'function') bridge.cycleBg()
           else api.toast('请通过左上角三横杠菜单切换背景')
         },
       })
@@ -106,7 +105,7 @@ export function registerCorePlugins(api: PluginAPI): void {
         category: '内置',
         keywords: ['帮助', '快捷键', '说明'],
         run: () => {
-          const bridge = api.getBridge() as unknown as { openHelp?: () => void } | null
+          const bridge = api.getBridge()
           if (typeof bridge?.openHelp === 'function') bridge.openHelp()
           else window.dispatchEvent(new CustomEvent('dsh-ui-action', { detail: 'help' }))
         },
