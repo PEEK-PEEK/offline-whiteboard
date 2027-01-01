@@ -255,6 +255,8 @@ function createWindow() {
     webPreferences: {
       contextIsolation: true,
       preload: path.join(__dirname, 'preload.js'),
+      // 白板绘制不能因窗口被其它窗口部分遮挡/多屏切焦点而被 Chromium 节流停掉 rAF
+      backgroundThrottling: false,
     },
   })
   win.loadFile(path.join(__dirname, 'index.html'))

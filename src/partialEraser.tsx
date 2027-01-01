@@ -198,8 +198,10 @@ export class PartialDrawShapeUtil extends DrawShapeUtil {
   private regionCache = new WeakMap<object, MaskRegion>()
   /** Canvas 接管(或带旧遮罩)的笔迹不画 hover 提示线：它按未遮罩的原笔迹绘制，会显示已擦掉部分的蓝色影子 */
   override indicator(shape: TLDrawShape) {
+    // 先无条件调用 super.indicator（其内部含 useValue Hook），保持 <EvenInnererIndicator> 的 Hook 数量恒定
+    const el = super.indicator(shape)
     if (isCanvasShapeHidden(shape) || getMasks(shape).length || eraseMasksForDrawShape(this.editor, shape).length) return null
-    return super.indicator(shape)
+    return el
   }
 
   /**
