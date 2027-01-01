@@ -120,10 +120,10 @@ const screenOf = (dx, dy) => pageToScreen(dx, dy)
 try {
   // 切到整笔模式 + 最小半径(8px)
   await ev(`window.__editor.setCurrentTool('eraser'), 'ok'`)
-  await sleep(200)
+  for (let i = 0; i < 15; i++) { if (await ev(`!!document.querySelector('[data-testid="dsh-eraser-mode-whole"]')`)) break; await sleep(120) }
   await ev(`(() => {
-    document.querySelector('[data-testid="dsh-eraser-mode-whole"]').click()
-    document.querySelector('[data-testid="dsh-eraser-size-s"]').click()
+    document.querySelector('[data-testid="dsh-eraser-mode-whole"]')?.click()
+    document.querySelector('[data-testid="dsh-eraser-size-s"]')?.click()
     return 'ok'
   })()`)
   await sleep(150)

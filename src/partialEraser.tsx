@@ -437,6 +437,54 @@ export function eraserRadiusForSpeed(speedPxPerSec: number): number {
 type Aabb = { minX: number; minY: number; maxX: number; maxY: number }
 
 /** 线段到轴对齐矩形的最短距离(相交为 0);橡皮命中判定用它,避免粗笔迹/几何近似造成漏擦 */
+/**
+ * 纯欧氏「线段 AB 与折线各边的最小距离 <= r」判定（含点段 A==B 与线段相交）。
+ * 不依赖 tldraw 的 hitTestLineSegment：tldraw 在线段分支传平方距离、点分支传非平方距离，两者量纲不一致。
+ */
+function pointSegDist(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax, dy = by - ay
+  const len2 = dx * dx + dy * dy
+  let t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0
+  if (t < 0) t = 0; else if (t > 1) t = 1
+  const qx = ax + dx * t, qy = ay + dy * t
+  return Math.hypot(px - qx, py - qy)
+}
+
+function segSegDist(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number): number {
+  // 快速外离检查（跨立实验判断相交）
+  const cross = (x1: number, y1: number, x2: number, y2: number) => x1 * y2 - y1 * x2
+  const ux = bx - ax, uy = by - ay, vx = dx - cx, vy = dy - cy
+  const den = cross(ux, uy, vx, vy)
+  if (den !== 0) {
+    const wx = cx - ax, wy = cy - ay
+    const t = cross(wx, wy, vx, vy) / den
+    const s = cross(wx, wy, ux, uy) / den
+    if (t >= 0 && t <= 1 && s >= 0 && s <= 1) return 0
+  }
+  return Math.min(
+    pointSegDist(ax, ay, cx, cy, dx, dy),
+    pointSegDist(bx, by, cx, cy, dx, dy),
+    pointSegDist(cx, cy, ax, ay, bx, by),
+    pointSegDist(dx, dy, ax, ay, bx, by),
+  )
+}
+
+function hitPolylineDistance(geometry: { vertices?: { x: number; y: number }[]; isClosed?: boolean }, A: { x: number; y: number }, B: { x: number; y: number }, r: number): boolean {
+  const v = geometry?.vertices
+  if (!v || v.length < 2) return false
+  const ax = A.x, ay = A.y, bx = B.x, by = B.y
+  const n = v.length - (geometry.isClosed ? 0 : 1)
+  // 快筛：线段包围盒外扩 r 之外的边直接跳过
+  const sx0 = Math.min(ax, bx) - r, sx1 = Math.max(ax, bx) + r
+  const sy0 = Math.min(ay, by) - r, sy1 = Math.max(ay, by) + r
+  for (let i = 0, j = 1; i < n; i++, j = (j + 1) % v.length) {
+    const c = v[i], d = v[j]
+    if (Math.max(c.x, d.x) < sx0 || Math.min(c.x, d.x) > sx1 || Math.max(c.y, d.y) < sy0 || Math.min(c.y, d.y) > sy1) continue
+    if (segSegDist(ax, ay, bx, by, c.x, c.y, d.x, d.y) <= r) return true
+  }
+  return false
+}
+
 function segAabbDistance(ax: number, ay: number, bx: number, by: number, b: Aabb): number {
   const dx = bx - ax
   const dy = by - ay
@@ -520,6 +568,8 @@ export class PartialEraserTool extends StateNode {
   private currentRadiusScreen = ERASER_SCREEN_RADIUS
   private gesture: GestureEntry[] = []
   private liveStrokes: EraseStroke[] = []
+  /** 局部擦除手势的每一段轨迹(页面坐标与当时擦除宽度), 松手时用于过滤掉没碰到墨迹的空擦段 */
+  private hitSegs: { ax: number; ay: number; bx: number; by: number; w: number }[] = []
 
   override onEnter() {
     // 自定义圆环光标显示真实擦除半径,隐藏系统十字光标
@@ -574,6 +624,7 @@ export class PartialEraserTool extends StateNode {
     this.wholeIds.clear()
     this.deleteIds.clear()
     this.liveStrokes = []
+    this.hitSegs = []
     this.gesture = this.buildGestureCache()
     try { ed.setErasingShapes([]) } catch {}
     try {
@@ -626,7 +677,8 @@ export class PartialEraserTool extends StateNode {
       // 1) 直接在当前瓦片上 destination-out 打洞（所见即所得；不写 store、不触发 React 重渲染、不重建瓦片）
       const wPage = eraserR * 2
       liveEraseSegment(ax, ay, p.x, p.y, wPage)
-      // 2) 在工具侧同步累积页面坐标擦除轨迹（与瓦片上的洞完全一致，用于松手提交形状）
+      // 2) 记录每一段轨迹用于松手时过滤空擦段；同时累积连续轨迹供覆盖判断
+      this.hitSegs.push({ ax, ay, bx: p.x, by: p.y, w: wPage })
       let st = this.liveStrokes[this.liveStrokes.length - 1]
       if (!st || Math.abs(st.w - wPage) > Math.max(0.75, st.w * 0.08)) {
         const prevX = st && st.pts.length >= 2 ? st.pts[st.pts.length - 2] : ax
@@ -715,7 +767,7 @@ export class PartialEraserTool extends StateNode {
       // geometry 是中心线几何; 命中 margin 必须加上墨迹半宽, 否则圆环压住墨迹边缘却不命中
       const localR = eraserR / Math.max(0.0001, entry.localScale!) + entry.inkLocal
       let hit = false
-      try { hit = ed.getShapeGeometry(entry.id).hitTestLineSegment(A, B, localR) } catch { hit = false }
+      try { hit = hitPolylineDistance(ed.getShapeGeometry(entry.id) as never, A, B, localR) } catch { hit = false }
       if (!hit) continue
       let outerId = entry.outerId
       if (outerId === undefined) {
@@ -737,6 +789,19 @@ export class PartialEraserTool extends StateNode {
    * 沿中心线每 1.5 局部单位采样，要求每个采样点都有某段擦除痕的胶囊完全覆盖该处的最大墨迹范围。
    * 全部盖住 → 直接删除整条笔迹，不留下"看不见但还占着"的对象。
    */
+  /** 某一小段橡皮轨迹是否真实擦到指定 draw 笔迹的墨迹（margin 含墨迹半宽，与整笔命中同精度） */
+  private segmentHitsInk(seg: { ax: number; ay: number; bx: number; by: number; w: number }, entry: GestureEntry): boolean {
+    const eraserR = seg.w / 2
+    if (segAabbDistance(seg.ax, seg.ay, seg.bx, seg.by, entry.bounds) > eraserR + entry.inkPad + 2) return false
+    const ed = this.editor
+    if (!this.ensureTransform(entry)) return false
+    const inv = entry.inv!
+    const A = inv.applyToPoint({ x: seg.ax, y: seg.ay })
+    const B = inv.applyToPoint({ x: seg.bx, y: seg.by })
+    const localR = eraserR / Math.max(0.0001, entry.localScale!) + entry.inkLocal
+    try { return hitPolylineDistance(ed.getShapeGeometry(entry.id) as never, A, B, localR) } catch { return false }
+  }
+
   private findFullyErased(strokes: EraseStroke[]): TLShapeId[] {
     if (!strokes.length) return []
     const ed = this.editor
@@ -807,21 +872,72 @@ export class PartialEraserTool extends StateNode {
           ed.markHistoryStoppingPoint('partial erase end')
         }
       } else {
-        // 局部擦除：拖动中只在瓦片上打洞；松手时才写 store（一个擦除痕形状 + 整条擦光的笔迹删除）
-        if (cancelled || !this.liveStrokes.length) {
+        // 局部擦除：空擦不留任何痕迹；只保留真正擦到存活笔迹墨迹的连续段生成擦除痕
+        if (cancelled) {
           liveEraseEnd(false)
-          if (!cancelled) ed.markHistoryStoppingPoint('partial erase end')
-        } else {
-          const strokes = this.liveStrokes.map((s) => ({ w: s.w, pts: s.pts.slice() }))
-          const fully = this.findFullyErased(strokes)
-          const delIds = [...new Set([...this.deleteIds, ...fully])].filter((id) => !!ed.getShape(id))
-          ed.run(() => {
-            ed.createShapes([{ type: 'dsh-erase', x: 0, y: 0, isLocked: true, props: makeEraseShapeProps(strokes) } as never])
-            if (delIds.length) ed.deleteShapes(delIds)
-          })
-          // 此时瓦片已和擦除痕一致，通知引擎结束 live 状态（不清瓦片）
+        } else if (!this.hitSegs.length) {
           liveEraseEnd(true)
+          if (this.deleteIds.size) {
+            const d = [...this.deleteIds].filter((id) => !!ed.getShape(id))
+            if (d.length) ed.deleteShapes(d)
+          }
           ed.markHistoryStoppingPoint('partial erase end')
+        } else {
+          const allStrokes = this.liveStrokes.map((s) => ({ w: s.w, pts: s.pts.slice() }))
+          const fullySet = new Set<string>(this.findFullyErased(allStrokes).map(String))
+          // 找出本手势中被完全擦光的 draw 笔迹（稍后直接删除）；过滤段时跳过它们，
+          // 因为它们已经被删除了，不需要再为它们保留擦痕。
+          const drawEntries = this.gesture.filter((e) => !e.locked && e.type === 'draw' && !fullySet.has(String(e.id)) && !!ed.getShape(e.id))
+          const eraseStrokes: EraseStroke[] = []
+          let cur: EraseStroke | null = null
+          for (const seg of this.hitSegs) {
+            const dx = seg.bx - seg.ax
+            const dy = seg.by - seg.ay
+            const len = Math.hypot(dx, dy)
+            // 把长段细分成约 1/4 橡皮宽的小段逐段判定：只保留真正贴住墨迹的部分，
+            // 避免一条从空气连到笔迹的长斜线把整条空气段也留成擦痕
+            const pieces = Math.max(1, Math.ceil(len / Math.max(3, seg.w * 0.25)))
+            let prevX = seg.ax
+            let prevY = seg.ay
+            for (let k = 1; k <= pieces; k++) {
+              const nx = seg.ax + (dx * k) / pieces
+              const ny = seg.ay + (dy * k) / pieces
+              const sub = { ax: prevX, ay: prevY, bx: nx, by: ny, w: seg.w }
+              prevX = nx
+              prevY = ny
+              let hit = false
+              for (const entry of drawEntries) {
+                if (this.segmentHitsInk(sub, entry)) { hit = true; break }
+              }
+              if (!hit) {
+                if (cur) { if (cur.pts.length >= 4) eraseStrokes.push(cur); cur = null }
+                continue
+              }
+              if (!cur || Math.abs(cur.w - sub.w) > Math.max(0.75, cur.w * 0.08)) {
+                if (cur && cur.pts.length >= 4) eraseStrokes.push(cur)
+                cur = { w: sub.w, pts: [sub.ax, sub.ay, sub.bx, sub.by] }
+              } else {
+                cur.pts.push(sub.bx, sub.by)
+              }
+            }
+          }
+          if (cur && cur.pts.length >= 4) eraseStrokes.push(cur)
+          const delIds = [...new Set([...this.deleteIds, ...[...fullySet].map((x) => x as TLShapeId)])].filter((id) => !!ed.getShape(id))
+
+          if (!eraseStrokes.length) {
+            // 没有擦到任何存活墨迹：恢复被打过洞的瓦片（不多建任何形状，小地图灰区不变）
+            liveEraseEnd(false)
+            if (delIds.length) ed.deleteShapes(delIds)
+            ed.markHistoryStoppingPoint('partial erase end')
+          } else {
+            // 瓦片已经实时打好了洞，提交擦除痕时保持 liveActive 以免触发不必要的瓦片重建
+            ed.run(() => {
+              ed.createShapes([{ type: 'dsh-erase', x: 0, y: 0, isLocked: true, props: makeEraseShapeProps(eraseStrokes) } as never])
+              if (delIds.length) ed.deleteShapes(delIds)
+            })
+            liveEraseEnd(true)
+            ed.markHistoryStoppingPoint('partial erase end')
+          }
         }
       }
     } catch (err) {
@@ -832,6 +948,7 @@ export class PartialEraserTool extends StateNode {
     this.deleteIds.clear()
     this.gesturePts = []
     this.liveStrokes = []
+    this.hitSegs = []
     this.gesture = []
     this.currentRadiusScreen = getEraserBaseRadius()
     currentScreenRadius = getEraserBaseRadius()

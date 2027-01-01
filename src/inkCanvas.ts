@@ -309,6 +309,8 @@ class InkEngine {
   private boundsCache = new Map<string, Bounds | null>()
   private bands: BandGroup[] = []
   private bandOf = new Map<string, number>()
+  private orderMap = new Map<string, number>()
+  private eraseShapesList: { id: string; order: number; strokes: EraseStroke[] }[] = []
   private bucket = 1
   private dark = false
   private tilePage = TILE_PX / 1
@@ -370,6 +372,16 @@ class InkEngine {
     this.bands = bands
     this.bandOf.clear()
     for (let bi = 0; bi < bands.length; bi++) for (const s of bands[bi].shapes) this.bandOf.set(s.id, bi)
+    // 记录所有形状(含 dsh-erase)在 tldraw 渲染序列中的顺序, 供瓦片按创建先后顺序交错重放「画/擦」
+    this.orderMap.clear()
+    for (let i = 0; i < all.length; i++) this.orderMap.set(all[i].id, i)
+    const eraseList: { id: string; order: number; strokes: EraseStroke[] }[] = []
+    for (const s of this.editor.getCurrentPageShapes()) {
+      if (s.type !== 'dsh-erase') continue
+      const strokes = getEraseStrokes(s)
+      if (strokes.length) eraseList.push({ id: s.id, order: this.orderMap.get(s.id) ?? all.length, strokes })
+    }
+    this.eraseShapesList = eraseList
     return bands
   }
 
@@ -478,43 +490,59 @@ class InkEngine {
     const x0 = tx * tilePage, y0 = ty * tilePage, x1 = x0 + tilePage, y1 = y0 + tilePage
     const band = this.bands[bandIdx]
     if (band) {
+      // 按创建先后顺序交错重放「画笔迹」与「擦除痕」，保证后写的笔迹画在老擦痕之上，不会被老擦痕抹掉
+      type Ev =
+        | { order: number; kind: 'draw'; shape: TLShape }
+        | { order: number; kind: 'erase'; strokes: EraseStroke[] }
+      const events: Ev[] = []
       for (const shape of band.shapes) {
         const props = shape.props as unknown as { isComplete?: boolean }
         if (props.isComplete === false) continue // 正在书写的笔迹由主循环直接叠加
         const bd = this.getBounds(shape.id)
         if (!bd) continue
-        const pad = TILE_PAD
-        if (bd.maxX + pad < x0 || bd.minX - pad > x1 || bd.maxY + pad < y0 || bd.minY - pad > y1) continue
-        this.drawShapeIntoTile(tile, shape, zoom, dark, null)
+        if (bd.maxX + TILE_PAD < x0 || bd.minX - TILE_PAD > x1 || bd.maxY + TILE_PAD < y0 || bd.minY - TILE_PAD > y1) continue
+        events.push({ order: this.orderMap.get(shape.id) ?? 0, kind: 'draw', shape })
       }
-      // 所有墨迹画完后统一施加擦除痕 (destination-out)
-      ctx.setTransform(bucket, 0, 0, bucket, -x0 * bucket, -y0 * bucket)
-      ctx.globalAlpha = 1
-      ctx.globalCompositeOperation = 'destination-out'
-      ctx.strokeStyle = '#000'
-      ctx.lineCap = 'round'
-      ctx.lineJoin = 'round'
-      const strokes = this.eraseStrokes
-      for (const s of strokes) {
-        const r = s.w / 2
-        // 擦除痕 bbox 粗筛
-        let sminX = Infinity, sminY = Infinity, smaxX = -Infinity, smaxY = -Infinity
-        for (let i = 0; i + 1 < s.pts.length; i += 2) {
-          const px = s.pts[i], py = s.pts[i + 1]
-          if (px - r < sminX) sminX = px - r
-          if (py - r < sminY) sminY = py - r
-          if (px + r > smaxX) smaxX = px + r
-          if (py + r > smaxY) smaxY = py + r
+      for (const es of this.eraseShapesList) {
+        // 过滤出与该瓦片相交的擦除轨迹；一条擦除痕内部各段都按该擦除痕的 order 施加
+        const inTile: EraseStroke[] = []
+        for (const s of es.strokes) {
+          const r = s.w / 2
+          let sminX = Infinity, sminY = Infinity, smaxX = -Infinity, smaxY = -Infinity
+          for (let i = 0; i + 1 < s.pts.length; i += 2) {
+            const px = s.pts[i], py = s.pts[i + 1]
+            if (px - r < sminX) sminX = px - r
+            if (py - r < sminY) sminY = py - r
+            if (px + r > smaxX) smaxX = px + r
+            if (py + r > smaxY) smaxY = py + r
+          }
+          if (smaxX < x0 || sminX > x1 || smaxY < y0 || sminY > y1) continue
+          inTile.push(s)
         }
-        if (smaxX < x0 || sminX > x1 || smaxY < y0 || sminY > y1) continue
-        ctx.lineWidth = s.w
-        ctx.beginPath()
-        ctx.moveTo(s.pts[0], s.pts[1])
-        for (let i = 2; i + 1 < s.pts.length; i += 2) ctx.lineTo(s.pts[i], s.pts[i + 1])
-        ctx.stroke()
+        if (inTile.length) events.push({ order: es.order, kind: 'erase', strokes: inTile })
       }
-      ctx.globalCompositeOperation = 'source-over'
-      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      events.sort((a, b) => a.order - b.order)
+      for (const ev of events) {
+        if (ev.kind === 'draw') {
+          this.drawShapeIntoTile(tile, ev.shape, zoom, dark, null)
+        } else {
+          ctx.setTransform(bucket, 0, 0, bucket, -x0 * bucket, -y0 * bucket)
+          ctx.globalAlpha = 1
+          ctx.globalCompositeOperation = 'destination-out'
+          ctx.strokeStyle = '#000'
+          ctx.lineCap = 'round'
+          ctx.lineJoin = 'round'
+          for (const s of ev.strokes) {
+            ctx.lineWidth = s.w
+            ctx.beginPath()
+            ctx.moveTo(s.pts[0], s.pts[1])
+            for (let i = 2; i + 1 < s.pts.length; i += 2) ctx.lineTo(s.pts[i], s.pts[i + 1])
+            ctx.stroke()
+          }
+          ctx.globalCompositeOperation = 'source-over'
+          ctx.setTransform(1, 0, 0, 1, 0, 0)
+        }
+      }
     }
     this.tiles.set(key, tile)
     this.tileBytes += tile.bytes
@@ -958,6 +986,7 @@ export function mountInkCanvas(editor: Editor): () => void {
   ;(globalThis as Record<string, unknown>).__inkCanvasResetStats = () => { resetStats(); engine['renderTimes'].length = 0 }
   ;(globalThis as Record<string, unknown>).__inkCanvasSetEnabled = setInkCanvasEnabled
   ;(globalThis as Record<string, unknown>).__inkCanvasIsEnabled = isInkCanvasEnabled
+  ;(globalThis as Record<string, unknown>).__clearInkTiles = clearInkTiles
   ;(globalThis as Record<string, unknown>).__inkEngine = engine
 
   engine.schedule()
