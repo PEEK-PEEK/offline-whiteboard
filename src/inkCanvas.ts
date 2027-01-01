@@ -355,6 +355,8 @@ class InkEngine {
   private bucketCheckTimer: ReturnType<typeof setTimeout> | null = null
   // 换档重建中：旧画布保持显示不重绘，新档瓦片后台按预算构建，就绪后一帧切换
   private rebuildPending = false
+  // 缩放预算构建期间使用的「带擦除遮罩的笔迹 id」集合（null 表示需要逐笔询问 eraseMasksForDrawShape，例如旧式无目标擦痕）
+  private currentMaskedIds: Set<string> | null = null
 
   constructor(editor: Editor) {
     this.editor = editor
@@ -780,9 +782,14 @@ class InkEngine {
       this.tileBytes -= existing.bytes
       this.tiles.delete(key)
     } else if (budget && budget.built > 0 && performance.now() > budget.deadline) {
-      // 换档过渡期：本帧预算已用完，留待下一帧构建（当前帧由旧桶瓦片/矢量层兜底）
-      budget.deferred = true
-      return null
+      // 本帧预算已用完：通常留待下一帧构建（由矢量层兜底）；但瓦片里一旦含带擦除遮罩的笔迹，
+      // 绝不能落到无遮罩的 drawShapeVectorOnBand（被擦掉的部分会在待建期间闪回），必须强制同步整张建出。
+      if (this.tileHasMaskedShape(tileShapes)) {
+        // 继续走下面同步构建
+      } else {
+        budget.deferred = true
+        return null
+      }
     }
 
     stats.tileBuilds++
@@ -1192,6 +1199,44 @@ class InkEngine {
     return undefined
   }
 
+  /**
+   * 收集当前页中带擦除遮罩的笔迹 id：dsh-erase.meta.dshTargets 的目标 + 遗留 meta.dshMasks 的宿主。
+   * 返回 null 表示存在无 dshTargets 的旧式擦痕（作用范围非按目标绑定），调用方需逐笔用 eraseMasksForDrawShape 判定。
+   */
+  private collectMaskedIds(): Set<string> | null {
+    const ed = this.editor
+    const shapes = ed.getCurrentPageShapes()
+    const ids = new Set<string>()
+    for (let i = 0; i < shapes.length; i++) {
+      const s = shapes[i]
+      if (s.type === 'dsh-erase') {
+        const meta = s.meta as { dshTargets?: unknown } | undefined
+        if (!Array.isArray(meta?.dshTargets)) return null
+        for (const t of meta!.dshTargets as unknown[]) ids.add(String(t))
+      } else {
+        const meta = s.meta as { dshMasks?: unknown } | undefined
+        if (Array.isArray(meta?.dshMasks) && meta!.dshMasks.length) ids.add(String(s.id))
+      }
+    }
+    return ids
+  }
+
+  /** 瓦片里是否含有带擦除遮罩的笔迹（这类瓦片不能交给无遮罩的矢量兜底，必须同步整张建出） */
+  private tileHasMaskedShape(tileShapes: TLShape[]): boolean {
+    const masked = this.currentMaskedIds
+    if (masked !== null) {
+      if (!masked.size) return false
+      for (let i = 0; i < tileShapes.length; i++) if (masked.has(String(tileShapes[i].id))) return true
+      return false
+    }
+    for (let i = 0; i < tileShapes.length; i++) {
+      const sh = tileShapes[i]
+      if (getLegacyMasksOf(sh).length) return true
+      try { if (eraseMasksForDrawShape(this.editor, sh).length) return true } catch {}
+    }
+    return false
+  }
+
   /** 计算某 band 在视口附近实际有墨迹的瓦片范围（返回 null 表示无可见墨迹） */
   private computeBandRange(bg: BandGroup, visB: Bounds, tilePage: number, txGrid0: number, tyGrid0: number, txGrid1: number, tyGrid1: number): { bx0: number; by0: number; bTxCount: number; bTyCount: number } | null {
     let bMinTx = Infinity, bMinTy = Infinity, bMaxTx = -Infinity, bMaxTy = -Infinity
@@ -1281,6 +1326,9 @@ class InkEngine {
       }
     }
     const bucket = this.bucket
+    const zoomingRecently = nowMs - this.lastZoomChangeAt < 350
+    // 仅缩放/换档相关帧需要判断哪些笔迹带擦除遮罩；普通绘制帧不扫描全页
+    this.currentMaskedIds = (this.rebuildPending || zoomingRecently) ? this.collectMaskedIds() : null
     // 空间网格由 ensureBandGrid 每帧按记录引用序列同步校验，不依赖 handleDiff 的异步时序
     if (this.zDirty) { this.zCache.clear(); this.zDirty = false }
     // 每次真正绘制帧同步读取 store 计算当前 bands（与 drawFrame 处于同一 store 时刻，增删笔迹/重排绝不落后一帧）
@@ -1353,8 +1401,9 @@ class InkEngine {
 
     // 缩放进行中（延迟换档期间视口变化让新瓦片进入）启用每帧 ~3.2ms 的瓦片构建预算，待建瓦片的笔迹用矢量兜底；
     // 纯平移/编辑/冷启动则同步建满（不产生逐帧矢量兜底开销）。
-    const zoomingRecently = nowMs - this.lastZoomChangeAt < 350
-    const buildBudget = (zoomingRecently && this.tiles.size > 0) ? { deadline: performance.now() + 3.2, built: 0, deferred: false } : undefined
+    const rawTileBudget = (globalThis as Record<string, unknown>).__dshTileBudgetMs
+    const tileBudgetMs = typeof rawTileBudget === 'number' ? rawTileBudget : 3.2
+    const buildBudget = (zoomingRecently && this.tiles.size > 0) ? { deadline: performance.now() + tileBudgetMs, built: 0, deferred: false } : undefined
     let anyPending = false
 
     let drawn = 0, culled = 0
