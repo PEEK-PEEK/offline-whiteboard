@@ -92,7 +92,10 @@ startOcr()
 
 // ---------- 与白板 App 的本机实时通道通信 ----------
 function postAppEvents(events) {
-  const ep = JSON.parse(fs.readFileSync(appEndpointFile, 'utf8'))
+  if (!fs.existsSync(appEndpointFile)) return Promise.reject(new Error('ai-live-disabled（白板「AI 协作」开关未开启）'))
+  let ep = null
+  try { ep = JSON.parse(fs.readFileSync(appEndpointFile, 'utf8')) } catch { return Promise.reject(new Error('ai-live-endpoint 读取失败')) }
+  if (!ep?.port || !ep?.token) return Promise.reject(new Error('ai-live-endpoint 无效'))
   return fetch(`http://127.0.0.1:${ep.port}/ai-live`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-dsh-ai-token': ep.token },
@@ -536,6 +539,27 @@ function cleanupAndExit(code) {
 process.on('SIGINT', () => cleanupAndExit(0))
 process.on('SIGTERM', () => cleanupAndExit(0))
 process.on('exit', () => { try { ocrChild?.kill() } catch {} })
+
+// 全局兜底：任何未捕获异常/Promise 拒绝只写日志，绝不让实时桥无声崩溃
+const errLogFile = path.join(path.dirname(infoFile), 'ai-companion-daemon-error.log')
+function logBridgeError(kind, err) {
+  try {
+    const line = `[${new Date().toISOString()}] ${kind}: ${err?.stack || String(err)}\n`
+    fs.appendFileSync(errLogFile, line, 'utf8')
+  } catch {}
+}
+process.on('unhandledRejection', (err) => { logBridgeError('unhandledRejection', err) })
+process.on('uncaughtException', (err) => { logBridgeError('uncaughtException', err) })
+
+// OCR 子进程意外退出时标记未就绪并延迟自动拉起
+process.on('beforeExit', () => {})
+try {
+  ocrChild?.on('exit', (code) => {
+    ocrReady = false
+    logBridgeError('ocr-exit', 'exit code=' + code)
+    setTimeout(() => { try { if (!ocrChild || ocrChild.exitCode !== null) startOcr() } catch (e) { logBridgeError('ocr-respawn', e) } }, 1500)
+  })
+} catch {}
 
 let registered = false
 const heartbeatTimer = setInterval(() => {
