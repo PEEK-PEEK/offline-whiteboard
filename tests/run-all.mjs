@@ -46,6 +46,7 @@ const ALL_SUITES = [
   { file: 'verify-band-zorder.mjs', label: '墨迹与形状 z 序（band 空间过滤/重叠合并与整数 z-index）' },
   { file: 'verify-middlepan-cursor.mjs', label: '中键平移与橡皮光圈（平移中隐藏、松开按真实光标位置恢复）' },
   { file: 'verify-zoom-erase-mask.mjs', label: '缩放分帧兜底：带擦除遮罩的笔迹不得走无遮罩矢量直绘' },
+  { file: 'verify-board-bg.mjs', label: '背景叠层：切板/重进后点阵层与 tldraw 网格互斥可见' },
 ]
 
 function parseOnly(args) {

@@ -285,7 +285,9 @@ function patchUpdateHoveredShape(file) {
   const before = readFileSync(file, 'utf8')
   let src = before
   const anchor = 'function _updateHoveredShapeId(editor) {\n  const hitShape = editor.getShapeAtPoint('
-  const inject = 'function _updateHoveredShapeId(editor) {\n  // dsh: 中键平移期间跳过悬停命中检测——Canvas 模式下渲染列表含全部笔迹，getShapeAtPoint 每次会遍历/求值大量几何；\n  // 平移中悬停结果不需要更新，跳过并清除旧悬停态即可。\n  const dshG = typeof globalThis !== "undefined" ? globalThis : null;\n  if (dshG && dshG.__dshMiddlePanning === true) {\n    if (editor.getHoveredShapeId() !== null) { try { editor.setHoveredShape(null); } catch {} }\n    return;\n  }\n  const hitShape = editor.getShapeAtPoint('
+  const inject = 'function _updateHoveredShapeId(editor) {\n  // dsh: 中键平移/滚轮缩放动画期间跳过悬停命中检测——Canvas 模式下渲染列表含全部笔迹，getShapeAtPoint 每次会遍历/求值大量几何；\n  // 平移/缩放中悬停结果不需要更新，跳过并清除旧悬停态即可。\n  const dshG = typeof globalThis !== "undefined" ? globalThis : null;\n  if (dshG && (dshG.__dshMiddlePanning === true || dshG.__dshZooming === true)) {\n    if (editor.getHoveredShapeId() !== null) { try { editor.setHoveredShape(null); } catch {} }\n    return;\n  }\n  const hitShape = editor.getShapeAtPoint('
+  // 升级旧版仅平移短路的补丁
+  if (src.includes('if (dshG && dshG.__dshMiddlePanning === true) {')) src = src.replace('if (dshG && dshG.__dshMiddlePanning === true) {', 'if (dshG && (dshG.__dshMiddlePanning === true || dshG.__dshZooming === true)) {')
   if (src.includes(anchor) && !src.includes('dshG.__dshMiddlePanning')) src = src.replace(anchor, inject)
   const changed = src !== before
   if (changed) writeFileSync(file, src)
@@ -293,7 +295,7 @@ function patchUpdateHoveredShape(file) {
 }
 
 function verifyUpdateHoveredShape(file, src) {
-  if (!src.includes('dshG.__dshMiddlePanning === true')) fail(`${file}: 补丁后未找到中键平移跳过悬停命中检测（dshMiddlePanning）`)
+  if (!src.includes('dshG.__dshMiddlePanning === true || dshG.__dshZooming === true')) fail(`${file}: 补丁后未找到平移/缩放跳过悬停命中检测（dshMiddlePanning/dshZooming）`)
 }
 
 /* ---------------- 6) BackToContent.mjs：Canvas 模式停止全板可见性轮询 ---------------- */
@@ -498,6 +500,6 @@ if (problems.length > 0) {
   console.error('请人工核对 tldraw 的 getPath.mjs / @tldraw/utils throttle.mjs 并同步修正 scripts/patch-tldraw.mjs。')
   process.exit(1)
 } else {
-  console.log(`[patch-tldraw] ✓ 全部生效: streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距；Canvas 模式跳过笔迹 DOM 渲染列表；notVisibleShapes 仅算非墨迹形状；BackToContent Canvas 模式短路；平移期跳过悬停检测；小地图 120ms 节流（落笔期间延后）`)
+  console.log(`[patch-tldraw] ✓ 全部生效: streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距；Canvas 模式跳过笔迹 DOM 渲染列表；notVisibleShapes 仅算非墨迹形状；BackToContent Canvas 模式短路；平移/缩放期跳过悬停检测；小地图 120ms 节流（落笔期间延后）`)
   console.log(`[patch-tldraw] ✓ 本次新补丁 ${patchedFiles} 个文件，校验通过 ${verifiedFiles} 个文件（幂等：重复执行安全）`)
 }

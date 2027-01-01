@@ -134,8 +134,8 @@ function setupMiddlePan(editor: Editor): () => void {
   let velX = 0 // px / ms
   let velY = 0
   let lastMoveT = 0
-  const INERTIA_GAIN = 0.16 // 松手后的初速度比例（一丢丢惯性，快速拖动也只多滑约二三十像素）
-  const INERTIA_TAU = 80 // ms，速度指数衰减时间常数
+  const INERTIA_GAIN = 0.24 // 松手后的初速度比例（一丢丢惯性，快速拖动约多滑 40~50 像素）
+  const INERTIA_TAU = 95 // ms，速度指数衰减时间常数
   const INERTIA_MIN_SPEED = 0.025 // px/ms，低于此速度停止惯性
 
   const applyDelta = (dx: number, dy: number) => {
@@ -304,6 +304,7 @@ function setupWheelZoom(editor: Editor): () => void {
     // 关键：必须同时清 lastApplied！否则外部相机变化打断缩放后，旧的 lastApplied 永久残留，
     // 导致后续每次滚轮缩放第一帧都被误判为“外部打断”而立刻取消（滚轮缩放死锁失灵）。
     lastApplied = null
+    ;(globalThis as Record<string, unknown>).__dshZooming = false
   }
 
   const tick = () => {
@@ -332,6 +333,10 @@ function setupWheelZoom(editor: Editor): () => void {
   const onWheel = (e: WheelEvent) => {
     e.preventDefault()
     e.stopImmediatePropagation()
+    // 缩放动画期间标记：updateHoveredShapeId 补丁据此短路全板悬停命中检测（缩放时 tldraw 仍会因 tick 触发
+    // getShapeAtPoint，每次 ~5-10ms，实测对应一半以上的缩放慢帧），并清除旧悬停高亮。
+    ;(globalThis as Record<string, unknown>).__dshZooming = true
+    try { if (editor.getHoveredShapeId() != null) editor.setHoveredShape(null) } catch {}
     const delta = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY
     const cam = editor.getCamera()
     const rect = container.getBoundingClientRect()
@@ -352,9 +357,11 @@ function setupWheelZoom(editor: Editor): () => void {
   }
 
   container.addEventListener('wheel', onWheel, { capture: true, passive: false })
+  ;(globalThis as Record<string, unknown>).__dshZooming = false
   return () => {
     container.removeEventListener('wheel', onWheel, true)
     if (raf) cancelAnimationFrame(raf)
+    ;(globalThis as Record<string, unknown>).__dshZooming = false
   }
 }
 
@@ -520,6 +527,9 @@ function setupDots(editor: Editor): () => void {
   const container = editor.getContainer()
   const dots = document.createElement('div')
   dots.className = 'dsh-dots'
+  // 按当前背景模式初始化显隐：此前依赖后续 applyBg 查询 .dsh-dots，但挂载时 applyBg 先于本函数执行，
+  // 找不到节点导致 grid/plain 模式下自定义点阵层残留可见，与 tldraw 自带网格叠成两份错位背景（切一次背景才恢复）。
+  dots.style.display = loadBg() === 'dots' ? 'block' : 'none'
   container.insertBefore(dots, container.firstChild)
 
   const PAD = 300
@@ -1183,7 +1193,6 @@ function App() {
       try { delete g.__dshMigrateLegacyMasks } catch {}
     })
 
-    safeSetup('applyBg', () => { applyBg(editor, bgRef.current) })
     // 包装 tldraw 本地同步客户端 close：关板/切板卸载时先落盘最后 350ms 节流队列再关闭 IndexedDB 连接
     safeSetup('wrapClientClose', () => wrapClientCloseForFlush(editor))
 
@@ -1233,6 +1242,8 @@ function App() {
     safeSetup('middlePan', () => setupMiddlePan(editor))
     safeSetup('penButtons', () => setupPenButtons(editor))
     safeSetup('dots', () => setupDots(editor))
+    // 注意顺序：必须在 setupDots 之后调用，applyBg 才能查询到 .dsh-dots 并按当前背景设置显隐（grid/plain 时隐藏自定义点阵）
+    safeSetup('applyBg', () => { applyBg(editor, bgRef.current) })
     safeSetup('eraserCursor', () => setupEraserCursor(editor))
     safeSetup('penModeRelease', () => setupPenModeRelease(editor))
     safeSetup('penGestureGuard', () => setupPenGestureGuard(editor))
@@ -1477,6 +1488,7 @@ function App() {
     if (!bridge || !agentEnabled || typeof bridge.saveAgentExport !== 'function') return
     let cancelled = false
     let lastSig = ''
+    let lastViewSig = ''
     let dirtyAt = 0
     let lastExportedSig = ''
     let saving = false
@@ -1487,10 +1499,14 @@ function App() {
       try { if (ed.inputs.isPointing) return } catch {}
       const cam = ed.getCamera()
       const sel = ed.getSelectedShapeIds().join(',')
-      const sig = `${currentId}|${docVersionRef.current}|${cam.x.toFixed(1)},${cam.y.toFixed(1)},${cam.z.toFixed(3)}|${sel}`
+      // 只有白板内容变化才触发整板 PNG/SVG 导出；相机移动/选择变化只用于延后导出（内容修改后若用户正在平移缩放，等停下来再导）。
+      // 否则大板（2400+ 形状）每次平移/缩放/选择停稳 1.5s 后都要整板重渲一次（实测单次 95~361ms 卡顿）。
+      const sig = `${currentId}|${docVersionRef.current}`
+      const viewSig = `${cam.x.toFixed(1)},${cam.y.toFixed(1)},${cam.z.toFixed(3)}|${sel}`
       const now = Date.now()
-      if (sig !== lastSig) {
+      if (sig !== lastSig || viewSig !== lastViewSig) {
         lastSig = sig
+        lastViewSig = viewSig
         dirtyAt = now
         return
       }

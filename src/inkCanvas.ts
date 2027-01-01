@@ -754,7 +754,7 @@ class InkEngine {
     ctx.restore()
   }
 
-  private buildTile(band: BandGroup, grid: BandGrid, tx: number, ty: number, bucket: number, tilePage: number, zoom: number, dark: boolean, vectorOnly: Set<string>, budget?: { deadline: number; built: number; deferred: boolean }): Tile | null {
+  private buildTile(band: BandGroup, grid: BandGrid, tx: number, ty: number, bucket: number, tilePage: number, zoom: number, dark: boolean, vectorOnly: Set<string>, budget?: { deadline: number; built: number; deferred: boolean }, deferMaskedSafe?: boolean): Tile | null {
     const key = this.tileKey(band.key, tx, ty, bucket)
     const x0 = tx * tilePage, y0 = ty * tilePage, x1 = x0 + tilePage, y1 = y0 + tilePage
     const tileShapes: TLShape[] = []
@@ -792,9 +792,11 @@ class InkEngine {
       this.tileBytes -= existing.bytes
       this.tiles.delete(key)
     } else if (budget && budget.built > 0 && performance.now() > budget.deadline) {
-      // 本帧预算已用完：通常留待下一帧构建（由矢量层兜底）；但瓦片里一旦含带擦除遮罩的笔迹，
+      // 本帧预算已用完：通常留待下一帧构建（由矢量层兜底）；但视口内的瓦片里一旦含带擦除遮罩的笔迹，
       // 绝不能落到无遮罩的 drawShapeVectorOnBand（被擦掉的部分会在待建期间闪回），必须强制同步整张建出。
-      if (this.tileHasMaskedShape(tileShapes)) {
+      // deferMaskedSafe=true 的情形可安全延后：换档重建预构建阶段（旧画布继续显示，不走矢量兜底），
+      // 或瓦片完全在视口外（pending 矢量兜底只看视口内笔迹，这些带遮罩笔迹不可见）。
+      if (!deferMaskedSafe && this.tileHasMaskedShape(tileShapes)) {
         // 继续走下面同步构建
       } else {
         budget.deferred = true
@@ -1387,7 +1389,7 @@ class InkEngine {
             if (!inViewport) { padCells.push({ bg, grid, tx, ty, vectorOnly }); continue }
             if (viewportPending) continue // 本帧预算已用完，视口内仍有待建，不再继续尝试
             budget.deferred = false
-            const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly, budget)
+            const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly, budget, true)
             if (!tile && budget.deferred) viewportPending = true
           }
         }
@@ -1470,7 +1472,9 @@ class InkEngine {
           const key = this.tileKey(bg.key, tx, ty, bucket)
           this.visibleKeys.add(key)
           if (buildBudget) buildBudget.deferred = false
-          const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly, buildBudget)
+          // 仅视口内瓦片里的带遮罩笔迹才强制同步构建；视口外 pad 瓦片可安全延后（不会被矢量兜底画出）
+          const cellInView = tx * tilePage < vpB.maxX && (tx + 1) * tilePage > vpB.minX && ty * tilePage < vpB.maxY && (ty + 1) * tilePage > vpB.minY
+          const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly, buildBudget, !cellInView)
           if (!tile && buildBudget && buildBudget.deferred) {
             bandPending = true
             // 记录这张待建瓦片覆盖的完整笔迹（本帧用矢量兜底补画，绝不整 band 矢量重绘）
