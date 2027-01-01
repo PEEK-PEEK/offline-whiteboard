@@ -112,7 +112,34 @@ try {
     if (await ev(`!!window.dshDesktop && typeof window.dshDesktop.saveAgentExport === 'function'`)) {
       expect('面板含 AI 协作开关/状态', await ev(`!!document.querySelector('[data-testid="dsh-agent-toggle"]') && !!document.querySelector('[data-testid="dsh-agent-status"]')`), true)
     }
-    expect('面板含橡皮加速开关', await ev(`!!document.querySelector('[data-testid="dsh-eraser-speed-toggle"]')`), true)
+    expect('去重：设置面板已移除重复的橡皮加速开关（唯一开关留在橡皮工具面板）', await ev(`!!document.querySelector('[data-testid="dsh-eraser-speed-toggle"]')`), false)
+    expect('设置面板含主题三态选择器（浅色/深色/跟随系统）', await ev(`['dsh-theme-light','dsh-theme-dark','dsh-theme-system'].every(id => !!document.querySelector('[data-testid="'+id+'"]'))`), true)
+    expect('AI 协作开关采用统一 switch 语义', await ev(`document.querySelector('[data-testid="dsh-agent-toggle"]')?.getAttribute('role')`), 'switch')
+
+    // 3b. 双主题与原生偏好同源同步测试（切完恢复原偏好）
+    const prevColorScheme = await ev(`window.__editor.user.getUserPreferences().colorScheme || 'system'`)
+    await ev(`document.querySelector('[data-testid="dsh-theme-dark"]').click(); 1`)
+    await sleep(200)
+    const darkOk = await ev(`(() => {
+      const app = document.querySelector('.dsh-app')
+      const modal = document.querySelector('[data-testid="dsh-board-panel"]')
+      const bg = modal ? getComputedStyle(modal).backgroundColor : ''
+      return app?.classList.contains('tl-theme__dark') && bg !== 'rgb(255, 255, 255)' && bg !== 'rgb(252, 252, 252)' && window.__editor.user.getIsDarkMode() === true
+    })()`)
+    expect('切深色后 .dsh-app 与弹窗同步深色（不再是白底补丁失效）', darkOk, true)
+    await ev(`document.querySelector('[data-testid="dsh-theme-light"]').click(); 1`)
+    await sleep(150)
+    expect('切回浅色后 .dsh-app 同步浅色且画布偏好为 light', await ev(`document.querySelector('.dsh-app')?.classList.contains('tl-theme__light') && window.__editor.user.getUserPreferences().colorScheme === 'light'`), true)
+    await ev(`window.__editor.user.updateUserPreferences({ colorScheme: ${JSON.stringify(prevColorScheme)} }); 1`)
+    await sleep(200)
+
+    // 3c. 弹窗互斥：开着白板面板时打开帮助，旧面板自动关闭，Esc 一次只关当前这一个
+    await ev(`window.dispatchEvent(new CustomEvent('dsh-ui-action', { detail: 'help' })); 1`)
+    await sleep(150)
+    expect('互斥：打开帮助后白板设置面板自动关闭（不叠层）', `${await ev(`!!document.querySelector('[data-testid="dsh-board-panel"]')`)}/${await ev(`!!document.querySelector('[data-testid="dsh-help"]')`)}`, 'false/true')
+    await ev(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), 'ok'`)
+    await sleep(120)
+    expect('互斥后 Esc 关闭当前帮助且不残留其它面板', await ev(`!document.querySelector('[data-testid="dsh-help"]') && !document.querySelector('[data-testid="dsh-board-panel"]')`), true)
     await ev(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), 'ok'`)
     await sleep(120)
     expect('Esc 关闭白板面板', await ev(`!document.querySelector('[data-testid="dsh-board-panel"]')`), true)
@@ -177,6 +204,23 @@ try {
     await click('dsh-focus-exit')
     await sleep(120)
     expect('退出专注恢复', await ev(`!document.body.classList.contains('dsh-focus-mode') && !document.querySelector('[data-testid="dsh-focus-exit"]')`), true)
+    // 原生专注模式与自定义专注状态双向同步验证
+    await ev(`window.__editor.updateInstanceState({ isFocusMode: true }); 1`)
+    await sleep(200)
+    expect('原生偏好切专注时插件专注状态同步进入', await ev(`document.body.classList.contains('dsh-focus-mode') && !!document.querySelector('[data-testid="dsh-focus-exit"]')`), true)
+    await ev(`window.__editor.updateInstanceState({ isFocusMode: false }); 1`)
+    await sleep(200)
+    expect('原生偏好退出专注时插件状态同步退出', await ev(`!document.body.classList.contains('dsh-focus-mode')`), true)
+    // 原生网格开关与背景状态同步验证（结束后恢复原背景）
+    await ev(`window.__testSavedBg = localStorage.getItem('dsh-bg-mode-v1'); window.__editor.updateInstanceState({ isGridMode: false }); 1`)
+    await sleep(120)
+    await ev(`window.__editor.updateInstanceState({ isGridMode: true }); 1`)
+    await sleep(150)
+    expect('原生切网格开启时背景状态同步为 grid', await ev(`localStorage.getItem('dsh-bg-mode-v1') === 'grid'`), true)
+    await ev(`window.__editor.updateInstanceState({ isGridMode: false }); 1`)
+    await sleep(150)
+    expect('原生切网格关闭时背景状态同步为 plain', await ev(`localStorage.getItem('dsh-bg-mode-v1') === 'plain'`), true)
+    await ev(`(() => { localStorage.setItem('dsh-bg-mode-v1', window.__testSavedBg || 'dots'); window.__editor.updateInstanceState({ isGridMode: localStorage.getItem('dsh-bg-mode-v1') === 'grid' }); return 1 })()`)
 
     // 10. 本地插件示例：命令 + 用户自制模板（写入专属临时文件，结束后恢复/删除并重载）
     try {

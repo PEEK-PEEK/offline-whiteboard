@@ -4,8 +4,10 @@ import { collabManager } from './collab/manager'
 import { CollabPanel, CollabPeerCursors } from './collab/CollabPanel'
 import { offlineAssetUrls } from './offlineAssetUrls'
 import { createRoot } from 'react-dom/client'
-import { Tldraw, type Editor } from 'tldraw'
+import { Tldraw, useValue, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
+import './ui/dsh-ui.css'
+import { setColorSchemePref, useEditorThemeSignals } from './ui/theme'
 import { buildCanvasExport, renderCanvasArtifacts } from './agentExport'
 import { executeAgentCommand } from './agentWrite'
 import { mountInkCanvas } from './inkCanvas'
@@ -749,6 +751,46 @@ type PendingCollabLoad = {
 const pendingCollabLoads = new Map<string, PendingCollabLoad>()
 
 /* ================= 应用组件 ================= */
+/** 基于 tldraw 信号（useValue）做专注模式与网格背景的单源双向同步，保证原生偏好/菜单/胶囊/快捷键全部一致 */
+function BoardStateSync({ editor, applyBgFn }: { editor: Editor; applyBgFn: (ed: Editor, mode: BgMode) => void }) {
+  const nativeFocus = useValue('wbNativeFocusMode', () => editor.getInstanceState().isFocusMode, [editor])
+  const isGridMode = useValue('wbIsGridMode', () => editor.getInstanceState().isGridMode, [editor])
+  const pluginFocus = useValue('wbPluginFocusMode', () => pluginRuntime.isFocusMode(), [])
+
+  // 原生专注状态（如原生偏好菜单切换） → 同步插件状态
+  useEffect(() => {
+    if (nativeFocus !== pluginRuntime.isFocusMode()) pluginRuntime.setFocusMode(nativeFocus)
+  }, [nativeFocus])
+
+  // 插件专注状态（如左上胶囊/Ctrl+Shift+F/命令面板切换） → 同步原生 isFocusMode
+  useEffect(() => {
+    try {
+      if (pluginFocus !== editor.getInstanceState().isFocusMode) editor.updateInstanceState({ isFocusMode: pluginFocus })
+    } catch {}
+  }, [pluginFocus, editor])
+
+  // 网格 isGridMode 与自定义背景 bg（dots / grid / plain）同步：原生网格开关与菜单/胶囊背景状态永不脱节
+  useEffect(() => {
+    try {
+      const curRaw = localStorage.getItem(BG_KEY)
+      const curBg = curRaw === 'grid' || curRaw === 'plain' || curRaw === 'dots' ? curRaw : 'dots'
+      if (isGridMode && curBg !== 'grid') {
+        localStorage.setItem(BG_KEY, 'grid')
+        applyBgFn(editor, 'grid')
+        window.dispatchEvent(new CustomEvent('dsh-bg-change', { detail: 'grid' }))
+        window.dispatchEvent(new CustomEvent('dsh-bg-sync-state'))
+      } else if (!isGridMode && curBg === 'grid') {
+        localStorage.setItem(BG_KEY, 'plain')
+        applyBgFn(editor, 'plain')
+        window.dispatchEvent(new CustomEvent('dsh-bg-change', { detail: 'plain' }))
+        window.dispatchEvent(new CustomEvent('dsh-bg-sync-state'))
+      }
+    } catch {}
+  }, [isGridMode, editor, applyBgFn])
+
+  return null
+}
+
 function App() {
   const [boards, setBoards] = useState<Board[]>(loadBoards)
   const [currentId, setCurrentId] = useState<string>(() => loadBoards()[0].id)
@@ -812,9 +854,11 @@ function App() {
   const cycleBg = () => {
     const order: BgMode[] = ['dots', 'grid', 'plain']
     const next = order[(order.indexOf(bgRef.current) + 1) % order.length]
+    bgRef.current = next
     setBg(next)
     try { localStorage.setItem(BG_KEY, next) } catch {}
     if (editorRef.current) applyBg(editorRef.current, next)
+    try { window.dispatchEvent(new CustomEvent('dsh-bg-change', { detail: next })) } catch {}
   }
   cycleBgRef.current = cycleBg
 
@@ -873,11 +917,11 @@ function App() {
         setPaletteOpen(true)
         setPanelOpen(false)
       },
-      setFocusMode: (on: boolean) => setFocusOn(on),
+      setFocusMode: (on: boolean) => pluginRuntime.setFocusMode(on),
       isFocusMode: () => pluginRuntime.isFocusMode(),
       openPluginsFolder: () => { window.dshDesktop?.openPlugins?.().catch(() => {}) },
       cycleBg: () => cycleBgRef.current?.(),
-      openHelp: () => setHelpOpen(true),
+      openHelp: () => { setPanelOpen(false); setCollabOpen(false); setPaletteOpen(false); pluginRuntime.closePanel(); setHelpOpen(true) },
       reloadLocalPlugins: () => pluginRuntime.reloadLocalPlugins(),
     }
     pluginRuntime.setBridge(bridge)
@@ -984,6 +1028,7 @@ function App() {
     }
     editorRef.current = editor
     editorBoardIdRef.current = mountedBoardId
+    setLiveEditor(editor)
     docVersionRef.current++
     lastBackupVerRef.current = -1
     setToolId(editor.getCurrentToolId())
@@ -1061,8 +1106,6 @@ function App() {
     safeSetup('penGestureGuard', () => setupPenGestureGuard(editor))
     safeSetup('inkCanvas', () => mountInkCanvas(editor))
     safeSetup('aiLivePainter', () => mountAiLivePainter(editor, mountedBoardId, () => editorBoardIdRef.current === mountedBoardId))
-
-    // 插件事件 + 工具 id / 文档版本号同步（只监听真实 document 变化，空闲零开销）
     safeSetup('storeListeners', () => {
       const unsubDoc = editor.store.listen(() => {
         docVersionRef.current++
@@ -1077,6 +1120,7 @@ function App() {
 
     return () => {
       unmountedBeforeLoadResolve = true
+      setLiveEditor((prev) => (prev === editor ? null : prev))
       try { collabManager.onEditorUnmount(editor) } catch {}
       if (editorRef.current === editor) { editorRef.current = null; editorBoardIdRef.current = null }
       for (let i = cleanups.length - 1; i >= 0; i--) {
@@ -1093,65 +1137,80 @@ function App() {
 
   // 专注模式、插件注册表订阅
   useEffect(() => pluginRuntime.subscribe(() => setFocusOn(pluginRuntime.isFocusMode())), [])
+  // 当原生网格/外部事件修改背景时同步 React bg 状态与 localStorage（保持 React state 与 store 一致）
+  useEffect(() => {
+    const sync = () => setBg(loadBg())
+    window.addEventListener('dsh-bg-change', sync)
+    window.addEventListener('dsh-bg-sync-state', sync)
+    return () => { window.removeEventListener('dsh-bg-change', sync); window.removeEventListener('dsh-bg-sync-state', sync) }
+  }, [])
 
-  // 原生汉堡菜单动作总线：菜单点击后打开对应白板能力
+  // 统一互斥管理器：同一时刻最多只开一个面板/弹窗，打开任一前关闭其它全部
+  const closeAllSurfaces = () => {
+    setPanelOpen(false)
+    setHelpOpen(false)
+    setCollabOpen(false)
+    setPaletteOpen(false)
+    pluginRuntime.closePanel()
+  }
+
+  // 原生汉堡菜单动作总线：菜单点击后打开对应白板能力（互斥打开，杜绝面板叠压）
   useEffect(() => {
     const onAction = (e: Event) => {
       const action = (e as CustomEvent<string>).detail
       switch (action) {
         case 'boards':
-          setHelpOpen(false)
-          setPaletteOpen(false)
-          pluginRuntime.closePanel()
+          closeAllSurfaces()
           setPanelOpen(true)
           break
         case 'plugins':
-          setPanelOpen(false)
-          setHelpOpen(false)
-          setPaletteOpen(false)
+          closeAllSurfaces()
           pluginRuntime.runCommand('plugins.manager')
           break
         case 'command-palette':
-          setPanelOpen(false)
-          setHelpOpen(false)
-          pluginRuntime.closePanel()
+          closeAllSurfaces()
           setPaletteQuery('')
           setPaletteOpen(true)
           break
         case 'focus-toggle':
+          closeAllSurfaces()
           pluginRuntime.runCommand('focus.toggle')
           break
         case 'bg-cycle':
           cycleBgRef.current?.()
           break
         case 'help':
-          setPanelOpen(false)
-          setPaletteOpen(false)
-          pluginRuntime.closePanel()
+          closeAllSurfaces()
           setHelpOpen(true)
           break
         case 'collab':
-          setPanelOpen(false)
-          setPaletteOpen(false)
-          pluginRuntime.closePanel()
-          setHelpOpen(false)
+          closeAllSurfaces()
           setCollabOpen(true)
           break
       }
     }
     window.addEventListener('dsh-ui-action', onAction)
     return () => window.removeEventListener('dsh-ui-action', onAction)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 白板面板 Esc 关闭
+  // 统一 Esc 关闭栈顶当前唯一面板（bubble 阶段；重命名输入框自己的 Esc 让行，不一次连环关多层）
   useEffect(() => {
-    if (!panelOpen) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setPanelOpen(false) }
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      const t = e.target as HTMLElement | null
+      if (t && t.classList && t.classList.contains('dsh-rename')) return // 交给重命名 input 取消重命名
+      if (paletteOpen) { setPaletteOpen(false); return }
+      if (helpOpen) { setHelpOpen(false); return }
+      if (collabOpen) { setCollabOpen(false); return }
+      if (panelOpen) { setPanelOpen(false); return }
+      if (pluginRuntime.getActivePanelId()) { pluginRuntime.closePanel(); return }
     }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [panelOpen])
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [paletteOpen, helpOpen, collabOpen, panelOpen])
+
+
 
   // 全局快捷键：Ctrl/Cmd+K 命令面板；命令声明的 Ctrl+Shift+F 专注模式
   // 在用户编辑文字/输入框时不拦截（命令面板自身的输入框除外）
@@ -1449,6 +1508,95 @@ function App() {
     setEraserSizeState(z)
   }
 
+  // 主题（与 tldraw 原生 colorScheme 同一数据源；.dsh-app 挂对应主题类使 tldraw 变量覆盖所有自定义 UI）
+  const [liveEditor, setLiveEditor] = useState<Editor | null>(null)
+  const { pref: colorSchemePref, isDark: themeIsDark } = useEditorThemeSignals(liveEditor)
+
+  // 本地离线识字与感知接口配置状态（仅在桌面 IPC 支持时启用）
+  type LocalOcrInfoState = {
+    installed: boolean
+    enabled: boolean
+    downloading: boolean
+    sizeBytes: number
+    config: { visionEnabled: boolean; baseUrl: string; model: string; hasApiKey: boolean; apiKeyMasked: string }
+  }
+  const [localOcrInfo, setLocalOcrInfo] = useState<LocalOcrInfoState | null>(null)
+  const [localOcrPct, setLocalOcrPct] = useState(0)
+  const [localOcrMsg, setLocalOcrMsg] = useState('')
+  const [visBaseUrlInput, setVisBaseUrlInput] = useState('')
+  const [visModelInput, setVisModelInput] = useState('')
+  const [visApiKeyInput, setVisApiKeyInput] = useState('')
+  const [visEnabledInput, setVisEnabledInput] = useState(true)
+  const [percepMsg, setPercepMsg] = useState('')
+
+  const refreshLocalOcrInfo = async () => {
+    const br = window.dshDesktop as unknown as { getLocalOcrInfo?: () => Promise<LocalOcrInfoState & { progress?: { percent?: number; message?: string } }> } | undefined
+    if (!br || typeof br.getLocalOcrInfo !== 'function') return
+    try {
+      const info = await br.getLocalOcrInfo()
+      setLocalOcrInfo(info)
+      setVisBaseUrlInput(info.config.baseUrl || '')
+      setVisModelInput(info.config.model || '')
+      setVisEnabledInput(info.config.visionEnabled !== false)
+      if (info.progress) { setLocalOcrPct(info.progress.percent || 0); setLocalOcrMsg(info.progress.message || '') }
+    } catch {}
+  }
+
+  useEffect(() => {
+    if (!panelOpen) return
+    void refreshLocalOcrInfo()
+    const br = window.dshDesktop as unknown as { onLocalOcrProgress?: (cb: (p: { percent: number; message: string; phase: string }) => void) => () => void } | undefined
+    const unsub = br && typeof br.onLocalOcrProgress === 'function' ? br.onLocalOcrProgress((p) => {
+      setLocalOcrPct(p.percent || 0)
+      setLocalOcrMsg(p.message || '')
+      if (p.phase === 'done' || p.phase === 'error') void refreshLocalOcrInfo()
+    }) : undefined
+    return () => { try { unsub?.() } catch {} }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelOpen])
+
+  const onDownloadLocalOcr = async () => {
+    const br = window.dshDesktop as unknown as { downloadLocalOcr?: () => Promise<{ ok: boolean; error?: string }> } | undefined
+    if (!br || typeof br.downloadLocalOcr !== 'function') return
+    setLocalOcrPct(1)
+    setLocalOcrMsg('准备下载本地离线识字组件…')
+    const r = await br.downloadLocalOcr()
+    if (!r?.ok) setLocalOcrMsg('下载未完成：' + (r?.error || '已取消或失败'))
+    await refreshLocalOcrInfo()
+  }
+
+  const onRemoveLocalOcr = async () => {
+    const br = window.dshDesktop as unknown as { removeLocalOcr?: () => Promise<{ ok: boolean }> } | undefined
+    if (!br || typeof br.removeLocalOcr !== 'function') return
+    await br.removeLocalOcr()
+    await refreshLocalOcrInfo()
+  }
+
+  const onToggleLocalOcrEnabled = async (next: boolean) => {
+    const br = window.dshDesktop as unknown as { savePerceptionConfig?: (p: Record<string, unknown>) => Promise<{ ok: boolean }> } | undefined
+    if (!br || typeof br.savePerceptionConfig !== 'function') return
+    await br.savePerceptionConfig({ localOcrEnabled: next })
+    await refreshLocalOcrInfo()
+  }
+
+  const onSavePerception = async () => {
+    const br = window.dshDesktop as unknown as { savePerceptionConfig?: (p: Record<string, unknown>) => Promise<{ ok: boolean; error?: string }> } | undefined
+    if (!br || typeof br.savePerceptionConfig !== 'function') return
+    const r = await br.savePerceptionConfig({
+      visionEnabled: visEnabledInput,
+      baseUrl: visBaseUrlInput.trim(),
+      model: visModelInput.trim(),
+      ...(visApiKeyInput.trim() ? { apiKey: visApiKeyInput.trim() } : {}),
+    })
+    if (r?.ok) {
+      setVisApiKeyInput('')
+      setPercepMsg('已保存，立即对后续手写识别生效')
+      await refreshLocalOcrInfo()
+    } else {
+      setPercepMsg('保存失败：' + (r?.error || '未知错误'))
+    }
+  }
+
 
   // FPS 性能表(?fps 或工具栏 FPS 按钮):统计 rAF 帧率、平均帧间隔、最慢帧
   useEffect(() => {
@@ -1488,7 +1636,7 @@ function App() {
   }, [fpsOn])
 
   return (
-    <div className="dsh-app">
+    <div className={themeIsDark ? "dsh-app tl-theme__dark" : "dsh-app tl-theme__light"}>
       <Tldraw
         key={currentId}
         persistenceKey={`offline-whiteboard-${currentId}`}
@@ -1499,6 +1647,7 @@ function App() {
         onMount={handleMount}
         components={{ MainMenu: DshMainMenu, Minimap: DshMinimap }}
       />
+      {liveEditor && <BoardStateSync editor={liveEditor} applyBgFn={applyBg} />}
       {toolId === 'eraser' && (
         <div className="dsh-eraser-panel" data-testid="dsh-eraser-panel" role="toolbar" aria-label="橡皮选项">
           <div className="dsh-er-section dsh-er-grid2">
@@ -1567,29 +1716,39 @@ function App() {
           </div>
         </div>
       )}
-      <div className="dsh-toolbar">
+      <div className="dsh-toolbar" role="toolbar" aria-label="画布快捷工具">
         <button
           className="dsh-tb-btn"
           data-testid="dsh-bg-btn"
           onClick={cycleBg}
-          title={`切换背景（当前：${bg === 'dots' ? '点阵' : bg === 'grid' ? '网格' : '素白'}，点击切换）`}
+          aria-label={`背景样式：${bg === 'dots' ? '点阵' : bg === 'grid' ? '网格' : '素白'}（点击切换）`}
+          title={`背景样式：当前为${bg === 'dots' ? '点阵' : bg === 'grid' ? '网格' : '素白'}，点击依次切换（也可在三横杠菜单切换）`}
         >
-          {bg === 'dots' ? '∷' : bg === 'grid' ? '⊞' : '□'}
+          {bg === 'dots' ? (
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="6" cy="6" r="1.8"/><circle cx="18" cy="6" r="1.8"/><circle cx="6" cy="18" r="1.8"/><circle cx="18" cy="18" r="1.8"/><circle cx="12" cy="12" r="1.8"/></svg>
+          ) : bg === 'grid' ? (
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M3.5 12h17M12 3.5v17"/></svg>
+          ) : (
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2.5"/></svg>
+          )}
         </button>
         <button
           className={'dsh-tb-btn' + (focusOn ? ' active' : '')}
           data-testid="dsh-focus-btn"
           onClick={() => pluginRuntime.setFocusMode(!focusOn)}
-          title="专注模式（Ctrl+Shift+F）：隐藏所有菜单和按钮，只留画布"
+          title="专注模式（Ctrl+Shift+F）：隐藏所有菜单与面板，只留画布"
+          aria-label="专注模式"
           aria-pressed={focusOn}
         >
-          ◎
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.5" fill="currentColor" stroke="none"/></svg>
         </button>
         <button
-          className="dsh-tb-btn"
+          className={'dsh-tb-btn' + (fpsOn ? ' active' : '')}
           data-testid="dsh-fps-btn"
           onClick={() => setFpsOn(!fpsOn)}
-          title="帧率性能表"
+          title="显示 / 隐藏实时帧率"
+          aria-label="帧率显示"
+          aria-pressed={fpsOn}
         >
           FPS
         </button>
@@ -1598,149 +1757,263 @@ function App() {
       {fpsOn && <div className="dsh-fps" data-testid="dsh-fps" ref={fpsRef} />}
 
       {panelOpen && (
-        <div className="dsh-panel" data-testid="dsh-board-panel">
-          <div className="dsh-panel-title">白板与备份</div>
-          {editorRef.current && (() => {
-            // 画布体检: 用久了有没有膨胀(形状数/局部擦除遮罩点数), 超过 800 个形状时建议拆新板
-            let total = 0
-            let draws = 0
-            let erases = 0
-            try {
-              const shapes = editorRef.current.getCurrentPageShapes()
-              total = shapes.length
-              for (const s of shapes) {
-                if (s.type === 'draw') draws++
-                else if (s.type === 'dsh-erase') erases++
-              }
-            } catch {}
-            const heavy = total > 800
-            return (
-              <div className="dsh-backup-status" data-testid="dsh-canvas-health" style={{ marginBottom: 6 }}>
-                画布体检：{total} 个对象（手绘 {draws} 笔{erases ? ` · 局部擦除 ${erases} 处` : ''}）
-                {heavy ? ' · 画布较大，建议新建白板继续（旧板保留）' : ''}
-              </div>
-            )
-          })()}
-          {boards.map((b) => (
-            <div key={b.id} className={'dsh-board-item' + (b.id === currentId ? ' dsh-current' : '')}>
-              {renameId === b.id ? (
-                <input
-                  className="dsh-rename"
-                  autoFocus
-                  defaultValue={b.name}
-                  onBlur={(e) => renameBoard(b.id, e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') renameBoard(b.id, (e.target as HTMLInputElement).value)
-                    if (e.key === 'Escape') setRenameId(null)
-                  }}
-                />
-              ) : (
-                <>
-                  <span className="dsh-board-name" onClick={() => switchBoard(b.id)}>
-                    {b.name}
-                  </span>
-                  <span className="dsh-board-ops">
-                    <button title="重命名" onClick={() => setRenameId(b.id)}>✎</button>
-                    {boards.length > 1 && (
-                      <button title="删除" data-testid="dsh-del-board" onClick={() => deleteBoard(b.id)}>🗑</button>
-                    )}
-                  </span>
-                </>
-              )}
+        <div className="dsh-modal-mask dsh-board-mask" data-testid="dsh-board-mask" onMouseDown={() => setPanelOpen(false)}>
+          <div
+            className="dsh-modal dsh-board-sheet"
+            data-testid="dsh-board-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label="白板与偏好设置"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="dsh-modal-head">
+              <span>白板与偏好设置<span className="dsh-modal-sub">Esc 或点遮罩关闭</span></span>
+              <button type="button" className="dsh-modal-close" data-testid="dsh-board-panel-close" aria-label="关闭面板" onClick={() => setPanelOpen(false)}>×</button>
             </div>
-          ))}
-          <button className="dsh-new-board" data-testid="dsh-new-board" onClick={() => createBoard()}>
-            + 新建白板
-          </button>
-          <div className="dsh-panel-sep" />
-          {typeof window !== 'undefined' && window.dshDesktop && (
-            <div className="dsh-backup-box">
-              <div className="dsh-backup-row">
-                <button
-                  className="dsh-backup-btn"
-                  data-testid="dsh-open-backups"
-                  onClick={() => window.dshDesktop?.openBackups()}
-                  title="打开自动备份文件夹"
-                >
-                  备份文件夹
-                </button>
-                <button
-                  className="dsh-backup-btn"
-                  data-testid="dsh-restore-backup"
-                  onClick={() => { void restoreBackup('latest') }}
-                  title="用最近一次自动备份恢复当前白板"
-                >
-                  恢复最近备份
-                </button>
-                <button
-                  className="dsh-backup-btn"
-                  data-testid="dsh-restore-prev-backup"
-                  onClick={() => { void restoreBackup('prev') }}
-                  title="恢复上一代自动备份（.prev），最近备份出问题时备用"
-                >
-                  上一份
-                </button>
+            <div className="dsh-modal-body">
+              {/* 第 1 节：白板管理 */}
+              <div className="dsh-sec">
+                <div className="dsh-sec-title">白板列表</div>
+                {editorRef.current && (() => {
+                  let total = 0, draws = 0, erases = 0
+                  try {
+                    const shapes = editorRef.current.getCurrentPageShapes()
+                    total = shapes.length
+                    for (const s of shapes) { if (s.type === 'draw') draws++; else if (s.type === 'dsh-erase') erases++ }
+                  } catch {}
+                  const heavy = total > 800
+                  return (
+                    <div className="dsh-status-note" data-testid="dsh-canvas-health" style={{ marginTop: 0, marginBottom: 8 }}>
+                      当前画布：{total} 个对象（手绘 {draws} 笔{erases ? ` · 局部擦痕 ${erases} 处` : ''}）{heavy ? ' · 画布较大，建议新建白板继续' : ''}
+                    </div>
+                  )
+                })()}
+                <div className="dsh-board-list">
+                  {boards.map((b) => (
+                    <div key={b.id} className={'dsh-board-item' + (b.id === currentId ? ' dsh-current' : '')}>
+                      {renameId === b.id ? (
+                        <input
+                          className="dsh-rename"
+                          autoFocus
+                          defaultValue={b.name}
+                          onBlur={(e) => renameBoard(b.id, e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') renameBoard(b.id, (e.target as HTMLInputElement).value)
+                            if (e.key === 'Escape') setRenameId(null)
+                          }}
+                        />
+                      ) : (
+                        <>
+                          <span className="dsh-board-name" onClick={() => switchBoard(b.id)} title={`切换到「${b.name}」`}>
+                            {b.name}{b.id === currentId ? '（当前）' : ''}
+                          </span>
+                          <span className="dsh-board-ops">
+                            <button type="button" title="重命名" aria-label="重命名白板" onClick={() => setRenameId(b.id)}>
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                            </button>
+                            {boards.length > 1 && (
+                              <button type="button" title="删除" aria-label="删除白板" data-testid="dsh-del-board" onClick={() => deleteBoard(b.id)}>
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 15h10l1-15"/></svg>
+                              </button>
+                            )}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <button className="dsh-new-board" data-testid="dsh-new-board" onClick={() => createBoard()}>+ 新建白板</button>
               </div>
-              <div className="dsh-backup-status" data-testid="dsh-backup-status">
-                自动备份{backupStatus ? ' · 上次 ' + backupStatus : ' …'}
-              </div>
-              <div className="dsh-backup-row" style={{ marginTop: '6px' }}>
-                <button
-                  className="dsh-backup-btn"
-                  data-testid="dsh-eraser-speed-toggle"
-                  onClick={toggleEraserSpeed}
-                  title="开启后：快速划过时橡皮自动扩大（最多 2.6 倍），放慢自动收窄；圆环光标显示真实擦除范围"
-                >
-                  橡皮加速扩大：{eraserSpeed ? '开' : '关'}
-                </button>
-              </div>
-              {typeof window !== 'undefined' && window.dshDesktop && typeof window.dshDesktop.saveAgentExport === 'function' && (
-                <>
-                  <div className="dsh-backup-row" style={{ marginTop: '6px' }}>
+
+              {/* 第 2 节：外观主题（唯一主题选择器，与 tldraw 原生偏好主题同源同步） */}
+              <div className="dsh-sec">
+                <div className="dsh-sec-title">主题外观</div>
+                <div className="dsh-seg" role="group" aria-label="主题外观">
+                  {([
+                    { id: 'light', label: '浅色', testId: 'dsh-theme-light' },
+                    { id: 'dark', label: '深色', testId: 'dsh-theme-dark' },
+                    { id: 'system', label: '跟随系统', testId: 'dsh-theme-system' },
+                  ] as const).map((item) => (
                     <button
-                      className="dsh-backup-btn"
+                      key={item.id}
+                      type="button"
+                      className={'dsh-seg-btn' + (colorSchemePref === item.id ? ' active' : '')}
+                      data-testid={item.testId}
+                      aria-pressed={colorSchemePref === item.id}
+                      onClick={() => setColorSchemePref(editorRef.current, item.id)}
+                    >{item.label}</button>
+                  ))}
+                </div>
+                <div className="dsh-status-note">浅色 / 深色 / 跟随系统即时切换，所有弹窗与画布同步，并与三横杠 → 偏好设置 → 主题保持一致。</div>
+              </div>
+
+              {/* 第 3 节：数据备份（已去重：移除原先重复在此处的「橡皮加速扩大」开关，橡皮属性只留在橡皮工具面板） */}
+              {typeof window !== 'undefined' && window.dshDesktop && (
+                <div className="dsh-sec">
+                  <div className="dsh-sec-title">自动备份与恢复</div>
+                  <div className="dsh-backup-box">
+                    <div className="dsh-backup-row">
+                      <button type="button" className="dsh-btn dsh-backup-btn" data-testid="dsh-open-backups" onClick={() => window.dshDesktop?.openBackups()} title="打开自动备份文件夹">备份文件夹</button>
+                      <button type="button" className="dsh-btn dsh-backup-btn" data-testid="dsh-restore-backup" onClick={() => { void restoreBackup('latest') }} title="用最近一次自动备份恢复当前白板">恢复最近</button>
+                      <button type="button" className="dsh-btn dsh-backup-btn" data-testid="dsh-restore-prev-backup" onClick={() => { void restoreBackup('prev') }} title="恢复上一代自动备份（最近备份异常时备用）">上一份</button>
+                    </div>
+                    <div className="dsh-backup-status" data-testid="dsh-backup-status">自动备份{backupStatus ? ' · 上次 ' + backupStatus : ' 每 8 秒在画布变化时自动进行'}</div>
+                  </div>
+                </div>
+              )}
+
+              {/* 第 4 节：AI 协作与手写识字 */}
+              {typeof window !== 'undefined' && window.dshDesktop && typeof window.dshDesktop.saveAgentExport === 'function' && (
+                <div className="dsh-sec">
+                  <div className="dsh-sec-title">AI 协作与实时对话</div>
+                  <div className="dsh-setting-row">
+                    <div className="dsh-setting-info">
+                      <span className="dsh-setting-title">允许本机 AI 协作</span>
+                      <span className="dsh-setting-desc">开启后允许 DSH 的 Agent 读取画布、实时共画或在白板上与你手写对话；关闭立即断开本地通道并隐藏 AI 光标。</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={agentEnabled}
+                      aria-label="AI 协作开关"
+                      className={'dsh-switch' + (agentEnabled ? ' on' : '')}
                       data-testid="dsh-agent-toggle"
                       onClick={toggleAgent}
-                      title="开启后允许本机 DSH agent 读取当前白板导出并写回画布（写入仅限 AI 自建形状，除非你明确授权）；关闭时不导出、不接收 AI 指令"
-                    >
-                      AI 协作：{agentEnabled ? '开' : '关'}
-                    </button>
+                      title="AI 协作（默认关闭）"
+                    />
                   </div>
                   <div className="dsh-backup-status" data-testid="dsh-agent-status">
-                    {agentEnabled ? `Agent 视图${agentStatus ? ' · 上次 ' + agentStatus : ' …'}` : 'AI 协作已关闭（不导出画布、不执行 AI 写入指令）'}
+                    {agentEnabled ? `已开启${agentStatus ? ' · 上次同步 ' + agentStatus : ''} · 可对 DSH 说「跟我一起用这个画板」` : 'AI 协作已关闭（不导出画布、不执行 AI 写入指令、实时端口未开启）'}
                   </div>
-                </>
+
+                  {localOcrInfo && (
+                    <div className="dsh-card" style={{ marginTop: 10 }} data-testid="dsh-local-ocr-card">
+                      <div className="dsh-setting-row" style={{ padding: 0 }}>
+                        <div className="dsh-setting-info">
+                          <span className="dsh-setting-title">
+                            本地离线识字（可选组件）
+                            {localOcrInfo.installed ? (
+                              <span className="dsh-status-pill ok" style={{ marginLeft: 6 }}>已安装</span>
+                            ) : (
+                              <span className="dsh-status-pill" style={{ marginLeft: 6 }}>未安装 · 0 占包</span>
+                            )}
+                          </span>
+                          <span className="dsh-setting-desc">
+                            {localOcrInfo.installed
+                              ? '中文手写文字在本机离线识别，不上传；推理空闲 3 分钟自动释放内存（约 21MB 磁盘）。'
+                              : '不装进绿色包以保持轻巧；需要纯离线认字时点下方按钮下载（约 30MB 下载量，装到用户数据目录）。'}
+                          </span>
+                        </div>
+                        {localOcrInfo.installed && (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={localOcrInfo.enabled}
+                            aria-label="启用本地离线识字"
+                            className={'dsh-switch' + (localOcrInfo.enabled ? ' on' : '')}
+                            data-testid="dsh-local-ocr-toggle"
+                            onClick={() => { void onToggleLocalOcrEnabled(!localOcrInfo.enabled) }}
+                          />
+                        )}
+                      </div>
+                      {(localOcrInfo.downloading || (localOcrPct > 0 && !localOcrInfo.installed)) && (
+                        <div className="dsh-progress" aria-hidden="true"><div className="dsh-progress-bar" style={{ width: `${Math.max(2, Math.min(100, localOcrPct))}%` }} /></div>
+                      )}
+                      {(localOcrMsg || localOcrInfo.downloading) && (
+                        <div className="dsh-status-note" data-testid="dsh-local-ocr-progress">{localOcrMsg}</div>
+                      )}
+                      <div className="dsh-backup-row" style={{ marginTop: 8 }}>
+                        <button
+                          type="button"
+                          className="dsh-btn dsh-btn-sm"
+                          data-testid="dsh-local-ocr-download"
+                          disabled={localOcrInfo.downloading}
+                          onClick={() => { void onDownloadLocalOcr() }}
+                        >{localOcrInfo.downloading ? '下载安装中…' : localOcrInfo.installed ? '重新下载安装' : '下载本地识字组件'}</button>
+                        {localOcrInfo.installed && (
+                          <button type="button" className="dsh-btn dsh-btn-sm dsh-btn-ghost" data-testid="dsh-local-ocr-remove" onClick={() => { void onRemoveLocalOcr() }}>卸载释放空间</button>
+                        )}
+                      </div>
+
+                      <details className="dsh-details">
+                        <summary>手写/涂鸦视觉接口设置（可选，用于连笔字或画图理解）</summary>
+                        <div className="dsh-status-note" style={{ marginTop: 4 }}>
+                          支持任意 OpenAI 兼容接口（填 Base URL 与模型名即可；不填时默认尝试本机已运行的模型引擎）。你本人的 Agent 不需要有视觉模型，文字由本地桥识别后直接给它。
+                        </div>
+                        <div className="dsh-setting-row" style={{ padding: '4px 0' }}>
+                          <span className="dsh-setting-title">启用视觉接口识别</span>
+                          <button type="button" role="switch" aria-checked={visEnabledInput} className={'dsh-switch' + (visEnabledInput ? ' on' : '')} data-testid="dsh-vision-enabled" onClick={() => setVisEnabledInput(!visEnabledInput)} />
+                        </div>
+                        <label className="dsh-form-row">
+                          <span className="dsh-form-label">Base URL（如 https://api.example.com/v1 或本地地址）</span>
+                          <input className="dsh-input" data-testid="dsh-vision-baseurl" value={visBaseUrlInput} onChange={(e) => setVisBaseUrlInput(e.target.value)} placeholder="留空 = 自动探测本机模型引擎" />
+                        </label>
+                        <label className="dsh-form-row">
+                          <span className="dsh-form-label">模型名称</span>
+                          <input className="dsh-input" data-testid="dsh-vision-model" value={visModelInput} onChange={(e) => setVisModelInput(e.target.value)} placeholder="默认自动选择" />
+                        </label>
+                        <label className="dsh-form-row">
+                          <span className="dsh-form-label">API Key{localOcrInfo.config.hasApiKey ? `（已保存 ${localOcrInfo.config.apiKeyMasked}，留空不修改）` : ''}</span>
+                          <input className="dsh-input" type="password" data-testid="dsh-vision-apikey" value={visApiKeyInput} onChange={(e) => setVisApiKeyInput(e.target.value)} placeholder={localOcrInfo.config.hasApiKey ? '留空保持原 Key 不变' : '接口需要密钥时填写'} />
+                        </label>
+                        <div className="dsh-backup-row" style={{ marginTop: 10 }}>
+                          <button type="button" className="dsh-btn dsh-btn-primary dsh-btn-sm" data-testid="dsh-vision-save" onClick={() => { void onSavePerception() }}>保存识别设置</button>
+                        </div>
+                        {percepMsg && <div className="dsh-status-note">{percepMsg}</div>}
+                      </details>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
-          )}
+          </div>
         </div>
       )}
 
       {helpOpen && (
-        <div className="dsh-help-mask" onClick={() => setHelpOpen(false)}>
-          <div className="dsh-help" data-testid="dsh-help" onClick={(e) => e.stopPropagation()}>
-            <div className="dsh-help-title">使用帮助 <button className="dsh-help-close" data-testid="dsh-help-close" onClick={() => setHelpOpen(false)}>×</button></div>
-            <div className="dsh-help-sec">鼠标 / 画布</div>
-            <div>中键拖拽 = 平移画布 · 滚轮 = 围绕光标平滑缩放 · 空格 + 拖拽 = 平移</div>
-            <div>工具栏 = 选择 / 画笔 / 橡皮 / 图形 / 箭头 / 文字 / 便签 / 图片。选中橡皮后右上角出现图标面板：橡皮图标=局部擦除（只擦划过的墨迹，新写的字不被老擦痕误擦）、垃圾桶图标=整笔擦除（碰到先变灰提示，松手整笔删除）、4 个圆点=橡皮大小 小(16px)/中(26px)/大(40px)/特大(58px)、闪电+开关=快速滑动放大；悬停图标可看说明。一次按下→拖动→抬起 = 一步撤销；整条被擦光会自动删除整条笔迹，不留遮罩</div>
-            <div className="dsh-help-sec">数位笔(Windows Ink)</div>
-            <div>靠近笔尖键按住 = 画笔 · 靠后键按住 = 套索框选 · 两键同按 = 平移 · 笔尾 = 橡皮</div>
-            <div>也可在驱动里映射 Ctrl+Alt+1(画笔) / Ctrl+Alt+2(框选);落笔中误触不会打断。鼠标和数位笔可混用：鼠标移动/按下会自动退出防误触的 pen mode，左键选择/涂鸦/点击正常；再落笔时防误触自动恢复</div>
-            <div className="dsh-help-sec">入口</div>
-            <div>左上角三横杠菜单：白板与备份、多人协同（双人异地 P2P 共画）、插件管理、命令面板、专注模式、切换背景、墨迹引擎切换、帮助；左上工具条为背景/专注/FPS 按钮</div>
-            <div>画布用久了：新白板记一个新草稿，旧板留在列表里不占运行性能；单板超过 800 个形状会在画布体检里提示分板。局部擦除会自动删除被完全擦光的笔迹原对象（一步撤销可恢复），空擦不留痕迹</div>
-            <div className="dsh-help-sec">通用快捷键</div>
-            <div>Ctrl+Z / Ctrl+Shift+Z = 撤销 / 重做 · Del = 删除选中 · Ctrl+D = 复制 · Esc = 取消选择</div>
-            <div className="dsh-help-sec">命令面板 / 插件 / 自制模板</div>
-            <div>Ctrl+K = 命令面板（核心命令、专注模式、插件命令与用户自制模板）；Ctrl+Shift+F = 专注模式。左上方三横杠 →「插件管理…」可打开插件文件夹与重载。用户模板写法见 docs/插件开发.md 与 plugins-examples/my-template.js，装好后用 Ctrl+K 搜索模板名调用</div>
-            <div className="dsh-help-sec">Agent / DSH</div>
-            <div>AI 协作默认关闭（关闭时不导出画布、不执行 AI 写入指令）。在「白板与备份…」底部打开「AI 协作：开」后，软件会导出当前画布 current.json/png/svg 并心跳，DSH 通过 MCP 工具 whiteboard_canvas 读写同一块白板：读结构/图片，写便签、文字、图形、箭头、自由笔迹，update/delete 默认只能改删 AI 自己写入的形状（用户已锁定形状绝不动），clear_agent 清理全部 AI 写入内容；写入绑定当前白板并支持一步 Ctrl+Z 撤销</div>
-            <div className="dsh-help-sec">AI 实时共画（AI 跟你同时写）</div>
-            <div>打开「白板与备份…」底部的「AI 协作」开关后，DSH 的 AI 可通过 MCP whiteboard_canvas 的 action:"live_draw" 以流式笔迹与你同时落笔（走 127.0.0.1 本机加密令牌通道，不经文件队列、不等落笔间隙）：AI 画自己的独立笔迹，你照常画你的，互不抢笔，AI 实时笔迹不进你的 Ctrl+Z；关掉「AI 协作」即关闭本机实时端口</div>
-            <div className="dsh-help-sec">多人协同（双人异地共画）</div>
-            <div>三横杠菜单 →「多人协同…」：房主点「在当前白板创建邀请码」发给朋友 → 朋友粘贴邀请码生成「应答码」发回 → 房主粘贴应答码自动连接。对方的笔迹、擦痕、便签实时同步并显示彩色光标；各自 Ctrl+Z 只撤自己的操作。朋友加入时会自动新建一块独立的「协同」板，不碰朋友原有的白板；关闭面板或断开连接都会保留并自动保存到本地，也可「另存为本地白板」。纯 P2P 点对点连接不经过服务器，公共 STUN 仅用于网络打洞；少数严格 NAT 网络打洞失败时重试或换手机热点即可</div>
-            <div className="dsh-help-sec">其他</div>
-            <div>完整说明书: docs/使用说明书.md · 浏览器版地址后加 ?pdebug 可显示笔事件原始值</div>
+        <div className="dsh-modal-mask dsh-help-mask" onMouseDown={() => setHelpOpen(false)}>
+          <div className="dsh-modal dsh-help-sheet" data-testid="dsh-help" role="dialog" aria-modal="true" aria-label="使用帮助" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="dsh-modal-head">
+              <span>使用帮助<span className="dsh-modal-sub">快捷键与功能入口一览</span></span>
+              <button type="button" className="dsh-modal-close" data-testid="dsh-help-close" aria-label="关闭帮助" onClick={() => setHelpOpen(false)}>×</button>
+            </div>
+            <div className="dsh-modal-body">
+              <div className="dsh-help-sec">画笔、平移与缩放</div>
+              <table className="dsh-kbd-table">
+                <tbody>
+                  <tr><td>左键 / 数位笔下笔</td><td>绘制当前工具（画笔、图形、橡皮等）</td></tr>
+                  <tr><td>滚轮</td><td>围绕光标位置平滑缩放画布</td></tr>
+                  <tr><td>中键拖拽 或 空格 + 拖拽</td><td>平移画布视野</td></tr>
+                  <tr><td>Ctrl + Z / Ctrl + Shift + Z</td><td>撤销 / 重做（AI 实时写入的笔迹不占你的撤销栈）</td></tr>
+                  <tr><td>Delete · Ctrl + D · Esc</td><td>删除选中 · 复制 · 取消选择或关闭当前弹窗</td></tr>
+                </tbody>
+              </table>
+
+              <div className="dsh-help-sec">数位笔（Windows Ink）与钢笔模式</div>
+              <div className="dsh-help-item">靠近笔尖按键按住 = 临时画笔；靠后键按住 = 套索框选；两键同按 = 平移；笔尾键 = 橡皮。</div>
+              <div className="dsh-help-item">也支持在驱动里映射 Ctrl+Alt+1（画笔）/ Ctrl+Alt+2（框选）。鼠标与笔混用时防误触自动切换，落笔中不会误重画。</div>
+
+              <div className="dsh-help-sec">橡皮工具（设置只在橡皮面板这一处）</div>
+              <div className="dsh-help-item">选中橡皮工具后，右上角出现「橡皮选项」面板：局部擦除（只擦圆环划过的墨迹，新写的字不被老擦痕误擦）、整笔擦除（整块删除）、四档大小圆点、快速滑动放大开关。橡皮的所有开关只在这一处设置，其它面板不再重复。</div>
+
+              <div className="dsh-help-sec">入口与主题外观</div>
+              <div className="dsh-help-item">左上角三横杠菜单包含：白板与备份、插件管理、命令面板（Ctrl+K）、专注模式、背景样式、墨迹引擎、多人协同、帮助，以及 tldraw 原生编辑与偏好项。</div>
+              <div className="dsh-help-item">左上胶囊按钮：背景点阵 / 网格 / 素白循环切换、专注模式（Ctrl+Shift+F 或右上角按钮退出）、实时帧率显示。切换背景与专注状态在菜单、胶囊和原生偏好中保持同步。</div>
+              <div className="dsh-help-item">主题外观：打开「白板与备份…」里的「主题外观」可选 浅色 / 深色 / 跟随系统，所有弹窗与画布同步变色。</div>
+
+              <div className="dsh-help-sec">白板列表、备份与数据安全</div>
+              <div className="dsh-help-item">「白板与备份…」可新建、切换、重命名、删除白板（删除会连同该板的备份一起清理）。自动备份每 8 秒在画布变化时写入，保留最新三代（最新 / 上一代 / 上上一代）并带空快照保护，可一键恢复上一代。图片素材二进制保存在本地 IndexedDB，不含在 JSON 备份内。</div>
+
+              <div className="dsh-help-sec">多人协同（双人异地 P2P 共画）</div>
+              <div className="dsh-help-item">三横杠 →「多人协同…」：房主点「创建邀请码」发给朋友 → 朋友粘贴后生成「应答码」发回 → 房主粘贴应答码即连上。双方笔迹、便签、擦除实时同步，各自 Ctrl+Z 只撤自己的操作。朋友加入时自动新建一块独立「协同」板，绝不覆盖朋友原有的白板；结束后画面自动保存在本地，也可另存副本。</div>
+
+              <div className="dsh-help-sec">AI 实时共画与「跟我一起用这个画板」</div>
+              <div className="dsh-help-item">在「白板与备份…」打开「允许本机 AI 协作」后，对 DSH 里的 Agent 说一句「跟我一起用这个画板」，它就会在你的白板上显示紫色 AI 光标，直接读你写的字并逐字写出回答：你在白板上写字跟它聊天，写完停手约 1~2 秒它就会看过来回答；它回答时你直接落笔即可打断插话。</div>
+              <div className="dsh-help-item">AI 也会流式实时共画（MCP whiteboard_canvas 的 live_draw 动作），与你同时落笔互不抢笔。关闭「AI 协作」开关后，实时本机端口立即关闭、AI 光标立即消失。你本人 Agent 的模型不需要支持视觉：手写识别在本地桥内完成；想认潦草连笔字或看懂涂鸦，可在设置里配一个视觉接口，或按需下载「本地离线识字」可选组件（纯离线识别中文文字，绿色包默认不带它、零膨胀）。</div>
+
+              <div className="dsh-help-sec">命令面板、插件与自制模板</div>
+              <div className="dsh-help-item">Ctrl+K 打开命令面板搜索核心命令、专注模式与插件命令。三横杠 →「插件管理…」可查看内置与本地插件、启停或重载；用户自制模板通过插件接口注册后在命令面板调用（写法见 docs/插件开发.md）。</div>
+            </div>
           </div>
         </div>
       )}

@@ -167,8 +167,151 @@ const visionEndpointUrl = customVisionBase
   : (modelEnginePort ? `http://127.0.0.1:${modelEnginePort}/v1/chat/completions` : '')
 const visionApiKey = process.env.WB_VISION_API_KEY !== undefined ? process.env.WB_VISION_API_KEY : modelEngineKey
 
-async function recognizeWithFastVision(imagePaths) {
-  if (!visionEndpointUrl || !visionApiKey || !imagePaths.length) return { text: '', ms: 0, err: 'no-vision-endpoint-configured' }
+// ---------- 感知配置与本地离线识字（可选下载 PP-OCRv4 WASM） ----------
+const perceptionFile = path.join(path.dirname(appEndpointFile), 'companion-perception.json')
+const localOcrDir = path.join(path.dirname(appEndpointFile), 'local-ocr')
+let percepCache = { mtimeMs: -1, data: {} }
+
+function readPerceptionCfg() {
+  try {
+    const st = fs.statSync(perceptionFile)
+    if (st.mtimeMs !== percepCache.mtimeMs) {
+      let parsed = {}
+      try { parsed = JSON.parse(fs.readFileSync(perceptionFile, 'utf8')) || {} } catch { parsed = {} }
+      percepCache = { mtimeMs: st.mtimeMs, data: parsed }
+    }
+    return percepCache.data
+  } catch {
+    percepCache = { mtimeMs: -1, data: {} }
+    return {}
+  }
+}
+
+function isLocalOcrInstalledHere() {
+  for (const f of ['ort.node.cjs', 'ort-wasm-simd.wasm', 'rec.onnx', 'ppocr_keys_v1.txt', 'install.json']) {
+    try { if (!fs.existsSync(path.join(localOcrDir, f))) return false } catch { return false }
+  }
+  return fs.existsSync(path.join(localOcrDir, 'node_modules', 'onnxruntime-common', 'package.json'))
+}
+
+function getVisionSettings() {
+  const cfg = readPerceptionCfg()
+  const enabled = cfg.visionEnabled !== false
+  if (!enabled) return { enabled: false, url: '', key: '', model: FAST_VISION_MODEL }
+  const customBase = String(cfg.visionBaseUrl || customVisionBase || '').trim()
+  if (customBase) {
+    const url = customBase.endsWith('/chat/completions') ? customBase : customBase.replace(/\/+$/, '') + '/chat/completions'
+    const key = cfg.visionApiKey ? String(cfg.visionApiKey) : (customVisionBase ? visionApiKey : 'local-key')
+    return { enabled: true, url, key, model: String(cfg.visionModel || FAST_VISION_MODEL) }
+  }
+  return { enabled: !!visionEndpointUrl, url: visionEndpointUrl, key: visionApiKey, model: FAST_VISION_MODEL }
+}
+
+let localOcrChild = null
+let localOcrReady = false
+let localOcrBuf = ''
+let localOcrReqId = 0
+const localOcrPending = new Map()
+let localOcrIdleTimer = null
+
+function stopLocalOcrWorker() {
+  if (localOcrIdleTimer) { clearTimeout(localOcrIdleTimer); localOcrIdleTimer = null }
+  const c = localOcrChild
+  localOcrChild = null
+  localOcrReady = false
+  for (const [, p] of localOcrPending) { try { clearTimeout(p.timer); p.resolve({ text: '', error: 'local-ocr-stopped' }) } catch {} }
+  localOcrPending.clear()
+  if (c) { try { c.kill('SIGKILL') } catch {} }
+}
+
+function scheduleLocalOcrIdleStop() {
+  if (localOcrIdleTimer) clearTimeout(localOcrIdleTimer)
+  // 空闲 3 分钟自动退出释放内存，下次识别时再拉起
+  localOcrIdleTimer = setTimeout(() => { stopLocalOcrWorker() }, 180000)
+  localOcrIdleTimer.unref?.()
+}
+
+function ensureLocalOcrWorker() {
+  if (localOcrChild && localOcrChild.exitCode == null) return true
+  if (!isLocalOcrInstalledHere()) return false
+  const script = path.join(ROOT, 'scripts', 'local-ocr-worker.mjs')
+  if (!fs.existsSync(script)) return false
+  try {
+    const child = spawn(process.execPath, [script, '--dir', localOcrDir], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    localOcrChild = child
+    localOcrReady = false
+    localOcrBuf = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => {
+      localOcrBuf += chunk
+      let idx
+      while ((idx = localOcrBuf.indexOf('\n')) >= 0) {
+        const line = localOcrBuf.slice(0, idx).trim()
+        localOcrBuf = localOcrBuf.slice(idx + 1)
+        if (!line) continue
+        try {
+          const obj = JSON.parse(line)
+          if (obj.ready) { if (localOcrChild === child) localOcrReady = true; continue }
+          if (obj.id != null && localOcrPending.has(obj.id)) {
+            const p = localOcrPending.get(obj.id)
+            localOcrPending.delete(obj.id)
+            clearTimeout(p.timer)
+            p.resolve(obj)
+          }
+        } catch {}
+      }
+    })
+    child.stderr.on('data', () => {})
+    child.on('exit', () => {
+      if (localOcrChild !== child) return
+      localOcrChild = null
+      localOcrReady = false
+      for (const [, p] of localOcrPending) { try { clearTimeout(p.timer); p.resolve({ text: '', error: 'local-ocr-exited' }) } catch {} }
+      localOcrPending.clear()
+    })
+    child.on('error', () => {})
+    return true
+  } catch { return false }
+}
+
+function runLocalOcrOne(pngPath, timeoutMs = 12000) {
+  return new Promise((resolve) => {
+    if (!ensureLocalOcrWorker() || !localOcrChild) { resolve({ text: '', error: 'local-ocr-unavailable' }); return }
+    const child = localOcrChild
+    const sendNow = () => {
+      if (localOcrChild !== child) { resolve({ text: '', error: 'local-ocr-restarted' }); return }
+      const id = 'loc-' + (++localOcrReqId)
+      const timer = setTimeout(() => {
+        if (localOcrPending.has(id)) { localOcrPending.delete(id); resolve({ text: '', error: 'local-ocr-timeout' }) }
+      }, timeoutMs)
+      localOcrPending.set(id, { resolve, timer })
+      try { child.stdin.write(JSON.stringify({ id, path: pngPath }) + '\n', 'utf8') }
+      catch { clearTimeout(timer); localOcrPending.delete(id); resolve({ text: '', error: 'local-ocr-stdin' }) }
+    }
+    if (localOcrReady) { sendNow(); return }
+    const poll = setInterval(() => {
+      if (localOcrChild !== child || child.exitCode != null) { clearInterval(poll); clearTimeout(killTimer); resolve({ text: '', error: 'local-ocr-start-failed' }); return }
+      if (localOcrReady) { clearInterval(poll); clearTimeout(killTimer); sendNow() }
+    }, 40)
+    const killTimer = setTimeout(() => { clearInterval(poll); resolve({ text: '', error: 'local-ocr-init-timeout' }) }, 8000)
+  })
+}
+
+async function runLocalOcrBatch(tilePaths) {
+  const t0 = Date.now()
+  const results = await Promise.all(tilePaths.map((p) => runLocalOcrOne(p)))
+  if (localOcrChild) scheduleLocalOcrIdleStop()
+  return { text: results.map((r) => String(r.text || '').trim()).filter(Boolean).join(' ').trim(), ms: Date.now() - t0 }
+}
+
+async function recognizeWithFastVision(imagePaths, overrideCfg = null) {
+  const url = overrideCfg ? overrideCfg.url : visionEndpointUrl
+  const key = overrideCfg ? overrideCfg.key : visionApiKey
+  const model = overrideCfg ? overrideCfg.model : FAST_VISION_MODEL
+  if (!url || !key || !imagePaths.length) return { text: '', ms: 0, err: 'no-vision-endpoint-configured' }
   const t0 = Date.now()
   try {
     const content = [{ type: 'text', text: '以下是用户刚写在白板上的一段手写的分块截图（按阅读顺序排列），请辨认原文：' }]
@@ -176,11 +319,11 @@ async function recognizeWithFastVision(imagePaths) {
     for (const buf of bufs) {
       content.push({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + buf.toString('base64') } })
     }
-    const res = await fetch(visionEndpointUrl, {
+    const res = await fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + visionApiKey },
+      headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + key },
       body: JSON.stringify({
-        model: FAST_VISION_MODEL,
+        model,
         enable_thinking: false,
         max_tokens: 300,
         temperature: 0.1,
@@ -335,7 +478,11 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/health') {
       sendJson(200, {
         ok: true, ocrReady, pendingCount: pendingShapes.size, turnSeq, replyPhase,
-        appEndpointFile, visionConfigured: !!visionEndpointUrl, visionModel: FAST_VISION_MODEL,
+        appEndpointFile,
+        visionConfigured: getVisionSettings().enabled && !!getVisionSettings().url,
+        visionModel: getVisionSettings().model,
+        localOcrInstalled: isLocalOcrInstalledHere(),
+        localOcrEnabled: readPerceptionCfg().localOcrEnabled !== false && isLocalOcrInstalledHere(),
         lastTurnAgeMs: lastTurnDeliveredAt ? Date.now() - lastTurnDeliveredAt : null,
         rendererDiag: lastRendererDiag,
         userIdleMs: lastActivityAt ? Date.now() - lastActivityAt : null,
@@ -514,6 +661,9 @@ const server = http.createServer(async (req, res) => {
             let visionText = ''
             let visionMs = 0
             let visionErr = ''
+            let localOcrText = ''
+            let localOcrMs = 0
+            let visionModelUsed = getVisionSettings().model
             let viewportBounds = null
             try {
               await postAppEvents([{ type: 'capture_for_bridge', reqId, shapeIds: batch.map((b) => b.id) }])
@@ -534,24 +684,38 @@ const server = http.createServer(async (req, res) => {
                   writtenPngs.push(pth)
                   return pth
                 })
-                const [ocrResults, vis] = await Promise.all([
-                  Promise.all(tilePaths.map(async (pth) => {
-                    const ocr = await runOcr(pth)
-                    return { pth, text: cleanOcrOne(ocr.text), err: String(ocr.error || '') }
-                  })),
-                  recognizeWithFastVision(tilePaths),
-                ])
-                visionText = vis.text || ''
-                visionMs = vis.ms || 0
-                visionErr = vis.err || ''
-                while (writtenPngs.length > 40) { const old = writtenPngs.shift(); try { fs.unlinkSync(old) } catch {} }
-                for (const r of ocrResults) {
-                  imagePaths.push(r.pth)
-                  if (!pngPath) pngPath = r.pth
-                  if (r.text) ocrText = (ocrText ? ocrText + ' ' : '') + r.text
-                  if (r.err) ocrErr = r.err
+                imagePaths.push(...tilePaths)
+                pngPath = tilePaths[0]
+                const typedNow = batch.filter((b) => b.text && b.text.trim()).map((b) => b.text.trim()).join(' | ')
+                const drawCountNow = batch.filter((b) => b.type === 'draw').length
+                const visCfg = getVisionSettings()
+                visionModelUsed = visCfg.model
+                const localOcrOn = readPerceptionCfg().localOcrEnabled !== false && isLocalOcrInstalledHere()
+                if (typedNow && drawCountNow === 0) {
+                  ocrText = typedNow // 纯文本框/便签直接读文字，免 OCR 免网络
+                } else {
+                  const [winOcrResults, vis, loc] = await Promise.all([
+                    localOcrOn || (visCfg.enabled && visCfg.url)
+                      ? Promise.resolve([])
+                      : Promise.all(tilePaths.map(async (pth) => {
+                          const ocr = await runOcr(pth)
+                          return { text: cleanOcrOne(ocr.text), err: String(ocr.error || '') }
+                        })),
+                    visCfg.enabled && visCfg.url ? recognizeWithFastVision(tilePaths, visCfg) : Promise.resolve({ text: '', ms: 0, err: 'vision-disabled' }),
+                    localOcrOn ? runLocalOcrBatch(tilePaths) : Promise.resolve({ text: '', ms: 0 }),
+                  ])
+                  visionText = vis.text || ''
+                  visionMs = vis.ms || 0
+                  visionErr = vis.err || ''
+                  localOcrText = loc.text || ''
+                  localOcrMs = loc.ms || 0
+                  for (const r of winOcrResults) {
+                    if (r.text) ocrText = (ocrText ? ocrText + ' ' : '') + r.text
+                    if (r.err) ocrErr = r.err
+                  }
+                  ocrText = ocrText.replace(/\s*([，。！？、；：])\s*/g, '$1').trim()
                 }
-                ocrText = ocrText.replace(/\s*([，。！？、；：])\s*/g, '$1').trim()
+                while (writtenPngs.length > 40) { const old = writtenPngs.shift(); try { fs.unlinkSync(old) } catch {} }
               } else ocrErr = cap.error || ''
             } catch (e) {
               ocrErr = String(e?.message || e)
@@ -567,11 +731,13 @@ const server = http.createServer(async (req, res) => {
               timeout: false,
               turnSeq,
               boardId: turnBoardId,
-              text: visionText || typedText || cleanOcr || '',
+              text: typedText || visionText || localOcrText || cleanOcr || '',
               visionText,
               visionMs,
               visionErr,
-              visionModel: FAST_VISION_MODEL,
+              visionModel: visionModelUsed,
+              localOcrText,
+              localOcrMs,
               typedText,
               ocrText: cleanOcr,
               ocrErr,
@@ -714,6 +880,7 @@ function cleanupAndExit(code) {
   } catch {}
   try { postAppEvents([{ type: 'companion_config', active: false }]).catch(() => {}) } catch {}
   try { ocrChild?.kill('SIGKILL') } catch {}
+  stopLocalOcrWorker()
   for (const f of writtenPngs) { try { fs.unlinkSync(f) } catch {} }
   try { server.close(() => process.exit(code)) } catch { process.exit(code) }
   setTimeout(() => process.exit(code), 800).unref()

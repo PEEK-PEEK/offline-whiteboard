@@ -16,6 +16,16 @@ contextBridge.exposeInMainWorld('dshDesktop', {
   listPlugins: () => ipcRenderer.invoke('dsh:list-plugins'),
   getPluginsDir: () => ipcRenderer.invoke('dsh:get-plugins-dir'),
   openPlugins: () => ipcRenderer.invoke('dsh:open-plugins'),
+  getLocalOcrInfo: () => ipcRenderer.invoke('dsh:get-local-ocr-info'),
+  downloadLocalOcr: () => ipcRenderer.invoke('dsh:download-local-ocr'),
+  removeLocalOcr: () => ipcRenderer.invoke('dsh:remove-local-ocr'),
+  savePerceptionConfig: (payload) => ipcRenderer.invoke('dsh:save-perception-config', payload),
+  onLocalOcrProgress: (cb) => {
+    if (typeof cb !== 'function') return () => {}
+    const listener = (_evt, p) => cb(p)
+    ipcRenderer.on('dsh:local-ocr-progress', listener)
+    return () => ipcRenderer.removeListener('dsh:local-ocr-progress', listener)
+  },
   onAiLiveEvents: (cb) => {
     if (typeof cb !== 'function') return () => {}
     const listener = (_evt, events) => cb(events)

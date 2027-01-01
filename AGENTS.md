@@ -67,6 +67,13 @@
 - **主进程 ai-live 与桥**：`/ai-live` 用 Buffer 聚合解码 UTF-8，超限先回 413 再断开；启动时清理上次崩溃残留的 `ai-live-endpoint.json` 与 `app-heartbeat.json`；`stopAiLiveServer` 主动向所有窗口广播 `companion_config {active:false}`。桥 `/next-turn` 带断连守卫（`res.on('close')` 后绝不消费 `pendingShapes`）、未认领回合缓存回放（90s）与单飞保护（并发第二个返回 409 `another-next-in-flight`）；token 与 Host 校验在读取 body 之前。
 - **MCP `companion_next` 超时安全**：MCP `companion_next` 默认 `timeout_ms: 25000`、上限 `55000`（兼容官方 MCP SDK 默认 60s 请求超时），`bridgeHttp` 超时 `timeoutMs + 8000`；CLI/直连守护进程仍支持更长 timeoutMs。`aiLivePainter` 写入类事件校验板归属（`mountedBoardId` + `isBoardCurrent()`），`startCompanion` 重入先清旧遥测 pending 且 `baselineReady` 后再 flush 增量；`persistShapeLocally` 包在 `collabManager.runSuppressed` 内防止半截文本触发 P2P 广播；AI 活跃 2s 内延后全量备份 tick。
 
+## UI 去重、弹窗互斥与双主题铁律（发布前 UI 整改）
+- **工具属性唯一归属**：橡皮模式 / 橡皮大小 / 快速滑动放大只出现在选中橡皮工具时的 `dsh-eraser-panel` 悬浮面板（开关 `data-testid="dsh-eraser-speed-panel-toggle"`）；**严禁**再把橡皮属性开关加进「白板与备份」等设置面板（测试已断言 `dsh-eraser-speed-toggle` 不存在）。勿加回被否掉的自定义工具条按钮、默认模板或 Markdown 整理 UI。
+- **状态单源（用 tldraw `useValue` 信号同步，不用 store.listen 历史队列做 UI 状态同步）**：专注模式以 `editor.getInstanceState().isFocusMode` 与 `pluginRuntime` 双向同步（隐藏原生 `.tlui-focus-button`，只保留唯一 `dsh-focus-exit` 退出按钮）；画布背景 `bg` 与原生 `isGridMode` 同步（`grid` = `isGridMode:true + .dsh-dots 隐藏`），菜单/胶囊反映同一状态；主题 `colorScheme`（`light|dark|system`）调 `editor.user.updateUserPreferences({ colorScheme })`，与原生 `ColorSchemeMenu` 同源。
+- **双主题变量作用域**：tldraw 的 `--color-*` 变量与 `tl-theme__dark` 原本只挂在画布内层 `.tl-container` 上（自定义面板挂在 `.dsh-app` 下，拿不到变量）——`.dsh-app` 根节点必须同步挂 `tl-theme__light` / `tl-theme__dark`（由 `useEditorThemeSignals` 驱动），自定义组件样式统一放 `src/ui/dsh-ui.css` 并只用 `--wb-*` 令牌，禁止写死白底或引用不存在的 `--color-text-2` / `--color-low-hover`。保留 tldraw 水印不动。
+- **弹窗统一语言与互斥**：白板设置（`dsh-board-panel`）、帮助（`dsh-help`）、协同、插件、命令面板统一用 `.dsh-modal` / `.dsh-cmd-mask` 视觉体系（z-index 统一 1200 层）；打开任何面板前走 `closeAllSurfaces()` 互斥关闭其它面板；Esc 由 `main.tsx` 单一监听统一关闭当前面板（协同/插件/命令面板不得各自再挂 window Esc 抢焦点）。
+- **本地离线识字（可选下载，默认零包体膨胀）**：`scripts/local-ocr-installer.mjs` 从固定白名单源（npmmirror `onnxruntime-web@1.17.3` / `onnxruntime-common@1.17.3`、hf-mirror PP-OCRv4 rec ONNX 与字典）下载约 30MB 并事务式原子安装到 `<userData>/agent/local-ocr/`；桥守护进程用 `scripts/local-ocr-worker.mjs`（纯 Node + WASM 子进程）按需识别中文文字，空闲 3 分钟自动回收释放内存。识别配置持久化在 `<userData>/agent/companion-perception.json`（`visionEnabled`/`localOcrEnabled`/`visionBaseUrl`/`visionApiKey`/`visionModel`），桥按 mtime 自动重读；`turn.text` 优先级为 `typedText`（纯文本免 OCR 直接出）> `visionText` > `localOcrText` > Windows OCR。下载/配置走主进程 `handleTrusted` IPC，URL 白名单写死主进程防 SSRF。端到端测试为 `tests/verify-local-ocr.mjs`（联网下载约 20~30s，独立运行，不入默认无网回归）。
+
 ## 测试安全铁律（务必严格遵守）
 - 所有正式测试位于 `tests/`（入口 `pnpm test` / `node tests/run-all.mjs`）。**绝不修改根目录之外用户正在用的白板内容**：
   - 只在 `withTempBoard` 新建的临时白板上创建/擦除形状；删除形状一律带 `ignoreShapeLock: true`；

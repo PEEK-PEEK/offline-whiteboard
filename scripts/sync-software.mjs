@@ -15,7 +15,7 @@ fs.copyFileSync(path.join(root, 'preload.js'), path.join(appDir, 'preload.js'))
 fs.mkdirSync(path.join(appDir, 'agent'), { recursive: true })
 fs.copyFileSync(path.join(root, 'agent', 'whiteboard-mcp.mjs'), path.join(appDir, 'agent', 'whiteboard-mcp.mjs'))
 fs.mkdirSync(path.join(appDir, 'scripts'), { recursive: true })
-for (const f of ['ai-companion-daemon.mjs', 'win-ocr-worker.ps1', 'ai-companion.mjs']) {
+for (const f of ['ai-companion-daemon.mjs', 'win-ocr-worker.ps1', 'ai-companion.mjs', 'local-ocr-installer.mjs', 'local-ocr-worker.mjs']) {
   fs.copyFileSync(path.join(root, 'scripts', f), path.join(appDir, 'scripts', f))
 }
 // 发布合规与用户文档(软件目录内保留一份,便于直接出库)

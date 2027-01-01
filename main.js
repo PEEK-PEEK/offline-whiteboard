@@ -565,6 +565,115 @@ if (!gotLock) {
     }
   })
 
+  // ---- 本地离线识字组件（可选下载）与手写识别配置 IPC（下载源固定白名单，不膨胀绿色包） ----
+  const localOcrDir = () => path.join(ensureAgentDir(), 'local-ocr')
+  const perceptionCfgFile = () => path.join(ensureAgentDir(), 'companion-perception.json')
+  let localOcrDownloadPromise = null
+  let localOcrProgress = { phase: 'idle', percent: 0, message: '' }
+
+  const readPerceptionCfg = () => {
+    try {
+      const o = JSON.parse(fs.readFileSync(perceptionCfgFile(), 'utf8'))
+      return o && typeof o === 'object' ? o : {}
+    } catch { return {} }
+  }
+  const writePerceptionCfg = (patch) => {
+    const next = { ...readPerceptionCfg(), ...patch }
+    atomicWriteFile(perceptionCfgFile(), JSON.stringify(next, null, 2))
+    return next
+  }
+  const pushLocalOcrProgress = (p) => {
+    localOcrProgress = p
+    for (const win of BrowserWindow.getAllWindows()) {
+      try { win.webContents.send('dsh:local-ocr-progress', p) } catch {}
+    }
+  }
+
+  handleTrusted('dsh:get-local-ocr-info', async () => {
+    const dir = localOcrDir()
+    const cfg = readPerceptionCfg()
+    let installed = false, sizeBytes = 0
+    try {
+      for (const f of ['ort.node.cjs', 'ort-wasm-simd.wasm', 'rec.onnx', 'ppocr_keys_v1.txt']) {
+        const st = fs.statSync(path.join(dir, f))
+        if (!st.size) return null
+        sizeBytes += st.size
+      }
+      installed = fs.existsSync(path.join(dir, 'node_modules', 'onnxruntime-common', 'package.json')) && sizeBytes > 10 * 1024 * 1024
+    } catch {}
+    const key = String(cfg.visionApiKey || '')
+    return {
+      ok: true,
+      installed,
+      downloading: !!localOcrDownloadPromise,
+      dir,
+      sizeBytes,
+      progress: localOcrProgress,
+      enabled: cfg.localOcrEnabled !== false && installed,
+      config: {
+        visionEnabled: cfg.visionEnabled !== false,
+        baseUrl: String(cfg.visionBaseUrl || ''),
+        model: String(cfg.visionModel || ''),
+        hasApiKey: !!key,
+        apiKeyMasked: key ? '••••••••' + key.slice(-4) : '',
+      },
+    }
+  })
+
+  handleTrusted('dsh:save-perception-config', async (_evt, payload) => {
+    try {
+      const p = payload && typeof payload === 'object' ? payload : {}
+      const patch = {}
+      if (typeof p.visionEnabled === 'boolean') patch.visionEnabled = p.visionEnabled
+      if (typeof p.localOcrEnabled === 'boolean') patch.localOcrEnabled = p.localOcrEnabled
+      if (typeof p.baseUrl === 'string') {
+        const b = p.baseUrl.trim()
+        if (b && (!/^https?:\/\//i.test(b) || b.length > 300)) return { ok: false, error: '接口地址需以 http:// 或 https:// 开头，且不超过 300 字符' }
+        patch.visionBaseUrl = b
+      }
+      if (typeof p.model === 'string') patch.visionModel = p.model.trim().slice(0, 120)
+      if (p.clearApiKey === true) patch.visionApiKey = ''
+      else if (typeof p.apiKey === 'string' && p.apiKey.trim()) {
+        const k = p.apiKey.trim()
+        if (k.length > 300) return { ok: false, error: 'API Key 过长' }
+        patch.visionApiKey = k
+      }
+      const next = writePerceptionCfg(patch)
+      return { ok: true, saved: true, visionEnabled: next.visionEnabled !== false, localOcrEnabled: next.localOcrEnabled !== false }
+    } catch (err) { return { ok: false, error: String(err?.message || err) } }
+  })
+
+  handleTrusted('dsh:download-local-ocr', async () => {
+    if (localOcrDownloadPromise) return { ok: false, downloading: true, error: '本地识字组件正在下载中，请稍候' }
+    localOcrProgress = { phase: 'start', percent: 1, message: '准备下载本地离线识字组件…' }
+    localOcrDownloadPromise = (async () => {
+      try {
+        const modUrl = pathToFileURL(path.join(__dirname, 'scripts', 'local-ocr-installer.mjs')).href
+        const mod = await import(modUrl)
+        const r = await mod.installLocalOcr(localOcrDir(), pushLocalOcrProgress)
+        if (r.ok) writePerceptionCfg({ localOcrEnabled: true })
+        return r
+      } catch (err) {
+        const msg = String(err?.message || err)
+        pushLocalOcrProgress({ phase: 'error', percent: 0, message: '安装失败：' + msg })
+        return { ok: false, error: msg }
+      } finally {
+        localOcrDownloadPromise = null
+      }
+    })()
+    return localOcrDownloadPromise
+  })
+
+  handleTrusted('dsh:remove-local-ocr', async () => {
+    try {
+      const dir = localOcrDir()
+      fs.rmSync(dir, { recursive: true, force: true })
+      writePerceptionCfg({ localOcrEnabled: false })
+      localOcrProgress = { phase: 'idle', percent: 0, message: '已移除本地离线识字组件' }
+      return { ok: true }
+    } catch (err) { return { ok: false, error: String(err?.message || err) } }
+  })
+
   handleTrusted('dsh:get-plugins-dir', async () => {
     try { return { ok: true, dir: ensurePluginsDir() } } catch (err) { return { ok: false, error: String(err) } }
   })

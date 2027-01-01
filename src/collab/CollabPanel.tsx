@@ -34,19 +34,8 @@ export function CollabPanel(props: { onClose: () => void }) {
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => {
-      window.removeEventListener('keydown', onKey, true)
-      if (copyTimer.current) clearTimeout(copyTimer.current)
-    }
-  }, [onClose])
+    return () => { if (copyTimer.current) clearTimeout(copyTimer.current) }
+  }, [])
 
   const showCopied = (ok: boolean) => {
     setCopiedTip(ok ? '已复制到剪贴板 ✓（也可手动 Ctrl+C 复制框内文字）' : '自动复制受限，请在框内 Ctrl+A 后 Ctrl+C 复制')
