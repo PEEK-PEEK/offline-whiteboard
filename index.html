@@ -158,6 +158,9 @@
         cursor: pointer;
         opacity: 0.6;
       }
+      /* tldraw 在相机移动期间插入的全屏透明遮挡层：没有任何绘制工具状态机依赖它，
+         但在页面失焦/被遮挡（visibilityState=hidden）导致 tick 暂停时会一直卡住盖住画布并干扰指针事件。永久隐藏它。 */
+      .tl-hit-test-blocker { display: none !important; }
       .dsh-tb-btn:hover { background: var(--color-low, #eef0f2); opacity: 1; }
       .dsh-tb-btn.active { background: var(--color-selected, #2f6fed); color: #fff; }
       .tl-theme__dark .dsh-tb-btn {

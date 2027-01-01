@@ -2,6 +2,13 @@
 
 ## 本地未发布修复（待用户体验确认后再发）
 
+- **数位笔「钢笔模式」闪烁 / 写完一笔笔迹被刷新重画（根因修复）**：
+  - 根因：旧 `setupPenModeRelease` 在 window 捕获阶段监听 `pointermove`，数位笔抬起/离板瞬间驱动补发的 `pointerType === 'mouse'` 移动事件会立刻把 tldraw 自动开启的 `isPenMode` 关掉；tldraw 随即不再拦截该 mouse move，`inputs.isPen` 变 false，触发 `Drawing` 的 `this.isPen && !inputs.isPen` → `bailToMark`（删掉刚写的整条笔迹）+ `startShape`（用鼠标点重起一笔）——这就是“每写完一笔闪一下、笔一离开数位板就退出钢笔模式、偶尔少一笔”的真凶。
+  - 修复：只在真正的**鼠标左键按下且无进行中的手势**时退出 `isPenMode`（保留鼠标随手可切换的便利，笔离板/悬停永不误退）；新增 `setupPenGestureGuard` 锁定手势进行中 `isPen` 一致并过滤非起手 pointerId 的移动/抬起事件；补上 tldraw 原生未监听的 **`pointercancel` 正常收笔**与游离 `isComplete:false` 笔迹兜底烘焙。
+  - 永久 CSS 隐藏 tldraw 的 `.tl-hit-test-blocker` 透明遮挡层（页面失焦/被遮挡时 tick 暂停会使 `cameraState` 卡在 `moving` 导致其永久盖住画布）。
+  - 修复 `PartialDrawShapeUtil.component` 的 React Hooks 顺序：把 `useValue` 与 `super.component` 移到条件 `return null` 之前，避免 Canvas ↔ SVG 切换时触发 React #300 崩溃。
+- **左下角小地图不再残留擦过的字或灰块**：新增自定义 `DshMinimap`（`src/dshMinimap.tsx`），替换 tldraw 原生小地图——跳过所有 `dsh-erase` 擦痕形状本身；对 draw 笔迹按「未被适用擦痕覆盖的连续线段」逐段绘制包围盒矩形；小地图内容包围盒只统计可见墨迹与视口。擦掉的线段立即在小地图消失，擦光后小地图完全干净（Canvas 与 SVG 两模式一致）。
+
 - **Canvas / SVG 双渲染模式均可开关、两种擦除全部过关**：在原生三横杠菜单新增「墨迹引擎：Canvas 瓦片 / SVG 矢量」切换（默认 Canvas 瓦片）。局部擦除（仿真擦除）与整笔擦除在两种模式下都支持实时预览、撤销/重做、空擦无痕、全盖自动清理、新笔迹不被老擦痕误擦（SVG 模式按创建顺序过滤适用擦痕并用响应式 `useValue` 驱动遮罩刷新；SVG 预览临时形状不锁定并忽略历史清理，杜绝预览残留）。
 - **左下角小地图灰区彻底清除**：「整条完全擦光」判定改为合并「作用于该笔迹的历史擦痕 + 本次轨迹」——分多次擦光一条线也会在真正看不见时删除原笔迹（`Ctrl+Z` 可恢复）；启动时自动清扫历史中已经完全不可见的原笔迹和不再碰到任何笔迹的空擦痕。
 - **专注模式与切换背景按钮恢复显示**：左上角保留三个简洁按钮「∷ 背景切换（点阵/网格/素白）」「◎ 专注模式（Ctrl+Shift+F，开启高亮）」「FPS 帧率」；原生气泡菜单内同样保留全部入口。

@@ -227,9 +227,9 @@ export class PartialDrawShapeUtil extends DrawShapeUtil {
 
   override component(shape: TLDrawShape) {
     // 使用 useSyncExternalStore 订阅「Canvas 已挂载」事件：挂载后隐藏 DOM 版笔迹，避免双层绘制
+    // React Hooks 铁律：所有 hook 与 super.component 必须在任何条件 return 之前无条件调用，
+    // 否则在 Canvas（提前 return null）与 SVG 之间切换时 hook 数量不一致触发 React #300 崩溃/重挂载！
     const canvasActive = useCanvasMode()
-    if (canvasActive && isCanvasShapeHidden(shape)) return null
-    // 响应式订阅擦除痕变化：SVG 模式下擦痕预览（其它形状 props 更新）也会驱动本笔迹重渲染 <mask>
     useValue(
       'dsh-erase-masks',
       () => {
@@ -241,6 +241,7 @@ export class PartialDrawShapeUtil extends DrawShapeUtil {
       [this.editor, shape],
     )
     const base = super.component(shape) as ReactElement<{ children?: ReactNode }>
+    if (canvasActive && isCanvasShapeHidden(shape)) return null
     const masks = getMasks(shape).concat(eraseMasksForDrawShape(this.editor, shape))
     if (!masks.length) return base
     const id = maskId(shape.id)

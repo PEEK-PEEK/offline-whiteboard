@@ -17,6 +17,7 @@
   - **空擦不生成擦除痕**（只保留真正擦到墨迹的连续段），避免小地图灰区增大和留下隐形擦痕。
   - 擦除痕属于纸张位置（`dsh-erase` 不参与形状选中框，不画 indicator）。
 - 瓦片重建（`buildTile`）必须按 tldraw 形状渲染顺序（`orderMap`）交错重放「画笔迹 / 施加擦除痕」，**不能先画全部笔迹再统一擦除**——否则后写在新擦痕上的笔迹在缩放重建后会消失。
+- **数位笔与钢笔模式铁律**：禁止在 `pointermove`/`pointerleave` 上因 `pointerType==='mouse'` 退出 `isPenMode`（笔离板驱动会补发 mouse move，进而触发 tldraw `Drawing` 的 `bailToMark` 删笔重画）；只能在鼠标左键 `pointerdown` 且无进行中手势时退出。`editor.dispatch` 已被 `setupPenGestureGuard` 包裹保护手势中 `isPen` 一致性与 pointerId，勿绕过。小地图用自定义 `DshMinimap`（只画可见墨段矩形、不画擦痕）。组件内所有 Hook 必须在条件 return 之前调用。
 - 渲染模式支持 **Canvas 瓦片（默认）与 SVG 矢量**双模式（`dsh-render-mode-v1`，原生菜单可切）：**局部擦除和整笔擦除在两种模式下都必须过关**（运行 `node verify-dual-eraser.mjs` 做真实屏幕像素验证）。
 - 完全不可见的原 draw 笔迹要删除（合并历史擦痕 + 本次轨迹判断），否则小地图按原包围盒画灰块；SVG 临时预览形状**不要设 isLocked: true**（否则 updateShape/deleteShapes 会跳过锁定形状）。
 - 测试脚本只在**临时新建白板**或空白区测试，结束后删除临时白板及其 IndexedDB（库名 `TLDRAW_DOCUMENT_v2offline-whiteboard-<boardId>`）并核对用户白板形状数不变。

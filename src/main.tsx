@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { DshMinimap } from './dshMinimap'
 import { createRoot } from 'react-dom/client'
 import { Tldraw, type Editor } from 'tldraw'
 import 'tldraw/tldraw.css'
@@ -465,21 +466,90 @@ function setupEraserCursor(editor: Editor): () => void {
   }
 }
 
-// tldraw 在检测到数位笔后会自动打开 isPenMode(用于防手掌误触), 但之后它会丢弃所有鼠标指针事件,
-// 表现为“数位笔能画, 鼠标左键完全没反应, 只有自定义中键平移可用”。
-// 在捕获阶段先于 tldraw 的处理: 只要来的是鼠标就退出 pen mode, 同一事件即可正常交给工具处理。
+// tldraw 在检测到数位笔按下后会自动打开 isPenMode（防手掌误触，并显示「退出钢笔模式」按钮）。
+// 铁律：绝不能在 pointermove 上退出 isPenMode！数位笔抬起/悬停离开数位板瞬间，Windows/数位板驱动
+// 会补发 pointerType === 'mouse' 的移动事件。如果此时把 isPenMode 改成 false，tldraw 不再丢弃该 mouse move，
+// Drawing 状态机里 `this.isPen && !inputs.isPen` 成立 → bailToMark(把刚写的笔迹删掉) + startShape(用鼠标点重起一笔)
+// ——这就是“写完一笔闪一下/笔一离开数位板就退出钢笔模式/偶尔少一笔”的真正根因。
+// 正确做法：只在真正的鼠标左键按下（且当前没有正在书写的手势）时退出 isPenMode，鼠标第一次点击即可正常使用。
 function setupPenModeRelease(editor: Editor): () => void {
   const release = (e: PointerEvent) => {
-    if (e.pointerType !== 'mouse') return
+    if (e.pointerType !== 'mouse' || e.button !== 0) return
     try {
+      if (editor.inputs.isPointing) return
       if (editor.getInstanceState().isPenMode) editor.updateInstanceState({ isPenMode: false })
     } catch {}
   }
   window.addEventListener('pointerdown', release, true)
-  window.addEventListener('pointermove', release, true)
+  return () => { window.removeEventListener('pointerdown', release, true) }
+}
+
+// 数位笔手势完整性守护：
+// 1) 手势进行中，过滤掉非起手 pointerId 的 move/up（触控第二指、手掌误触或驱动合成鼠标事件不得打断当前笔迹）；
+// 2) 手势进行中锁定 info.isPen 与起手一致，杜绝 Drawing 因输入源误判切换而 bailToMark 重画；
+// 3) tldraw useCanvasEvents 原生没有监听 pointercancel：数位笔被系统/驱动 cancel 时补发标准 pointer_up 正常收笔，
+//    避免卡在 draw.drawing 与 isComplete=false（后者会让笔迹永远游离在瓦片之外，缩放/重绘时闪烁或消失）；
+// 4) 兜底把任何不在 draw.drawing 状态下的 isComplete===false 残留笔迹标为完成并烘焙进瓦片（不进撤销历史）。
+function setupPenGestureGuard(editor: Editor): () => void {
+  const orig = editor.dispatch.bind(editor)
+  const guarded = ((info: any) => {
+    try {
+      if (info && info.type === 'pointer' && editor.inputs.isPointing) {
+        const captured = (editor as unknown as { capturedPointerId?: number | null }).capturedPointerId
+        const pid = info.pointerId as number | undefined
+        if (captured != null && pid != null && pid !== captured) {
+          if (info.name === 'pointer_move' || info.name === 'pointer_up' || info.name === 'pointer_cancel') return editor
+        }
+        if ((info.name === 'pointer_move' || info.name === 'pointer_up') && info.isPen !== editor.inputs.isPen) {
+          info = { ...info, isPen: editor.inputs.isPen }
+        }
+      }
+    } catch {}
+    return orig(info)
+  }) as Editor['dispatch']
+  editor.dispatch = guarded
+
+  const finalizeOrphanIncomplete = () => {
+    try {
+      if (editor.inputs.isPointing || editor.getPath().indexOf('draw.drawing') !== -1) return
+      const stale = editor.getCurrentPageShapes().filter(
+        (s) => (s.type === 'draw' || s.type === 'highlight') && (s.props as { isComplete?: boolean })?.isComplete === false,
+      )
+      if (stale.length) {
+        editor.run(() => {
+          editor.updateShapes(stale.map((s) => ({ id: s.id, type: s.type, props: { isComplete: true } })) as never)
+        }, { history: 'ignore' })
+      }
+    } catch {}
+  }
+
+  const container = editor.getContainer()
+  const onPointerCancel = (e: PointerEvent) => {
+    try {
+      if (!editor.inputs.isPointing) return
+      const captured = (editor as unknown as { capturedPointerId?: number | null }).capturedPointerId
+      if (captured != null && e.pointerId !== captured) return
+      orig({
+        type: 'pointer', target: 'canvas', name: 'pointer_up',
+        point: { x: e.clientX, y: e.clientY, z: e.pressure || 0.5 },
+        shiftKey: e.shiftKey, altKey: e.altKey, ctrlKey: e.metaKey || e.ctrlKey, metaKey: e.metaKey,
+        accelKey: e.metaKey || e.ctrlKey, pointerId: e.pointerId, button: 0, isPen: e.pointerType === 'pen',
+      } as never)
+    } catch {}
+    setTimeout(finalizeOrphanIncomplete, 0)
+  }
+  const onPointerUpOrBlur = () => { setTimeout(finalizeOrphanIncomplete, 0) }
+  const onBlur = () => { setTimeout(finalizeOrphanIncomplete, 80) }
+
+  container.addEventListener('pointercancel', onPointerCancel, true)
+  window.addEventListener('pointerup', onPointerUpOrBlur)
+  window.addEventListener('blur', onBlur)
+
   return () => {
-    window.removeEventListener('pointerdown', release, true)
-    window.removeEventListener('pointermove', release, true)
+    try { editor.dispatch = orig } catch {}
+    container.removeEventListener('pointercancel', onPointerCancel, true)
+    window.removeEventListener('pointerup', onPointerUpOrBlur)
+    window.removeEventListener('blur', onBlur)
   }
 }
 
@@ -674,6 +744,7 @@ function App() {
       setupDots(editor),
       setupEraserCursor(editor),
       setupPenModeRelease(editor),
+      setupPenGestureGuard(editor),
       mountInkCanvas(editor),
       () => { clearInterval(compactTimer1); clearTimeout(compactTimer2); clearTimeout(compactTimer3) },
       () => clearInterval(maskCleanupTimer),
@@ -1056,7 +1127,7 @@ function App() {
         shapeUtils={SHAPE_UTILS}
         tools={CUSTOM_TOOLS}
         onMount={handleMount}
-        components={{ MainMenu: DshMainMenu }}
+        components={{ MainMenu: DshMainMenu, Minimap: DshMinimap }}
       />
       {toolId === 'eraser' && (
         <div className="dsh-eraser-panel" data-testid="dsh-eraser-panel" role="toolbar" aria-label="橡皮选项">
