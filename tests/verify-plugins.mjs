@@ -14,13 +14,16 @@ import { fileURLToPath } from 'node:url'
 import { connect, withTempBoard } from './helpers/cdp.mjs'
 
 const APPDATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
-const PLUGINS_DIR = path.join(APPDATA, '离线白板', 'plugins')
+let PLUGINS_DIR = path.join(APPDATA, '离线白板', 'plugins')
 const TEMP_STAMP = `dsh-verify-stamp-${process.pid}.js`
 const TEMP_TEMPLATE = `dsh-verify-template-${process.pid}.js`
 const EXAMPLE_DIR = fileURLToPath(new URL('../plugins-examples/', import.meta.url))
 
 const ctx = await connect()
 const { ev, sleep, mouse, key } = ctx
+const dirRes = await ev(`window.dshDesktop && window.dshDesktop.getPluginsDir ? window.dshDesktop.getPluginsDir() : null`)
+if (dirRes && dirRes.ok && dirRes.dir) PLUGINS_DIR = dirRes.dir
+console.log('测试使用目标实例插件目录:', PLUGINS_DIR)
 
 let pass = 0, fail = 0
 const expect = (name, got, want) => {
@@ -88,11 +91,11 @@ try {
     expect('无自定插件工具条按钮', await ev(`!!document.querySelector('[data-testid^="dsh-plugin-btn-"]')`), false)
     expect('tldraw 原生汉堡菜单存在', await ev(`!!document.querySelector('[data-testid="main-menu.button"]')`), true)
 
-    // 2. 原生菜单分组：自定义七项入口 + 原生菜单项
+    // 2. 原生菜单分组：自定义八项入口 + 原生菜单项
     await openMenu()
     expect('原生菜单内容保留（原生分组≥2）', await ev(`document.querySelectorAll('.tlui-menu .tlui-menu__group').length >= 2`), true)
     expect('自定义菜单分组存在（含白板项的分组）', await ev(`!!document.querySelector('[data-testid="main-menu.dsh-boards"]')?.closest('.tlui-menu__group')`), true)
-    expect('菜单自定义入口齐全（七项，含墨迹引擎切换）', await ev(`['dsh-boards','dsh-plugins','dsh-command-palette','dsh-focus','dsh-bg','dsh-render-mode','dsh-help'].every(id => !!document.querySelector('[data-testid="main-menu.'+id+'"]'))`), true)
+    expect('菜单自定义入口齐全（八项，含多人协同与墨迹引擎切换）', await ev(`['dsh-boards','dsh-plugins','dsh-command-palette','dsh-focus','dsh-bg','dsh-render-mode','dsh-collab','dsh-help'].every(id => !!document.querySelector('[data-testid="main-menu.'+id+'"]'))`), true)
     expect('菜单项中文标签生效', await ev(`document.querySelector('[data-testid="main-menu.dsh-boards"]')?.textContent`), /白板与备份/)
     expect('墨迹引擎菜单标签不再写「SVG 矢量·默认」', await ev(`document.querySelector('[data-testid="main-menu.dsh-render-mode"]')?.textContent || ''`), (t) => t.includes('墨迹引擎：') && !t.includes('默认'))
     await ev(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), 'ok'`)

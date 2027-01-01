@@ -163,7 +163,7 @@ try {
       await ev(`window.__editor.createShapes([{ id: 'shape:mm-fake-erase', type: 'dsh-erase', x: 0, y: 0, props: { data: JSON.stringify({ strokes: [{ w: 160, pts: [1300, 900, 1400, 950] }] }) } }])`)
       await sleep(600)
       const mFakeErase = await shotMinimap()
-      expect(`[${mode}] 远处的大擦痕形状不会在小地图上产生任何矩形像素`, mFakeErase.dark, m0.dark)
+      expect(`[${mode}] 远处的大擦痕形状不会在小地图上产生任何矩形像素`, mFakeErase ? mFakeErase.dark : -1, m0.dark)
       await ev(`window.__editor.deleteShapes(['shape:mm-fake-erase'])`)
       await sleep(400)
 
@@ -182,9 +182,9 @@ try {
       await sleep(700)
       const mAfterPartial = await shotMinimap()
       const midShapeCount = await ev(`window.__editor.getCurrentPageShapes().filter(s=>s.type==='dsh-erase').length`)
-      console.log(`  [${mode}] after partial: eraseShapes=${midShapeCount}, minimap dark: before=${m0.dark}, fakeErase=${mFakeErase.dark}, afterPartial=${mAfterPartial.dark}`)
+      console.log(`  [${mode}] after partial: eraseShapes=${midShapeCount}, minimap dark: before=${m0?.dark}, fakeErase=${mFakeErase?.dark}, afterPartial=${mAfterPartial?.dark}`)
       expect(`[${mode}] 局部擦除后原笔迹保留（非破坏）`, await ev(`window.__editor.getCurrentPageShapes().filter(s=>s.type==='draw').length`), 2)
-      expect(`[${mode}] 局部擦除后小地图形状像素减少（不再画被擦掉的线段）`, mAfterPartial.dark < m0.dark - 6, true)
+      expect(`[${mode}] 局部擦除后小地图形状像素减少（不再画被擦掉的线段）`, !!(mAfterPartial && m0 && mAfterPartial.dark < m0.dark - 6), true)
 
       // 3) 把两条线分段竖直擦光（覆盖整条线各段，每段擦透）
       await ensureVisible()
@@ -207,11 +207,14 @@ try {
       await sleep(500)
       const finalState = JSON.parse(await ev(`(()=>{const e=window.__editor;const b=e.getCurrentPageBounds();return JSON.stringify({draws:e.getCurrentPageShapes().filter(s=>s.type==='draw').length,eraseShapes:e.getCurrentPageShapes().filter(s=>s.type==='dsh-erase').length,bounds:b?{w:Math.round(b.w),h:Math.round(b.h)}:null})})()`))
       const mFinal = await shotMinimap()
-      console.log(`  [${mode}] after full erase:`, JSON.stringify(finalState), 'minimap dark:', mFinal.dark)
+      console.log(`  [${mode}] after full erase:`, JSON.stringify(finalState), 'minimap dark:', mFinal?.dark)
       expect(`[${mode}] 擦光后 0 条可见原笔迹残留`, finalState.draws, 0)
-      expect(`[${mode}] 擦光后小地图形状像素清空`, mFinal.dark <= 2, true)
+      expect(`[${mode}] 擦光后小地图形状像素清空`, !!mFinal && mFinal.dark <= 2, true)
     }
 
+    // 全新环境默认小地图收起：先确保小地图展开（临时板上的实例状态，切回原板不影响用户原设置）
+    await ev(`(()=>{ if(!document.querySelector('.tlui-minimap canvas')) document.querySelector('[data-testid="minimap.toggle-button"]')?.click(); return 1 })()`)
+    await sleep(800)
     await runMinimapSuite('canvas')
     await runMinimapSuite('svg')
   })

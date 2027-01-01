@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { DshMinimap } from './dshMinimap'
+import { collabManager } from './collab/manager'
+import { CollabPanel, CollabPeerCursors } from './collab/CollabPanel'
 import { offlineAssetUrls } from './offlineAssetUrls'
 import { createRoot } from 'react-dom/client'
 import { Tldraw, type Editor } from 'tldraw'
@@ -72,6 +74,7 @@ type DesktopBridge = {
   setAgentEnabled?: (enabled: boolean) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>
   listPlugins?: () => Promise<{ ok: boolean; dir?: string; plugins?: Array<{ id: string; file: string; source: string }>; error?: string }>
   openPlugins?: () => Promise<{ ok: boolean; dir?: string; error?: string }>
+  getPluginsDir?: () => Promise<{ ok: boolean; dir?: string; error?: string }>
 }
 declare global {
   interface Window {
@@ -83,6 +86,7 @@ declare global {
 // 注册内置插件（与本地插件共用同一 setup(api) 管线）并暴露调试 API
 registerBuiltinPlugins()
 try { window.dshPlugins = pluginRuntime.publicAPI } catch {}
+;(globalThis as Record<string, unknown>).__dshCollab = collabManager
 
 function loadBoards(): Board[] {
   try {
@@ -730,6 +734,13 @@ if (typeof window !== 'undefined') {
   }
 }
 
+type PendingCollabLoad = {
+  snapshot: unknown
+  pageId: string | null
+  resolve: (v: { editor: Editor; boardId: string }) => void
+}
+const pendingCollabLoads = new Map<string, PendingCollabLoad>()
+
 /* ================= 应用组件 ================= */
 function App() {
   const [boards, setBoards] = useState<Board[]>(loadBoards)
@@ -738,6 +749,7 @@ function App() {
   const [renameId, setRenameId] = useState<string | null>(null)
   const [bg, setBg] = useState<BgMode>(loadBg)
   const [helpOpen, setHelpOpen] = useState(false)
+  const [collabOpen, setCollabOpen] = useState(false)
   const [fpsOn, setFpsOn] = useState(() => typeof location !== 'undefined' && location.search.includes('fps'))
   const fpsRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<Editor | null>(null)
@@ -801,6 +813,7 @@ function App() {
 
   const createBoard = (name?: string) => {
     const id = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+    collabManager.onActiveBoardChanged(id)
     const finalName = name && name.trim() ? name.trim() : `白板 ${boardsRef.current.length + 1}`
     editorRef.current = null
     editorBoardIdRef.current = null
@@ -812,6 +825,7 @@ function App() {
 
   const switchBoard = (id: string) => {
     if (!boardsRef.current.some((b) => b.id === id)) return
+    collabManager.onActiveBoardChanged(id)
     if (id === currentIdRef.current) { setPanelOpen(false); return }
     // 切板期间立即清空 editorRef 并绑定目标 boardId：新板未挂载前任何备份/AI 导出/命令轮询都不得拿旧板数据写新板
     editorRef.current = null
@@ -819,6 +833,21 @@ function App() {
     setCurrentId(id)
     currentIdRef.current = id
     setPanelOpen(false)
+  }
+
+  // 为协同加入/另存副本创建一块新白板并载入快照（挂载后由 handleMount 消费 pendingCollabLoads）
+  const createBoardWithSnapshot = (name: string, snapshot: unknown, pageId: string | null = null): Promise<{ editor: Editor; boardId: string }> => {
+    return new Promise((resolve) => {
+      const id = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+      pendingCollabLoads.set(id, { snapshot, pageId, resolve })
+      const finalName = name && name.trim() ? name.trim() : `协同白板 ${boardsRef.current.length + 1}`
+      editorRef.current = null
+      editorBoardIdRef.current = null
+      persistBoards([...boardsRef.current, { id, name: finalName }])
+      setCurrentId(id)
+      currentIdRef.current = id
+      setPanelOpen(false)
+    })
   }
 
   // 把 App 能力桥接给插件运行时（所有内置/本地插件共享同一 AppBridge）
@@ -842,9 +871,31 @@ function App() {
       reloadLocalPlugins: () => pluginRuntime.reloadLocalPlugins(),
     }
     pluginRuntime.setBridge(bridge)
+    const collabBridge = {
+      getEditor: () => editorRef.current,
+      getCurrentBoardId: () => currentIdRef.current,
+      getBoardName: () => boardsRef.current.find((b) => b.id === currentIdRef.current)?.name || '白板',
+      switchBoard: (id: string) => switchBoard(id),
+      createBoardWithSnapshot: (name: string, snapshot: unknown, pageId?: string | null) => createBoardWithSnapshot(name, snapshot, pageId ?? null),
+      backupBoard: (boardId: string) => {
+        const ed = editorRef.current
+        const br = window.dshDesktop
+        if (!ed || !br || editorBoardIdRef.current !== boardId) return
+        if (!ed.getCurrentPageShapes().some((sh) => sh.type !== 'dsh-erase')) return
+        br.backup({
+          format: 'dsh-whiteboard-backup-v1',
+          savedAt: new Date().toISOString(),
+          boardId,
+          boardName: boardsRef.current.find((b) => b.id === boardId)?.name || '协同白板',
+          boards: boardsRef.current,
+          snapshot: ed.store.getStoreSnapshot(),
+        }).catch(() => {})
+      },
+    }
+    collabManager.setBridge(collabBridge)
     // 启动后异步读取本地插件，单个脚本出错仅 toast，不影响主程序
     void pluginRuntime.autoLoadLocalPlugins()
-    return () => pluginRuntime.clearBridge()
+    return () => { pluginRuntime.clearBridge(); collabManager.clearBridge(collabBridge) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -886,6 +937,35 @@ function App() {
 
   const handleMount = (editor: Editor) => {
     const mountedBoardId = currentId
+    // 若是协同管理器创建的待载入板，在协同监听绑定前先把快照载入并持久化进本地 IndexedDB
+    const pendingLoad = pendingCollabLoads.get(mountedBoardId)
+    if (pendingLoad) {
+      pendingCollabLoads.delete(mountedBoardId)
+      try {
+        const snapObj = pendingLoad.snapshot as { store?: Record<string, unknown> }
+        collabManager.runSuppressed(() => {
+          editor.store.loadStoreSnapshot(pendingLoad.snapshot as never)
+          editor.clearHistory()
+        })
+        if (pendingLoad.pageId) {
+          try {
+            if (editor.getPage(pendingLoad.pageId as never)) editor.setCurrentPage(pendingLoad.pageId as never)
+          } catch {}
+        }
+        const records = Object.values(snapObj?.store || {})
+        if (records.length) {
+          collabManager.runSuppressed(() => {
+            editor.run(() => { editor.store.put(records as never) }, { history: 'ignore', ignoreShapeLock: true })
+            editor.clearHistory()
+          })
+        }
+        const client = (window as unknown as { tlsync?: { store: unknown; persistIfNeeded?: () => void } }).tlsync
+        if (client && client.store === editor.store && typeof client.persistIfNeeded === 'function') client.persistIfNeeded()
+        setTimeout(() => pendingLoad.resolve({ editor, boardId: mountedBoardId }), 100)
+      } catch (err) {
+        console.warn('[collab] load snapshot into new board failed', err)
+      }
+    }
     editorRef.current = editor
     editorBoardIdRef.current = mountedBoardId
     docVersionRef.current++
@@ -971,6 +1051,7 @@ function App() {
     })
 
     return () => {
+      try { collabManager.onEditorUnmount(editor) } catch {}
       if (editorRef.current === editor) { editorRef.current = null; editorBoardIdRef.current = null }
       for (let i = cleanups.length - 1; i >= 0; i--) {
         try { cleanups[i]() } catch {}
@@ -1022,6 +1103,13 @@ function App() {
           setPaletteOpen(false)
           pluginRuntime.closePanel()
           setHelpOpen(true)
+          break
+        case 'collab':
+          setPanelOpen(false)
+          setPaletteOpen(false)
+          pluginRuntime.closePanel()
+          setHelpOpen(false)
+          setCollabOpen(true)
           break
       }
     }
@@ -1609,7 +1697,7 @@ function App() {
             <div>靠近笔尖键按住 = 画笔 · 靠后键按住 = 套索框选 · 两键同按 = 平移 · 笔尾 = 橡皮</div>
             <div>也可在驱动里映射 Ctrl+Alt+1(画笔) / Ctrl+Alt+2(框选);落笔中误触不会打断。鼠标和数位笔可混用：鼠标移动/按下会自动退出防误触的 pen mode，左键选择/涂鸦/点击正常；再落笔时防误触自动恢复</div>
             <div className="dsh-help-sec">入口</div>
-            <div>左上角三横杠菜单：白板与备份、插件管理、命令面板、专注模式、切换背景、帮助；FPS 按钮在左上</div>
+            <div>左上角三横杠菜单：白板与备份、多人协同（双人异地 P2P 共画）、插件管理、命令面板、专注模式、切换背景、墨迹引擎切换、帮助；左上工具条为背景/专注/FPS 按钮</div>
             <div>画布用久了：新白板记一个新草稿，旧板留在列表里不占运行性能；单板超过 800 个形状会在画布体检里提示分板。局部擦除会自动删除被完全擦光的笔迹原对象（一步撤销可恢复），空擦不留痕迹</div>
             <div className="dsh-help-sec">通用快捷键</div>
             <div>Ctrl+Z / Ctrl+Shift+Z = 撤销 / 重做 · Del = 删除选中 · Ctrl+D = 复制 · Esc = 取消选择</div>
@@ -1617,6 +1705,8 @@ function App() {
             <div>Ctrl+K = 命令面板（核心命令、专注模式、插件命令与用户自制模板）；Ctrl+Shift+F = 专注模式。左上方三横杠 →「插件管理…」可打开插件文件夹与重载。用户模板写法见 docs/插件开发.md 与 plugins-examples/my-template.js，装好后用 Ctrl+K 搜索模板名调用</div>
             <div className="dsh-help-sec">Agent / DSH</div>
             <div>AI 协作默认关闭（关闭时不导出画布、不执行 AI 写入指令）。在「白板与备份…」底部打开「AI 协作：开」后，软件会导出当前画布 current.json/png/svg 并心跳，DSH 通过 MCP 工具 whiteboard_canvas 读写同一块白板：读结构/图片，写便签、文字、图形、箭头、自由笔迹，update/delete 默认只能改删 AI 自己写入的形状（用户已锁定形状绝不动），clear_agent 清理全部 AI 写入内容；写入绑定当前白板并支持一步 Ctrl+Z 撤销</div>
+            <div className="dsh-help-sec">多人协同（双人异地共画）</div>
+            <div>三横杠菜单 →「多人协同…」：房主点「在当前白板创建邀请码」发给朋友 → 朋友粘贴邀请码生成「应答码」发回 → 房主粘贴应答码自动连接。对方的笔迹、擦痕、便签实时同步并显示彩色光标；各自 Ctrl+Z 只撤自己的操作。朋友加入时会自动新建一块独立的「协同」板，不碰朋友原有的白板；关闭面板或断开连接都会保留并自动保存到本地，也可「另存为本地白板」。纯 P2P 点对点连接不经过服务器，公共 STUN 仅用于网络打洞；少数严格 NAT 网络打洞失败时重试或换手机热点即可</div>
             <div className="dsh-help-sec">其他</div>
             <div>完整说明书: docs/使用说明书.md · 浏览器版地址后加 ?pdebug 可显示笔事件原始值</div>
           </div>
@@ -1635,6 +1725,8 @@ function App() {
       )}
       <CommandPalette open={paletteOpen} initialQuery={paletteQuery} onClose={() => setPaletteOpen(false)} />
       <PluginPanelHost />
+      <CollabPeerCursors />
+      {collabOpen && <CollabPanel onClose={() => setCollabOpen(false)} />}
     </div>
   )
 }

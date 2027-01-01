@@ -17,6 +17,7 @@ function expect(name, got, want) {
 }
 
 await preparePixelEnvironment(ctx)
+const initialBoardsRaw = await ev(`localStorage.getItem('dsh-boards-v1')`)
 const bkId = 'test-audit-bk-' + Math.random().toString(36).slice(2, 10)
 let userDataDir = ''
 let extraBoardId = null
@@ -122,7 +123,7 @@ try {
   })
 
   console.log('\n===== 3) 快速落笔后 <50ms 内立即切板：末笔不丢（IndexedDB flush 验证） =====')
-  await withTempBoard(ctx, async ({ tempBoardId: t1, origBoardId }) => {
+  await withTempBoard(ctx, async ({ tempBoardId: t1, origBoardId, origList }) => {
     // 再建一块临时板 T2 用于来回切换（内部 finally 清理 T2）
     await ev(`window.dispatchEvent(new CustomEvent('dsh-ui-action',{detail:'boards'})); 1`)
     await sleep(250)
@@ -131,7 +132,7 @@ try {
     try {
       for (let i = 0; i < 30; i++) {
         await sleep(150)
-        t2 = await ev(`(()=>{try{const list=JSON.parse(localStorage.getItem('dsh-boards-v1'));const other=list.find(b=>b.id!==${JSON.stringify(t1)} && b.id!=='v1' && b.id!=='bmyc0d8ze');return other?other.id:null}catch{return null}})()`)
+        t2 = await ev(`(()=>{try{const list=JSON.parse(localStorage.getItem('dsh-boards-v1'));const origIds=${JSON.stringify(origList.map(b => b.id))};const other=list.find(b=>b.id!==${JSON.stringify(t1)} && !origIds.includes(b.id));return other?other.id:null}catch{return null}})()`)
         if (t2) break
       }
       if (!t2) throw new Error('未能创建第二块临时板 T2')
@@ -214,7 +215,7 @@ try {
   }
   try {
     const checkBoards = await ev(`localStorage.getItem('dsh-boards-v1')`)
-    expect('结束后白板列表只有用户的 2 块白板（无临时板残留）', JSON.parse(checkBoards || '[]').length, 2)
+    expect('结束后白板列表与测试前完全一致（无任何临时板残留）', checkBoards, initialBoardsRaw)
   } catch {}
   console.log(`\n结果: ${pass} 通过, ${fail} 失败`)
   await ctx.close().catch(() => {})

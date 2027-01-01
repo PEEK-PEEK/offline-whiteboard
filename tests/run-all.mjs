@@ -34,6 +34,7 @@ const ALL_SUITES = [
   { file: 'verify-plugins.mjs', label: '界面按钮/菜单/插件管理/示例插件' },
   { file: 'verify-audit-regressions.mjs', label: '审计整改回归（单击擦/目标绑定/跟随移动/视口外导出/z序/整笔填充）' },
   { file: 'verify-backup-security.mjs', label: '备份空覆盖保护/三代轮转/恢复清撤销栈 + 快速切板不丢末笔' },
+  { file: 'verify-collab.mjs', label: '双人 P2P 协同（双隔离实例端到端互画/光标/撤销隔离/另存）' },
 ]
 
 function parseOnly(args) {

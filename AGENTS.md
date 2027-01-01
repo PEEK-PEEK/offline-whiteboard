@@ -42,6 +42,12 @@
   - AI 写入 `update`/`delete` 默认只能作用于带 `meta.dshAgent` 的 AI 自建形状；用户形状需调用方显式传 `allowUserShapes: true`；锁定形状 AI 一律禁动。MCP 命令入队带 `boardId`，主进程两阶段认领（`commands/` → `processing/`），撤回写 `cancelled/<id>` 标记。图片素材二进制存于 IndexedDB、不在 JSON 备份内（文档已如实说明）。
   - 插件运行时在本地插件上次加载异常退出时有启动看门狗（`autoLoadLocalPlugins`）；本地插件与内置插件跨 scope 抢占同 id 会被拒绝；`emit('shapesChange')` 不再触发 `notify()` 全局 React 重渲染。
 
+## 多人协同（P2P）架构铁律（src/collab/）
+- **纯 P2P 零服务器**：只用浏览器原生 `RTCPeerConnection` DataChannel（`ordered: true`），邀请码 `WBI1Z-` / 应答码 `WBA1Z-` 走 gzip+base64url 编码 SDP（非 trickle：等待 ICE 收集完成，上限约 5.5s 超时兜底）。禁止把白板内容上传到任何第三方服务器；STUN 仅用于获取打洞候选地址。大快照用 `sendCollabJson` 自动分块与 `createInboundReassembler` 重组。
+- **开局与目标板隔离**：房主共享当前板（开局前自动写一份文件备份），加入方由 `bridge.createBoardWithSnapshot` **新建一块独立「协同 · …」板**并消费 `main.tsx` 的 `pendingCollabLoads`（`loadStoreSnapshot` + `store.put` 持久化到本地 IndexedDB + `clearHistory`），绝不把朋友原有板覆盖成房主内容。
+- **同步防回声与撤销隔离**：本地发送只监听 `{ scope:'document', source:'user' }` 并在 rAF 用 `mergeLooseDiffs` 合并发送；远端合入必须在 `mergeRemoteChanges` 内 `applyDiff` 且包在 `runSuppressed` 中（防重广播），这样远端操作不进本地 `Ctrl+Z` 栈。关闭面板不结束协同；房主手动切到别的白板或卸载绑定 editor 时通过 `onActiveBoardChanged`/`onEditorUnmount` 保护性结束会话。
+- **落盘一致性**：`mergeRemoteChanges` 合入的记录默认不进 `TLLocalSyncClient` 的 `source:'user'` 持久化队列，因此会话结束（`leave`/`bye`/掉线）必须调用 `persistEditorLocally(edBefore)` 在 `runSuppressed` 内用本地 `store.put` 补齐 IndexedDB 落盘并写文件备份（注意先保存 `edBefore` 再清引用，顺序不能反）。对端光标更新走独立的 `presenceListeners`（只让 `CollabPeerCursors` 做 DOM 变换），不得触发面板或 App 重渲染。
+
 ## 测试安全铁律（务必严格遵守）
 - 所有正式测试位于 `tests/`（入口 `pnpm test` / `node tests/run-all.mjs`）。**绝不修改根目录之外用户正在用的白板内容**：
   - 只在 `withTempBoard` 新建的临时白板上创建/擦除形状；删除形状一律带 `ignoreShapeLock: true`；

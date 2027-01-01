@@ -18,6 +18,7 @@ export type DshUiAction =
   | 'focus-toggle'
   | 'bg-cycle'
   | 'help'
+  | 'collab'
 
 /** 从 tldraw 原生汉堡菜单气泡派发 UI 动作；App 监听后打开对应面板 */
 export function dispatchUiAction(action: DshUiAction): void {
@@ -67,6 +68,7 @@ export function DshMainMenu(props: TLUiMainMenuProps) {
           label={renderMode === 'canvas' ? '墨迹引擎：Canvas 瓦片（点击切到 SVG 矢量）' : '墨迹引擎：SVG 矢量（点击切到 Canvas）'}
           onSelect={toggleRenderMode}
         />
+        <TldrawUiMenuItem id="dsh-collab" label="多人协同…" onSelect={() => dispatchUiAction('collab')} />
         <TldrawUiMenuItem id="dsh-help" label="帮助…" onSelect={() => dispatchUiAction('help')} />
       </TldrawUiMenuGroup>
     </DefaultMainMenu>

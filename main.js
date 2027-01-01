@@ -448,6 +448,10 @@ if (!gotLock) {
     }
   })
 
+  handleTrusted('dsh:get-plugins-dir', async () => {
+    try { return { ok: true, dir: ensurePluginsDir() } } catch (err) { return { ok: false, error: String(err) } }
+  })
+
   handleTrusted('dsh:open-plugins', async () => {
     try {
       const dir = ensurePluginsDir()
