@@ -36,7 +36,8 @@ const ALL_SUITES = [
   { file: 'verify-backup-security.mjs', label: '备份空覆盖保护/三代轮转/恢复清撤销栈 + 快速切板不丢末笔' },
   { file: 'verify-collab.mjs', label: '双人 P2P 协同（双隔离实例端到端互画/光标/撤销隔离/另存）' },
   { file: 'verify-ai-live.mjs', label: 'AI 实时共画（live_draw 与用户真实手写同屏并发/撤销隔离）' },
-  { file: 'verify-ai-companion.mjs', label: 'AI 实时白板伙伴（P2P式光标/扫视反应/ OCR 快通道/逐字回答/落笔打断）' },
+  { file: 'verify-ai-companion.mjs', label: 'AI 实时白板伙伴（P2P式光标/扫视反应/ OCR 快通道/逐字回答/落笔打断/滚轮与开关回归）' },
+  { file: 'verify-mcp-companion.mjs', label: 'MCP 一站式实时对话（companion_* 动作/无需视觉模型/自动选位/并发监听）' },
 ]
 
 function parseOnly(args) {

@@ -59,6 +59,8 @@
 - `src/main.tsx` `setupWheelZoom` 的 `resetAnim()` **必须同时重置 `lastApplied = null`**：外部相机变化（平移/快捷键/zoomToFit）打断缩放动画时会调用 `resetAnim()`，若 `lastApplied` 残留旧相机值，后续每次滚轮缩放第一帧都会被 `cam !== lastApplied` 检测误判而取消，形成永久滚轮缩放死锁（由 `tests/verify-ai-companion.mjs` 回归覆盖）。
 - 「AI 协作」总开关（`localStorage['dsh-agent-enabled-v1']`）关闭时，`aiLivePainter` 必须**立即隐藏 AI 光标并停止遥测/思考定时器**，且 `startCompanion` 必须检查该开关为 `'1'` 才启动，防止残留桥守护进程每 2.5s 心跳 `companion_config {active:true}` 把光标重新点亮。`main.tsx` `toggleAgent` 通过 `window` 自定义事件 `dsh-ai-collab-changed` 广播即时通知。
 
+- **MCP 一站式实时对话（companion_*）**：`agent/whiteboard-mcp.mjs` 的 `whiteboard_canvas` 新增 `companion_start` / `companion_next` / `companion_reply` / `companion_stop` / `companion_status` 动作，供任意 Agent（含无视觉模型的文本 Agent）通过单一 MCP 工具直接实现「跟我一起用这个画板」。桥守护进程与 OCR 脚本由 `scripts/sync-software.mjs` 同步到 `software/离线白板/resources/app/scripts/`；MCP 内按目标 `agentDir` 校验 `appEndpointFile` 归属，不跨实例误连；`companion_reply` 不传坐标时由桥根据最近用户笔迹 bounds 与实时 viewport 自动选可见位置。Skill 入口为 `agent/dsh-skill/SKILL.md`（与 DSH 数据目录 `skills/offline-whiteboard/SKILL.md` 同步维护）。
+
 ## 测试安全铁律（务必严格遵守）
 - 所有正式测试位于 `tests/`（入口 `pnpm test` / `node tests/run-all.mjs`）。**绝不修改根目录之外用户正在用的白板内容**：
   - 只在 `withTempBoard` 新建的临时白板上创建/擦除形状；删除形状一律带 `ignoreShapeLock: true`；

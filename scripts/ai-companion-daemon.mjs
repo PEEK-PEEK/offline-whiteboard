@@ -123,9 +123,15 @@ try {
 } catch {}
 
 const FAST_VISION_MODEL = process.env.WB_VISION_MODEL || 'modelscope/Qwen/Qwen3.8-Flash-Next'
+// 可插拔感知后端：支持通过环境变量指向任意 OpenAI 兼容视觉接口（不绑定特定机器）
+const customVisionBase = String(process.env.WB_VISION_BASE_URL || '').trim()
+const visionEndpointUrl = customVisionBase
+  ? (customVisionBase.endsWith('/chat/completions') ? customVisionBase : customVisionBase.replace(/\/+$/, '') + '/chat/completions')
+  : (modelEnginePort ? `http://127.0.0.1:${modelEnginePort}/v1/chat/completions` : '')
+const visionApiKey = process.env.WB_VISION_API_KEY !== undefined ? process.env.WB_VISION_API_KEY : modelEngineKey
 
 async function recognizeWithFastVision(imagePaths) {
-  if (!modelEnginePort || !modelEngineKey || !imagePaths.length) return { text: '', ms: 0, err: 'no-model-engine-config' }
+  if (!visionEndpointUrl || !visionApiKey || !imagePaths.length) return { text: '', ms: 0, err: 'no-vision-endpoint-configured' }
   const t0 = Date.now()
   try {
     const content = [{ type: 'text', text: '以下是用户刚写在白板上的一段手写的分块截图（按阅读顺序排列），请辨认原文：' }]
@@ -133,9 +139,9 @@ async function recognizeWithFastVision(imagePaths) {
       const b64 = fs.readFileSync(p).toString('base64')
       content.push({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + b64 } })
     }
-    const res = await fetch(`http://127.0.0.1:${modelEnginePort}/v1/chat/completions`, {
+    const res = await fetch(visionEndpointUrl, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + modelEngineKey },
+      headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + visionApiKey },
       body: JSON.stringify({
         model: FAST_VISION_MODEL,
         enable_thinking: false,
@@ -171,6 +177,7 @@ const consumedSig = new Map()
 const consumedDrawIds = new Set() // 已消费的画笔迹 id：画笔一旦交付绝不再因状态补发重入队列
 let lastRendererDiag = null
 let lastViewport = null
+let lastTurnBounds = null
 let seedShapesList = []
 const sigOf = (s) => JSON.stringify([s.text || '', s.points || null, s.bounds ? [Math.round(s.bounds.minX), Math.round(s.bounds.minY)] : null])
 
@@ -253,6 +260,7 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/health') {
       sendJson(200, {
         ok: true, ocrReady, pendingCount: pendingShapes.size, turnSeq, replyPhase,
+        appEndpointFile, visionConfigured: !!visionEndpointUrl, visionModel: FAST_VISION_MODEL,
         lastTurnAgeMs: lastTurnDeliveredAt ? Date.now() - lastTurnDeliveredAt : null,
         rendererDiag: lastRendererDiag,
         userIdleMs: lastActivityAt ? Date.now() - lastActivityAt : null,
@@ -379,6 +387,7 @@ const server = http.createServer(async (req, res) => {
           }
 
           const bounds = computeBoundsOfBatch(batch)
+          lastTurnBounds = bounds
           const reqId = 'cap-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6)
           const capPromise = new Promise((resolve) => {
             const timer = setTimeout(() => { capturePending.delete(reqId); resolve({ pngBase64: '', error: 'capture timeout' }) }, 12000)
@@ -474,13 +483,32 @@ const server = http.createServer(async (req, res) => {
       const reqId = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5)
       replyPhase = 'writing'
       currentReqId = reqId
+      let px = Number(body.x), py = Number(body.y)
+      if (!Number.isFinite(px) || !Number.isFinite(py)) {
+        const vp = lastViewport
+        if (lastTurnBounds && vp) {
+          const vw = Math.max(400, vp.maxX - vp.minX)
+          const vh = Math.max(300, vp.maxY - vp.minY)
+          let cx = Math.max(vp.minX + vw * 0.07, Math.min(lastTurnBounds.minX, vp.maxX - vw * 0.5))
+          let cy = lastTurnBounds.maxY + 48
+          if (cy + 210 > vp.maxY) {
+            cy = lastTurnBounds.minY - 230
+            if (cy < vp.minY + 110) { cx = vp.minX + vw * 0.07; cy = vp.minY + vh * 0.16 }
+          }
+          if (!Number.isFinite(px)) px = Math.round(cx)
+          if (!Number.isFinite(py)) py = Math.round(cy)
+        } else if (vp) {
+          if (!Number.isFinite(px)) px = Math.round(vp.minX + (vp.maxX - vp.minX) * 0.1)
+          if (!Number.isFinite(py)) py = Math.round(vp.minY + (vp.maxY - vp.minY) * 0.15)
+        }
+      }
       const ev = {
         type: 'reply_play',
         reqId,
         ...(body.text ? { text: String(body.text) } : {}),
         ...(Array.isArray(body.strokes) ? { strokes: body.strokes } : {}),
-        ...(body.x !== undefined ? { x: Number(body.x) } : {}),
-        ...(body.y !== undefined ? { y: Number(body.y) } : {}),
+        ...(Number.isFinite(px) ? { x: px } : {}),
+        ...(Number.isFinite(py) ? { y: py } : {}),
         ...(body.color ? { color: String(body.color) } : {}),
       }
       await postAppEvents([ev])
