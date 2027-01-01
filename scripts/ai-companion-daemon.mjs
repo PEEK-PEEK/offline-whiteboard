@@ -119,6 +119,7 @@ const writtenPngs = []
 const capturePending = new Map() // reqId -> { resolve, timer }
 const ignoredShapeIds = new Set()
 const consumedSig = new Map()
+const consumedDrawIds = new Set() // 已消费的画笔迹 id：画笔一旦交付绝不再因状态补发重入队列
 let lastRendererDiag = null
 let lastViewport = null
 let seedShapesList = []
@@ -161,7 +162,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (u.pathname === '/dump') {
-      sendJson(200, { ok: true, seedCount: seedShapesList.length, seedShapes: seedShapesList, pendingShapes: [...pendingShapes.values()], lastRendererDiag, ignoredSize: ignoredShapeIds.size })
+      sendJson(200, { ok: true, seedCount: seedShapesList.length, seedShapes: seedShapesList, pendingShapes: [...pendingShapes.values()], lastActivityAt, lastTurnDeliveredAt, lastRendererDiag, ignoredSize: ignoredShapeIds.size })
       return
     }
     if (u.pathname === '/viewport') {
@@ -250,6 +251,7 @@ const server = http.createServer(async (req, res) => {
         let anyNew = false
         for (const s of body.changed || []) {
           if (!s || !s.id || ignoredShapeIds.has(String(s.id))) continue
+          if (s.type === 'draw' && consumedDrawIds.has(String(s.id))) continue
           const sig = sigOf(s)
           if (!pendingShapes.has(String(s.id)) && consumedSig.get(String(s.id)) === sig) continue
           pendingShapes.set(String(s.id), { ...s, ts: Date.now() })
@@ -295,8 +297,9 @@ const server = http.createServer(async (req, res) => {
         if (pendingShapes.size > 0 && idleFor >= quietMs) {
           // 取出当前这批用户新写/画的对象
           const all = [...pendingShapes.values()].sort((a, b) => (a.ts || 0) - (b.ts || 0))
-          const batch = all.slice(0, 100)
+          const batch = all.slice(0, 400)
           for (const b of batch) pendingShapes.delete(b.id)
+          for (const b of batch) { if (b.type === 'draw') consumedDrawIds.add(String(b.id)) }
           // 保护性登记这些已消费 id 为忽略（即使渲染层稍后补发 updated 也不重复进同一回合）
           for (const b of batch) consumedSig.set(String(b.id), sigOf(b))
           if (consumedSig.size > 2000) {
@@ -311,6 +314,7 @@ const server = http.createServer(async (req, res) => {
             capturePending.set(reqId, { resolve, timer })
           })
           let pngPath = ''
+          const imagePaths = []
           let ocrText = ''
           let ocrErr = ''
           let viewportBounds = null
@@ -318,24 +322,36 @@ const server = http.createServer(async (req, res) => {
             await postAppEvents([{ type: 'capture_for_bridge', reqId, shapeIds: batch.map((b) => b.id) }])
             const cap = await capPromise
             if (cap.vp) viewportBounds = cap.vp
-            if (cap.pngBase64) {
-              const buf = Buffer.from(cap.pngBase64, 'base64')
-              pngPath = path.join(os.tmpdir(), `ai-live-turn-${Date.now()}-${Math.floor(Math.random() * 1000)}.png`)
-              fs.writeFileSync(pngPath, buf)
-              writtenPngs.push(pngPath)
-              if (writtenPngs.length > 30) { const old = writtenPngs.shift(); try { fs.unlinkSync(old) } catch {} }
-              const ocr = await runOcr(pngPath)
-              ocrText = String(ocr.text || '')
-              ocrErr = String(ocr.error || '')
+            const tiles = Array.isArray(cap.images) && cap.images.length
+              ? cap.images
+              : (cap.pngBase64 ? [{ pngBase64: cap.pngBase64 }] : [])
+            if (tiles.length) {
+              const cleanOcrOne = (raw) => String(raw || '')
+                .replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, '$1')
+                .replace(/\s+/g, ' ')
+                .trim()
+              const ocrResults = await Promise.all(tiles.map(async (t) => {
+                const buf = Buffer.from(t.pngBase64, 'base64')
+                const pth = path.join(os.tmpdir(), `ai-live-turn-${Date.now()}-${Math.floor(Math.random() * 1e6)}.png`)
+                fs.writeFileSync(pth, buf)
+                writtenPngs.push(pth)
+                const ocr = await runOcr(pth)
+                return { pth, text: cleanOcrOne(ocr.text), err: String(ocr.error || '') }
+              }))
+              while (writtenPngs.length > 40) { const old = writtenPngs.shift(); try { fs.unlinkSync(old) } catch {} }
+              for (const r of ocrResults) {
+                imagePaths.push(r.pth)
+                if (!pngPath) pngPath = r.pth
+                if (r.text) ocrText = (ocrText ? ocrText + ' ' : '') + r.text
+                if (r.err) ocrErr = r.err
+              }
+              // 重新规范化整段中英文间距
+              ocrText = ocrText.replace(/\s*([，。！？、；：])\s*/g, '$1').trim()
             } else ocrErr = cap.error || ''
           } catch (e) {
             ocrErr = String(e?.message || e)
           }
-          // 中文 OCR 常把每个汉字之间插空格：去掉 CJK 之间的空白，保留英文单词空格
-          const cleanOcr = ocrText
-            .replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, '$1')
-            .replace(/\s+/g, ' ')
-            .trim()
+          const cleanOcr = ocrText.trim()
           const typedText = batch.filter((b) => b.text && b.text.trim()).map((b) => b.text.trim()).join(' | ')
           const drawCount = batch.filter((b) => b.type === 'draw').length
           turnSeq++
@@ -354,6 +370,7 @@ const server = http.createServer(async (req, res) => {
             bounds,
             viewportBounds,
             imagePath: pngPath,
+            imagePaths,
             userPointer: lastPointer,
             ocrMsHint: 'zh-Hans-CN',
           })

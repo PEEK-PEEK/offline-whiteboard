@@ -458,7 +458,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
     const color = VALID_COLORS.has(String(ev.color)) ? String(ev.color) : 'blue'
     const zoom = Math.max(0.05, editor.getZoomLevel())
     // 让屏幕上的字号约 22px 左右，缩放视野后依然清晰
-    const fontScale = Math.max(0.4, Math.min(10, 22 / (18 * zoom)))
+    const fontScale = Math.max(0.6, Math.min(2.2, 24 / (20 * zoom)))
     const x = Number.isFinite(Number(ev.x)) ? Number(ev.x) : editor.getViewportPageBounds().center.x
     const y = Number.isFinite(Number(ev.y)) ? Number(ev.y) : editor.getViewportPageBounds().center.y
 
@@ -472,35 +472,37 @@ export function mountAiLivePainter(editor: Editor): () => void {
 
     void postBridge('/telemetry', { kind: 'reply_progress', phase: 'start', reqId, at: Date.now() })
 
-    // 1) 先画附带的手绘线条（如圈选用户的字、画小箭头/简图），或先文字后线条：默认先画 strokes 再打字，便于“先圈重点再讲解”
-    const strokes = Array.isArray(ev.strokes) ? ev.strokes as Array<Record<string, unknown>> : []
-    for (let si = 0; si < strokes.length; si++) {
-      if (gen !== replyGen || disposed) return
-      const st = strokes[si] || {}
-      const rawPts = Array.isArray(st.pts) ? st.pts as unknown[] : (Array.isArray(st.points) ? st.points as unknown[] : [])
-      if (rawPts.length < 2) continue
-      const key = `reply-${reqId}-${si}`
-      beginStrokeInternal(key, rawPts[0], { color: st.color || color, size: st.size || 'm', scale: st.scale ?? Math.max(0.6, fontScale * 0.35) })
-      cursor.exactFollow = true
-      // 按距离均匀步进绘制（每步 1~3 个点，~20ms 一批，流畅且像手在画）
-      const stepDelay = Math.max(10, Math.min(60, Number(st.stepDelay) || 22))
-      for (let i = 1; i < rawPts.length; i += 2) {
-        if (gen !== replyGen || disposed) {
+    const drawStrokesAfter = async () => {
+      const strokes = Array.isArray(ev.strokes) ? ev.strokes as Array<Record<string, unknown>> : []
+        for (let si = 0; si < strokes.length; si++) {
+          if (gen !== replyGen || disposed) return
+          const st = strokes[si] || {}
+          const rawPts = Array.isArray(st.pts) ? st.pts as unknown[] : (Array.isArray(st.points) ? st.points as unknown[] : [])
+          if (rawPts.length < 2) continue
+          const key = `reply-${reqId}-${si}`
+          beginStrokeInternal(key, rawPts[0], { color: st.color || color, size: st.size || 'm', scale: st.scale ?? Math.max(0.6, fontScale * 0.35) })
+          cursor.exactFollow = true
+          // 按距离均匀步进绘制（每步 1~3 个点，~20ms 一批，流畅且像手在画）
+          const stepDelay = Math.max(10, Math.min(60, Number(st.stepDelay) || 22))
+          for (let i = 1; i < rawPts.length; i += 2) {
+            if (gen !== replyGen || disposed) {
+              endStrokeInternal(key)
+              return
+            }
+            const chunk = rawPts.slice(i, i + 2)
+            appendStrokeInternal(key, chunk)
+            const lastP = chunk[chunk.length - 1]
+            if (Array.isArray(lastP)) {
+              cursor.tx = Number(lastP[0]); cursor.ty = Number(lastP[1])
+              cursor.x += (cursor.tx - cursor.x) * 0.65
+              cursor.y += (cursor.ty - cursor.y) * 0.65
+            }
+            await sleep(stepDelay)
+          }
           endStrokeInternal(key)
-          return
         }
-        const chunk = rawPts.slice(i, i + 2)
-        appendStrokeInternal(key, chunk)
-        const lastP = chunk[chunk.length - 1]
-        if (Array.isArray(lastP)) {
-          cursor.tx = Number(lastP[0]); cursor.ty = Number(lastP[1])
-          cursor.x += (cursor.tx - cursor.x) * 0.65
-          cursor.y += (cursor.ty - cursor.y) * 0.65
-        }
-        await sleep(stepDelay)
-      }
-      endStrokeInternal(key)
     }
+
 
     // 2) 逐字打出文本回答
     if (fullText.trim()) {
@@ -517,7 +519,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
             richText: makeRich(''),
             color,
             size: 'm',
-            w: 8,
+            w: 400,
             font: 'sans',
             textAlign: 'start',
             autoSize: true,
@@ -528,7 +530,7 @@ export function mountAiLivePainter(editor: Editor): () => void {
       })
       const totalLen = fullText.length
       // 自适应速度：短句约 0.6~1.4s 打完，长句最多约 3s
-      const totalDuration = Math.max(450, Math.min(3000, totalLen * 48))
+      const totalDuration = Math.max(900, Math.min(2000, totalLen * 42))
       const steps = Math.max(1, Math.ceil(totalLen / 2)) // 每次出 1~2 个字（按字数取 chunk）
       const stepMs = Math.max(22, Math.min(120, totalDuration / steps))
       const charsPerStep = Math.max(1, Math.ceil(totalLen / Math.ceil(totalDuration / stepMs)))
@@ -571,6 +573,8 @@ export function mountAiLivePainter(editor: Editor): () => void {
     }
 
     if (gen !== replyGen || disposed) return
+    await drawStrokesAfter()
+    if (gen !== replyGen || disposed) return
     replyPlaying = false
     cursor.exactFollow = false
     cursor.mode = 'idle'
@@ -582,26 +586,74 @@ export function mountAiLivePainter(editor: Editor): () => void {
   const handleCapture = async (ev: Record<string, unknown>) => {
     const reqId = cleanToken(ev.reqId, '')
     const ids = Array.isArray(ev.shapeIds) ? ev.shapeIds.map(String) : []
+    const images: Array<{ pngBase64: string; bounds: Box }> = []
     let pngBase64 = ''
     let error = ''
     try {
-      const shapes = ids.map((id) => editor.getShape(id as TLShapeId)).filter((s): s is TLShape => !!s)
-      if (shapes.length) {
-        // 统一白底、放大 2 倍、不加网格/背景色，让本地 OCR 与视觉模型都看得最清楚
-        const img = await editor.toImage(shapes, { format: 'png', background: true, padding: 20, scale: 2, pixelRatio: 1 })
+      const items: Array<{ shape: TLShape; box: Box }> = []
+      for (const id of ids) {
+        const sh = editor.getShape(id as TLShapeId)
+        if (!sh) continue
+        const b = editor.getShapePageBounds(sh.id)
+        if (!b) continue
+        items.push({ shape: sh, box: { minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY } })
+      }
+      // 按行（纵向重叠）聚类，再按每段最大宽度 1400 页面单位横向切分，保证每张图 <=2200px 原生清晰分辨率（不超 OCR 上限）
+      items.sort((a, b) => a.box.minY - b.box.minY || a.box.minX - b.box.minX)
+      const lines: Array<{ items: typeof items; minY: number; maxY: number }> = []
+      for (const it of items) {
+        const h = Math.max(1, it.box.maxY - it.box.minY)
+        let placed: { items: typeof items; minY: number; maxY: number } | null = null
+        for (const ln of lines) {
+          const ov = Math.min(ln.maxY, it.box.maxY) - Math.max(ln.minY, it.box.minY)
+          const lh = Math.max(1, ln.maxY - ln.minY)
+          if (ov > Math.min(h, lh) * 0.35) {
+            placed = ln
+            break
+          }
+        }
+        if (placed) {
+          placed.items.push(it)
+          placed.minY = Math.min(placed.minY, it.box.minY)
+          placed.maxY = Math.max(placed.maxY, it.box.maxY)
+        } else {
+          lines.push({ items: [it], minY: it.box.minY, maxY: it.box.maxY })
+        }
+      }
+      lines.sort((a, b) => a.minY - b.minY)
+      const chunks: Array<{ shapes: TLShape[]; bounds: Box }> = []
+      for (const ln of lines) {
+        ln.items.sort((a, b) => a.box.minX - b.box.minX)
+        let curShapes: TLShape[] = []
+        let cMinX = 0, cMinY = 1e9, cMaxX = -1e9, cMaxY = -1e9
+        for (const it of ln.items) {
+          if (curShapes.length && it.box.maxX - cMinX > 1400) {
+            chunks.push({ shapes: curShapes, bounds: { minX: cMinX, minY: cMinY, maxX: cMaxX, maxY: cMaxY } })
+            curShapes = []
+          }
+          if (!curShapes.length) { cMinX = it.box.minX; cMinY = it.box.minY; cMaxX = it.box.maxX; cMaxY = it.box.maxY }
+          curShapes.push(it.shape)
+          cMinX = Math.min(cMinX, it.box.minX); cMinY = Math.min(cMinY, it.box.minY)
+          cMaxX = Math.max(cMaxX, it.box.maxX); cMaxY = Math.max(cMaxY, it.box.maxY)
+        }
+        if (curShapes.length) chunks.push({ shapes: curShapes, bounds: { minX: cMinX, minY: cMinY, maxX: cMaxX, maxY: cMaxY } })
+      }
+      for (const c of chunks) {
+        const img = await editor.toImage(c.shapes, { format: 'png', background: true, padding: 24, scale: 1.5, pixelRatio: 1 })
         const buf = new Uint8Array(await img.blob.arrayBuffer())
         let bin = ''
         for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000))
-        pngBase64 = btoa(bin)
-      } else {
-        error = 'no-shapes'
+        images.push({ pngBase64: btoa(bin), bounds: c.bounds })
       }
+      if (images.length) pngBase64 = images[0].pngBase64
+      else error = 'no-shapes'
     } catch (e) {
       error = String(e instanceof Error ? e.message : e)
     }
     const vp = editor.getViewportPageBounds()
-    await postBridge('/capture', { reqId, pngBase64, error, vp: { minX: vp.minX, minY: vp.minY, maxX: vp.maxX, maxY: vp.maxY }, at: Date.now() })
+    await postBridge('/capture', { reqId, pngBase64, images, error, vp: { minX: vp.minX, minY: vp.minY, maxX: vp.maxX, maxY: vp.maxY }, at: Date.now() })
   }
+
 
   /* ================= 事件总入口 ================= */
   const unsub = bridge.onAiLiveEvents((events) => {

@@ -185,7 +185,7 @@ try {
     const seenLens = []
     const seenTransforms = new Set()
     for (let k = 0; k < 45; k++) {
-      await sleep(120)
+      await sleep(60)
       const st = JSON.parse(await ev(`(()=>{const e=window.__editor;const ts=e.getCurrentPageShapes().filter(s=>s.type==='text'&&s.meta?.dshAgent?.kind==='reply-text');const el=document.querySelector('[data-testid="dsh-ai-peer-cursor"]');return JSON.stringify({ texts: ts.map(t=>t.props.richText?.content?.map(p=>p.content?.map(c=>c.text||'').join('')||'').join('\\n')||''), tr: el?.style.transform || '' })})()`))
       for (const t of st.texts) seenLens.push(t.length)
       seenTransforms.add(st.tr)
