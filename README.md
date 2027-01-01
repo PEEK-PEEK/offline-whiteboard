@@ -2,13 +2,18 @@
 
 > **一块离线优先、双击即用的「即兴运思草稿纸」**：为数位笔手写与局部擦除打磨，不登录、不上传。Windows 桌面绿色版 + 浏览器单文件版。
 
-**v1.4.1** · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw/tldraw) 3.15.6（保留 “Made with tldraw” 水印）
+**v1.4.2** · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw/tldraw) 3.15.6（保留 “Made with tldraw” 水印）
 
 ![界面截图（早期版本，仅示意）](docs/screenshot.png)
 
 *上图为早期版本截图（仅作示意）。当前界面：左上角 tldraw 原生三横杠菜单 + 背景 / 专注 / FPS 三个小按钮；三横杠菜单内含白板与备份…、插件管理…、命令面板…（Ctrl+K）、专注模式、切换背景、墨迹引擎切换、多人协同…、帮助…；选中橡皮后右上角出现纯图标橡皮面板。*
 
 📖 **完整使用说明书：[docs/使用说明书.md](docs/使用说明书.md)**（启动方式、界面与操作、橡皮、数位笔手势、插件与命令面板、专注模式、多白板、备份恢复、P2P 协同、AI/DSH 集成、排错、构建与已知边界）
+
+## v1.4.2 热修复（2027-01-02）
+
+- **修复 v1.4.1 缩放回归**：把墨迹渲染引擎 `src/inkCanvas.ts` 恢复为发布前检验之前、你已验收的 `0391054` 版本；修复缩放时整幅内容像被复制/闪动、随光标偏移、清晰化变慢/朦胧感、变清晰瞬间闪频、未渲染区域延迟补出，以及空白区域框选仍能选中的问题。其余 v1.4.1 功能与修复全部保留。
+- **说明**：为恢复已验收的渲染表现，本版撤回了发布前检验对 `inkCanvas.ts` 的部分加固（空白便签/矩形上未完成笔迹的临时层级、非墨迹改尺寸时的 boundsCache 清理、旧擦痕纯 `dshSeq` meta 更新的快速忽略等）；这些不在此热修复范围，后续会逐项在真实大白板上验证后再考虑恢复。
 
 ## v1.4.1 更新要点
 
@@ -32,10 +37,10 @@
 
 ## 下载与快速开始
 
-从 [GitHub Releases](https://github.com/PEEK-PEEK/offline-whiteboard/releases) 下载 v1.4.1：
+从 [GitHub Releases](https://github.com/PEEK-PEEK/offline-whiteboard/releases) 下载 v1.4.2：
 
 ### Windows 绿色版（推荐）
-1. 解压 `offline-whiteboard-v1.4.1-win-x64.zip`（约 111 MB，解压后约 272 MB）。
+1. 解压 `offline-whiteboard-v1.4.2-win-x64.zip`（约 111 MB，解压后约 272 MB）。
 2. 双击 `离线白板\离线白板.exe`，无需安装。
 3. 数据默认保存在 `离线白板\data\`：白板数据库（IndexedDB）、自动备份 `data\backups\`、插件 `data\plugins\`、Agent 导出 `data\agent\`。可在「白板与备份… → 数据存放位置」更改。
 4. 首次启动新版时，如果旧版数据在 `%APPDATA%\离线白板\`，软件会**自动非破坏性复制**到 `data\`，旧文件保留不删。
@@ -43,13 +48,13 @@
 > 若从 Electron 父进程的终端环境启动，请先清除 `ELECTRON_RUN_AS_NODE` 与 `CHROME_CRASHPAD_PIPE_NAME` 两个环境变量；双击启动不受影响。
 
 ### 浏览器单文件版
-双击 `offline-whiteboard-v1.4.1-browser.html`（约 4.1MB，Chrome / Edge），全部资源内联、离线可用。数据保存在浏览器 IndexedDB，与桌面版互不影响；浏览器版保留多标签同步，不含自动磁盘备份与 AI 协作导出。
+双击 `offline-whiteboard-v1.4.2-browser.html`（约 4.1MB，Chrome / Edge），全部资源内联、离线可用。数据保存在浏览器 IndexedDB，与桌面版互不影响；浏览器版保留多标签同步，不含自动磁盘备份与 AI 协作导出。
 
 ### 发布包内容
 | 文件 | 用途 |
 |---|---|
-| `offline-whiteboard-v1.4.1-win-x64.zip` | Windows 绿色版；内含 `离线白板.exe`、`LICENSE`、`LICENSE-离线白板.txt`、`LICENSES.chromium.html`、`NOTICE.md`、`使用说明书.md` 与 `resources/app/` |
-| `offline-whiteboard-v1.4.1-browser.html` | 浏览器单文件版 |
+| `offline-whiteboard-v1.4.2-win-x64.zip` | Windows 绿色版；内含 `离线白板.exe`、`LICENSE`、`LICENSE-离线白板.txt`、`LICENSES.chromium.html`、`NOTICE.md`、`使用说明书.md` 与 `resources/app/` |
+| `offline-whiteboard-v1.4.2-browser.html` | 浏览器单文件版 |
 | `NOTICE.md` / `RELEASE_NOTES.md` / `SHA256SUMS.txt` | 第三方许可与合规说明、版本说明、校验和 |
 
 ## 从源码构建与测试
@@ -61,7 +66,7 @@ pnpm build
 
 `pnpm build` 依次执行 `scripts/patch-tldraw.mjs`（对本地 tldraw 3.15.6 打构建期补丁并做生效断言）→ `tsc --noEmit` → `vite build`（产出单文件 `dist/index.html`）→ `scripts/sync-software.mjs`（同步到 `software/离线白板/resources/app`，并同步说明书、NOTICE、LICENSE）。`tldraw` 精确锁定 `3.15.6`。
 
-回归测试：`node tests/run-all.mjs`（默认调试端口 9223，可用 `WB_DEBUG_PORT` 覆盖；**必须使用隔离实例** `--user-data-dir=<临时目录> --remote-debugging-port=9223` 启动，注意 Windows 保留端口段勿用；测试只在临时新建白板上操作并在结束后恢复白板列表/删除临时板）。当前 **18 套 354 项断言**，覆盖双模式像素级擦除、z 序、长笔防闪、小地图/数位笔、插件/UI、备份安全、P2P 协同、AI 实时共画/手写对话、数据导入/浏览器迁移、中键平移惯性、缩放闪回、背景叠层、整板快速拖动等。`tests/legacy-quarantine/` 为旧危险脚本归档，不运行。
+回归测试：`node tests/run-all.mjs`（默认调试端口 9223，可用 `WB_DEBUG_PORT` 覆盖；**必须使用隔离实例** `--user-data-dir=<临时目录> --remote-debugging-port=9223` 启动，注意 Windows 保留端口段勿用；测试只在临时新建白板上操作并在结束后恢复白板列表/删除临时板）。当前 **18 套 350 项断言**，覆盖双模式像素级擦除、z 序、长笔防闪、小地图/数位笔、插件/UI、备份安全、P2P 协同、AI 实时共画/手写对话、数据导入/浏览器迁移、中键平移惯性、缩放闪回、背景叠层、整板快速拖动等。`tests/legacy-quarantine/` 为旧危险脚本归档，不运行。
 
 ## 许可证与合规
 

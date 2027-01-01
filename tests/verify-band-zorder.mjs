@@ -81,32 +81,6 @@ try {
     await sleep(500)
     const p4d = await pixelAt(410, 280)
     expect('缩小到广角后墨迹仍准确渲染（黑色）', p4d.dark, true)
-
-    // 5) 在空白矩形上落笔：正在书写的未完成笔迹（isComplete:false）也必须临时参与 band 重叠判定，
-    //    否则新笔迹 z 低于较晚创建的矩形，整段书写期间会被矩形遮住，直到抬笔才出现。
-    await reset(`ed.run(() => {
-      ed.createShapes([{ id: 'shape:bz-r5', type: 'geo', x: 300, y: 220, props: { geo: 'rectangle', w: 220, h: 140, color: 'red', fill: 'solid', dash: 'solid', size: 'm' } }]);
-      ed.createShapes([{ id: 'shape:bz-d5', type: 'draw', x: 320, y: 280, props: { color: 'black', size: 'xl', dash: 'solid', fill: 'none', scale: 1, isPen: false, isComplete: false, isClosed: false, segments: [{ type: 'free', points: [{ x: 0, y: 0 }, { x: 80, y: 0 }, { x: 160, y: 0 }] }] } }]);
-    }, { history: 'ignore' })`)
-    await sleep(500)
-    const p5a = await pixelAt(400, 280)
-    expect('空白矩形上手写中（未完成笔迹）：墨迹即显示在矩形之上（不被遮住）', { dark: p5a.dark, red: p5a.red }, { dark: true, red: false })
-    await ev(`(() => { const ed = window.__editor; ed.run(() => ed.updateShapes([{ id: 'shape:bz-d5', type: 'draw', x: 320, y: 280, props: { color: 'black', size: 'xl', dash: 'solid', fill: 'none', scale: 1, isPen: false, isComplete: true, isClosed: false, segments: [{ type: 'free', points: [{ x: 0, y: 0 }, { x: 80, y: 0 }, { x: 160, y: 0 }] }] } }]), { history: 'ignore' }); return 1 })()`)
-    await sleep(500)
-    const p5b = await pixelAt(400, 280)
-    expect('未完成笔迹抬笔完成后：墨迹仍正确显示在矩形之上', { dark: p5b.dark, red: p5b.red }, { dark: true, red: false })
-
-    // 6) 非墨迹形状只改尺寸（x/y 不变）：bounding box 缓存必须失效，否则 band 仍按旧包围盒判定不重叠，层级错误。
-    await reset(`ed.run(() => {
-      ed.createShapes([{ id: 'shape:bz-d6', type: 'draw', x: 300, y: 250, props: { color: 'black', size: 'xl', dash: 'solid', fill: 'none', scale: 1, isPen: false, isComplete: true, isClosed: false, segments: [{ type: 'free', points: [{ x: 0, y: 30 }, { x: 160, y: 30 }] }] } }]);
-      ed.createShapes([{ id: 'shape:bz-r6', type: 'geo', x: 360, y: 100, props: { geo: 'rectangle', w: 120, h: 20, color: 'red', fill: 'solid', dash: 'solid', size: 'm' } }]);
-    }, { history: 'ignore' })`)
-    const p6a = await pixelAt(410, 280)
-    expect('矩形尚未盖住墨迹：墨迹显示为黑色', p6a.dark, true)
-    await ev(`(() => { const ed = window.__editor; ed.run(() => ed.updateShapes([{ id: 'shape:bz-r6', type: 'geo', x: 360, y: 100, props: { geo: 'rectangle', w: 120, h: 260, color: 'red', fill: 'solid', dash: 'solid', size: 'm' } }]), { history: 'ignore' }); return 1 })()`)
-    await sleep(600)
-    const p6b = await pixelAt(410, 280)
-    expect('矩形仅改高度（x/y 不变）盖住墨迹后：立即显示矩形红色在上', { red: p6b.red, dark: p6b.dark }, { red: true, dark: false })
   })
 } catch (err) {
   fail++

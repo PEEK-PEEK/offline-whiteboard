@@ -329,10 +329,9 @@ class InkEngine {
   private bandInfoSource: TLShape[] | null = null
   private bandInfoRefs: TLShape[] = []
   private bandNonInkInfo = new Map<TLShape, { bounds: Bounds | null; overlap: boolean }>()
+  private lastBandsSource: TLShape[] | null = null
   private lastBandsVp: Bounds | null = null
   private lastBandsResult: BandGroup[] = []
-  private bandInfoVersion = 0
-  private lastBandsInfoVersion = -1
   private zCache = new Map<string, number>()
   private zDirty = true
 
@@ -417,7 +416,6 @@ class InkEngine {
    */
   private rebuildBandBoundaryInfo(all: TLShape[]) {
     this.bandInfoSource = all
-    this.bandInfoVersion++
     this.bandNonInkInfo.clear()
     this.bandInfoRefs = []
     const cells = new Map<string, Bounds[]>()
@@ -530,25 +528,11 @@ class InkEngine {
       if (!this.bandInfoRefsMatch(all)) this.rebuildBandBoundaryInfo(all)
       else this.bandInfoSource = all
     }
-    // 正在书写的未完成笔迹不进入边界信息签名（props 每帧都变），但它的实时包围盒必须参与
-    // 非墨迹重叠判断：否则在空白便签/图形上落笔期间 band 不会围绕该形状切分，笔迹 z 低于 DOM 形状，
-    // 整段书写过程都会被便签/矩形遮住，直到抬笔才突然出现。
-    let dynInk: Bounds[] | null = null
-    for (let i = 0; i < all.length; i++) {
-      const s = all[i]
-      if (!isCanvasInkSupported(s)) continue
-      if ((s.props as { isComplete?: boolean } | undefined)?.isComplete !== false) continue
-      const bd = this.getBounds(s.id)
-      if (!bd) continue
-      if (!dynInk) dynInk = []
-      dynInk.push({ minX: bd.minX - 8, minY: bd.minY - 8, maxX: bd.maxX + 8, maxY: bd.maxY + 8 })
-    }
     const lv = this.lastBandsVp
-    if (!dynInk && this.lastBandsInfoVersion === this.bandInfoVersion && lv &&
+    if (all === this.lastBandsSource && lv &&
       lv.minX === vpB.minX && lv.minY === vpB.minY && lv.maxX === vpB.maxX && lv.maxY === vpB.maxY) {
       return this.lastBandsResult
     }
-    const hitDyn = (a: Bounds, b: Bounds) => !(a.maxX < b.minX || a.minX > b.maxX || a.maxY < b.minY || a.minY > b.maxY)
     const MARGIN = 64
     const vx0 = vpB.minX - MARGIN, vy0 = vpB.minY - MARGIN, vx1 = vpB.maxX + MARGIN, vy1 = vpB.maxY + MARGIN
     const bands: BandGroup[] = []
@@ -562,8 +546,7 @@ class InkEngine {
       const bd = info ? info.bounds : undefined
       const overlap = info ? info.overlap : true // 兜底：信息缺失时保守当作边界
       const visibleNear = bd ? !(bd.maxX < vx0 || bd.minX > vx1 || bd.maxY < vy0 || bd.minY > vy1) : true
-      const dynOverlap = !!dynInk && !!bd && !overlap && dynInk.some((ib) => hitDyn(ib, bd))
-      const keep = (overlap || dynOverlap) && visibleNear
+      const keep = overlap && visibleNear
       if (keep) {
         if (cur.length) {
           const key = (prevKept || 'start') + '>' + s.id
@@ -574,9 +557,9 @@ class InkEngine {
       }
     }
     if (cur.length) bands.push({ key: (prevKept || 'start') + '>end', shapes: cur, afterId: prevKept, beforeId: null })
+    this.lastBandsSource = all
     this.lastBandsVp = { minX: vpB.minX, minY: vpB.minY, maxX: vpB.maxX, maxY: vpB.maxY }
     this.lastBandsResult = bands
-    this.lastBandsInfoVersion = this.bandInfoVersion
     return bands
   }
 
@@ -920,20 +903,6 @@ class InkEngine {
       if (!to || to.typeName !== 'shape') return
       if (from && from.index !== to.index) this.zDirty = true
       if (isEraseShape(to)) {
-        // 纯 meta 补写（典型：ensureBoardSeq 分块给旧形状补 dshSeq）不改变像素/目标/变换，直接忽略，
-        // 避免几百条补写被当作批量更新整库清瓦片（加载/首次擦除期间的无谓尖峰）。
-        if (from) {
-          const fm = (from.meta || {}) as Record<string, unknown>
-          const tm = (to.meta || {}) as Record<string, unknown>
-          let metaOnlySeq = from.props === to.props && from.x === to.x && from.y === to.y &&
-            from.rotation === to.rotation && from.parentId === to.parentId && from.index === to.index &&
-            from.opacity === to.opacity
-          if (metaOnlySeq) {
-            for (const k of Object.keys(fm)) if (k !== 'dshSeq' && !Object.is(fm[k], tm[k])) { metaOnlySeq = false; break }
-            if (metaOnlySeq) for (const k of Object.keys(tm)) if (k !== 'dshSeq' && !Object.is(fm[k], tm[k])) { metaOnlySeq = false; break }
-          }
-          if (metaOnlySeq) return
-        }
         if (!massUpdate) this.invalidateEraseBounds(to)
         else massDirty = true
         return
@@ -978,29 +947,18 @@ class InkEngine {
 
       // 非 draw 非擦痕形状更新：拖动便签/打字绝不全清瓦片
       if (!wasSupported) {
-        const geomChanged = from.props !== to.props || from.x !== to.x || from.y !== to.y || from.rotation !== to.rotation
-        if (geomChanged) {
-          // 非墨迹形状改尺寸/改字体/改样式时 x、y 可能不变：必须让 boundsCache 失效，
-          // 否则 band 重叠判定继续使用旧包围盒（例如拖矩形右下角盖住墨迹时层级错误）。
-          const oldB = this.boundsCache.get(to.id)
-          this.boundsCache.delete(to.id)
+        if (from.x !== to.x || from.y !== to.y || from.rotation !== to.rotation) {
+          // 若移动的是容器（Frame/Group 含子笔迹），只失效其移动前后覆盖范围；普通便签/文字无瓦片像素依赖
           const hasDrawChildren = this.hasInkDescendant(to.id)
+          this.boundsCache.clear()
           if (hasDrawChildren) {
-            this.boundsCache.clear()
             if (!massUpdate) {
               const nb = this.editor.getShapePageBounds(to.id)
               if (nb) {
-                if (from.props !== to.props || from.rotation !== to.rotation) {
-                  // 容器改尺寸/旋转会改变后代笔迹的页面变换：保守整批清瓦片
-                  invalidateBounds.push(null)
-                } else {
-                  const dx = (from.x as number) - (to.x as number)
-                  const dy = (from.y as number) - (to.y as number)
-                  const ob = { minX: nb.minX + dx, minY: nb.minY + dy, maxX: nb.maxX + dx, maxY: nb.maxY + dy }
-                  invalidateBounds.push(unionBounds(ob, { minX: nb.minX, minY: nb.minY, maxX: nb.maxX, maxY: nb.maxY }))
-                }
-              } else if (oldB && oldB !== undefined) {
-                invalidateBounds.push(oldB)
+                const dx = (from.x as number) - (to.x as number)
+                const dy = (from.y as number) - (to.y as number)
+                const ob = { minX: nb.minX + dx, minY: nb.minY + dy, maxX: nb.maxX + dx, maxY: nb.maxY + dy }
+                invalidateBounds.push(unionBounds(ob, { minX: nb.minX, minY: nb.minY, maxX: nb.maxX, maxY: nb.maxY }))
               }
             } else {
               massDirty = true
@@ -1346,17 +1304,7 @@ class InkEngine {
       const ratio = wantBucket / this.bucket
       // 跨档即尽快换档（约 1.45× 阈值 / 停稳 70ms），缩短旧档栅格被拉伸的模糊时间；重建本身仍在后台分帧完成，不阻塞缩放动画
       const extreme = ratio >= 1.45 || ratio <= 0.689
-      if (this.rebuildPending && wantBucket === this.retiredBucket) {
-        // 换档重建尚未完成就缩回原档：取消重建并直接复用旧档瓦片（不能把旧档瓦片删空后再同步全量重建）
-        for (const [k, t] of this.tiles) {
-          if (t.bucket !== this.retiredBucket) { this.tileBytes -= t.bytes; this.tiles.delete(k) }
-        }
-        this.retiredBucket = 0
-        this.rebuildPending = false
-        this.bucket = wantBucket
-        this.tilePage = TILE_PX / wantBucket
-        this.bandDrawn.clear()
-      } else if (this.rebuildPending) {
+      if (this.rebuildPending) {
         // 重建进行中目标档位又变化：更新目标，保留旧档显示瓦片与目标档已建瓦片，其余丢弃
         for (const [k, t] of this.tiles) {
           if (t.bucket !== this.retiredBucket && t.bucket !== wantBucket) { this.tileBytes -= t.bytes; this.tiles.delete(k) }
@@ -1394,7 +1342,7 @@ class InkEngine {
     const bucket = this.bucket
     const zoomingRecently = nowMs - this.lastZoomChangeAt < 350
     // 仅缩放/换档相关帧需要判断哪些笔迹带擦除遮罩；普通绘制帧不扫描全页
-    this.currentMaskedIds = (this.rebuildPending || zoomingRecently || this.pendingBuildActive) ? this.collectMaskedIds() : null
+    this.currentMaskedIds = (this.rebuildPending || zoomingRecently) ? this.collectMaskedIds() : null
     // 空间网格由 ensureBandGrid 每帧按记录引用序列同步校验，不依赖 handleDiff 的异步时序
     if (this.zDirty) { this.zCache.clear(); this.zDirty = false }
     // 每次真正绘制帧同步读取 store 计算当前 bands（与 drawFrame 处于同一 store 时刻，增删笔迹/重排绝不落后一帧）
@@ -1529,9 +1477,6 @@ class InkEngine {
           const tile = this.buildTile(bg, grid, tx, ty, bucket, tilePage, zoom, dark, vectorOnly, buildBudget, !cellInView)
           if (!tile && buildBudget && buildBudget.deferred) {
             bandPending = true
-            // 只有视口内的待建瓦片才需要矢量兜底；视口外 pad 瓦片的笔迹不记入，
-            // 否则完全在视口内、但紧贴瓦片分界的带遮罩笔迹会因相邻 pad 瓦片待建而被无遮罩兜底重绘（擦除部分闪回）。
-            if (!cellInView) continue
             // 记录这张待建瓦片覆盖的完整笔迹（本帧用矢量兜底补画，绝不整 band 矢量重绘）
             const cx0 = tx * tilePage, cy0 = ty * tilePage, cx1 = cx0 + tilePage, cy1 = cy0 + tilePage
             const cand = this.queryBandGrid(grid, cx0, cy0, cx1, cy1)
@@ -1545,7 +1490,7 @@ class InkEngine {
           tiles.push(tile)
         }
       }
-      const skippable = !bandPending && vectorOnly.size === 0 && erasing.size === 0 && !this.liveActive
+      const skippable = !bandPending && vectorOnly.size === 0 && erasing.size === 0 && !this.liveActive && this.hotSet.size === 0
       // 纯平移/缩放且瓦片与 band 布局（位置/尺寸/z 序/桶/深浅色/画布序号）全部未变时，画布像素与上一帧完全一致，
       // 直接跳过清屏 + 全幅 drawImage（原先每帧重贴数十 MB 位图），把引擎每帧开销从 ~1.3ms 降到接近 0。
       const sig = bi + '|' + bg.key + '|' + bucket + '|' + (dark ? 1 : 0) + '|' + bx0 + ',' + by0 + ',' + bTxCount + ',' + bTyCount + '|' + zIndex
@@ -1594,23 +1539,6 @@ class InkEngine {
           if (!bandPending || !pendingShapeIds.has(s.id)) continue
           // 视口外（仅位于 pad 预取带内）的待建瓦片无需矢量兜底：不可见，逐帧画它只会浪费主线程
           if (bd && (bd.maxX < vpB.minX || bd.minX > vpB.maxX || bd.maxY < vpB.minY || bd.minY > vpB.maxY)) continue
-          // 双保险：带擦除遮罩的笔迹绝不走无遮罩矢量兜底
-          const maskedIds = this.currentMaskedIds
-          if (maskedIds ? maskedIds.has(String(s.id)) : this.tileHasMaskedShape([s])) continue
-          // 半透明笔迹若已有同形状的瓦片被画出，整笔再兜底叠一次会明显变深；仅当所有相交瓦片都待建时才兜底
-          const shapeOpacity = (s as unknown as { opacity?: number }).opacity
-          if (bd && typeof shapeOpacity === 'number' && shapeOpacity < 1) {
-            let hasBuiltCover = false
-            for (let fy = 0; fy < bTyCount && !hasBuiltCover; fy++) {
-              for (let fx = 0; fx < bTxCount; fx++) {
-                const ft = tiles[fy * bTxCount + fx]
-                if (!ft) continue
-                const tx0 = (bx0 + fx) * tilePage, ty0 = (by0 + fy) * tilePage
-                if (tx0 < bd.maxX + TILE_PAD && tx0 + tilePage > bd.minX - TILE_PAD && ty0 < bd.maxY + TILE_PAD && ty0 + tilePage > bd.minY - TILE_PAD) { hasBuiltCover = true; break }
-              }
-            }
-            if (hasBuiltCover) continue
-          }
         }
         this.drawShapeVectorOnBand(ctx, s, zoom, dark, erasing.has(s.id))
       }
