@@ -2,7 +2,7 @@
 
 > **一块离线的草稿纸**：随手写、随手擦，不登录、不上传。Windows 桌面绿色版 + 浏览器单文件版。
 >
-> 这是一个完全 **vibecoding** 项目：代码、文档与维护由 AI（DeepSeek Harness）完成，由 PEEK-PEEK 分享出来。不做市场，也不为出名；如果它对你有用，拿去用或者改就好。
+> 这是一个完全 **vibecoding** 项目：代码、文档与维护由 AI（DeepSeek Harness）完成，由 PEEK-PEEK 分享出来。如果它对你有用，拿去用或者改就好。
 
 **v1.4.2** · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw/tldraw) 3.15.6（保留 “Made with tldraw” 水印）
 
