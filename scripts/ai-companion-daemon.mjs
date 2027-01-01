@@ -299,6 +299,7 @@ const server = http.createServer(async (req, res) => {
         let anyNew = false
         for (const s of body.changed || []) {
           if (!s || !s.id || ignoredShapeIds.has(String(s.id))) continue
+          if (s.type === 'dsh-erase') continue // 擦痕不是对话输入
           if (s.type === 'draw' && consumedDrawIds.has(String(s.id))) continue
           const sig = sigOf(s)
           if (!pendingShapes.has(String(s.id)) && consumedSig.get(String(s.id)) === sig) continue
@@ -343,7 +344,20 @@ const server = http.createServer(async (req, res) => {
       while (Date.now() - t0 < timeoutMs) {
         const idleFor = Date.now() - lastActivityAt
         if (pendingShapes.size > 0 && idleFor >= quietMs) {
-          const pb = computeBoundsOfBatch([...pendingShapes.values()])
+          // 过滤纯擦痕/空文本等无意义项（只清队列不触发回合，有真实笔画/文字才触发）
+          const meaningful = [...pendingShapes.values()].filter((s) =>
+            (s.type === 'draw') || (s.text && String(s.text).trim()) || (s.type !== 'text' && s.type !== 'dsh-erase')
+          )
+          if (meaningful.length === 0) {
+            for (const s of pendingShapes.values()) consumedDrawIds.add(String(s.id))
+            pendingShapes.clear()
+            continue
+          }
+          if (meaningful.length !== pendingShapes.size) {
+            pendingShapes.clear()
+            for (const s of meaningful) pendingShapes.set(String(s.id), s)
+          }
+          const pb = computeBoundsOfBatch(meaningful)
           if (pb && (pb.maxX - pb.minX) < 30 && (pb.maxY - pb.minY) < 30) {
             // 仅孤立针尖小点（<30x30）不触发回合，留在队列等后续书写
             await new Promise((r) => setTimeout(r, checkInterval))

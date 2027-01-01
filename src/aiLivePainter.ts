@@ -410,7 +410,9 @@ export function mountAiLivePainter(editor: Editor): () => void {
       const addedMap = ch.added || {}
       for (const id in addedMap) {
         const s = addedMap[id]
-        if (!s || (s.meta as { dshAgent?: unknown } | undefined)?.dshAgent) continue
+        if (!s || s.type === 'dsh-erase' || (s.meta as { dshAgent?: unknown } | undefined)?.dshAgent) continue
+        if (s.type !== 'draw' && s.type !== 'note' && s.type !== 'text') { lastKnownShapes.set(id, s); continue }
+        if (s.type !== 'draw' && !plainTextOfShape(s).trim()) { lastKnownShapes.set(id, s); continue }
         lastKnownShapes.set(id, s)
         pendingTelShapes.set(id, s)
         noteUserShapeBounds(s)
@@ -421,8 +423,12 @@ export function mountAiLivePainter(editor: Editor): () => void {
         const pair = updMap[id]
         if (!Array.isArray(pair)) continue
         const to = pair[1]
-        if (!to || (to.meta as { dshAgent?: unknown } | undefined)?.dshAgent) continue
+        if (!to || to.type === 'dsh-erase' || (to.meta as { dshAgent?: unknown } | undefined)?.dshAgent) continue
         lastKnownShapes.set(id, to)
+        // 只有本回合已经登记的新笔画在继续生长，或用户正在编辑该对象时才上报；
+        // 避免橡皮擦局部擦除修改老笔迹属性 / 后台自动维护属性更新被误判为用户新写了一句
+        if (!pendingTelShapes.has(id) && editor.getEditingShapeId() !== id) continue
+        if (to.type !== 'draw' && !plainTextOfShape(to).trim()) continue
         pendingTelShapes.set(id, to)
         noteUserShapeBounds(to)
         dirtyTel = true
