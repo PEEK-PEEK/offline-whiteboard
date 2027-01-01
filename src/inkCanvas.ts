@@ -30,7 +30,8 @@ const MASK_KEY = 'dshMasks'
 const RENDER_MODE_KEY = 'dsh-render-mode-v1'
 export type RenderMode = 'canvas' | 'svg'
 export function getRenderMode(): RenderMode {
-  try { return localStorage.getItem(RENDER_MODE_KEY) === 'svg' ? 'svg' : 'canvas' } catch { return 'canvas' }
+  // 默认 SVG 矢量：纯矢量 DOM 渲染，无瓦片位图重采样导致的松笔跳变、缩放抖动与网格白缝。
+  try { return localStorage.getItem(RENDER_MODE_KEY) === 'canvas' ? 'canvas' : 'svg' } catch { return 'svg' }
 }
 export function isInkCanvasEnabled(): boolean { return getRenderMode() === 'canvas' }
 export function setRenderMode(mode: RenderMode): void {
@@ -908,8 +909,13 @@ class InkEngine {
           const key = this.tileKey(bi, tx, ty, bucket)
           this.visibleKeys.add(key)
           const tile = this.buildTile(bi, tx, ty, bucket, tilePage, zoom, dark)
-          ctx.setTransform(geom.scaleX, 0, 0, geom.scaleY, -geom.x * geom.scaleX, -geom.y * geom.scaleY)
-          ctx.drawImage(tile.canvas, tx * tilePage, ty * tilePage, tilePage, tilePage)
+          // 相邻瓦片共享完全相同的整数目标像素边界，消除双线性采样在分数边界产生的网格状细白线
+          ctx.setTransform(1, 0, 0, 1, 0, 0)
+          const dx0 = Math.round((tx * tilePage - geom.x) * geom.scaleX)
+          const dy0 = Math.round((ty * tilePage - geom.y) * geom.scaleY)
+          const dx1 = Math.round(((tx + 1) * tilePage - geom.x) * geom.scaleX)
+          const dy1 = Math.round(((ty + 1) * tilePage - geom.y) * geom.scaleY)
+          ctx.drawImage(tile.canvas, 0, 0, tile.canvas.width, tile.canvas.height, dx0, dy0, dx1 - dx0, dy1 - dy0)
         }
       }
       // 2) 正在书写的未完成笔迹（不进瓦片）：按页坐标直接叠加在最上面

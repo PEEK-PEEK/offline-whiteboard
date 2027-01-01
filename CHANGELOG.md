@@ -2,6 +2,11 @@
 
 ## 本地未发布修复（待用户体验确认后再发）
 
+- **默认墨迹引擎切换为「SVG 矢量」（消除松笔闪跳、缩放字迹抖动与细白网格缝）**：
+  - 用户实测与合成帧测量证实：Canvas 瓦片模式在松笔切到瓦片位图瞬间墨迹像素面积一次性跳变约 +3.5%（SVG 仅逐帧 +1~2px 自然收笔）；缩放时 Canvas 因瓦片重采样+CSS 二次缩放+React/CSS transform 帧不同步，笔迹位置与线宽呈非单调来回抖动（SVG 每帧单调平滑）；768px 瓦片在非整数缩放比下相邻拼接产生极细网格白线。
+  - 因此默认渲染引擎改为 tldraw 原生 SVG 矢量（新用户与当前配置均默认 `svg`），纯矢量 DOM 由浏览器直接光栅化，从架构上消除上述三类伪影；原生菜单仍保留「墨迹引擎」一键切换 Canvas 瓦片，且局部/整笔擦除在两种模式下均像素级过关（26/26）。
+  - Canvas 瓦片模式同步修复拼接白线：相邻瓦片按共享整数目标像素边界绘制，消除双线性重采样的分数边界缝隙。
+
 - **数位笔「钢笔模式」闪烁 / 写完一笔笔迹被刷新重画（根因修复）**：
   - 根因：旧 `setupPenModeRelease` 在 window 捕获阶段监听 `pointermove`，数位笔抬起/离板瞬间驱动补发的 `pointerType === 'mouse'` 移动事件会立刻把 tldraw 自动开启的 `isPenMode` 关掉；tldraw 随即不再拦截该 mouse move，`inputs.isPen` 变 false，触发 `Drawing` 的 `this.isPen && !inputs.isPen` → `bailToMark`（删掉刚写的整条笔迹）+ `startShape`（用鼠标点重起一笔）——这就是“每写完一笔闪一下、笔一离开数位板就退出钢笔模式、偶尔少一笔”的真凶。
   - 修复：只在真正的**鼠标左键按下且无进行中的手势**时退出 `isPenMode`（保留鼠标随手可切换的便利，笔离板/悬停永不误退）；新增 `setupPenGestureGuard` 锁定手势进行中 `isPen` 一致并过滤非起手 pointerId 的移动/抬起事件；补上 tldraw 原生未监听的 **`pointercancel` 正常收笔**与游离 `isComplete:false` 笔迹兜底烘焙。
