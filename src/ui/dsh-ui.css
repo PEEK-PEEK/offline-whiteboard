@@ -485,3 +485,67 @@ body.dsh-fast-dragging, body.dsh-fast-dragging * {
   cursor: grabbing !important;
   user-select: none !important;
 }
+
+/* ---------- 页面切换器（自定义 PageMenu，替换 tldraw 原生页面下拉） ---------- */
+.dsh-tb-sep { width: 1px; height: 16px; margin: 0 2px; background: var(--wb-border-strong); opacity: .65; flex: none; }
+.dsh-page-wrap { position: relative; display: flex; align-items: center; height: 28px; flex: none; }
+.dsh-page-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 8px;
+  border: 0; border-radius: var(--wb-radius-sm); background: transparent; color: var(--wb-text-2);
+  font: 600 11.5px var(--wb-font); cursor: pointer; white-space: nowrap;
+}
+.dsh-page-btn:hover, .dsh-page-btn.open { background: var(--wb-bg-active); color: var(--wb-text); }
+.dsh-page-btn-name { font-weight: 600; max-width: 128px; overflow: hidden; text-overflow: ellipsis; }
+.dsh-page-btn svg { opacity: .55; flex: none; }
+.dsh-page-btn.open svg { opacity: .85; }
+.dsh-page-pop {
+  position: absolute; left: 0; top: calc(100% + 8px); z-index: 1000;
+  width: 320px; max-height: min(62vh, 460px); display: flex; flex-direction: column; gap: 6px;
+  padding: 10px; background: var(--wb-bg-solid); color: var(--wb-text);
+  border: 1px solid var(--wb-border-strong); border-radius: var(--wb-radius);
+  box-shadow: var(--wb-shadow-pop); font-family: var(--wb-font); cursor: default;
+}
+.dsh-page-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 2px 4px; }
+.dsh-page-head-title { display: flex; align-items: baseline; gap: 6px; }
+.dsh-page-title { font-size: 13px; font-weight: 700; color: var(--wb-text); }
+.dsh-page-count { font: 500 11px var(--wb-mono); color: var(--wb-muted); }
+.dsh-page-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; max-height: min(46vh, 330px); padding-right: 2px; }
+.dsh-page-row { display: flex; align-items: center; gap: 4px; border-radius: var(--wb-radius-sm); }
+.dsh-page-row:hover { background: var(--wb-bg-hover); }
+.dsh-page-row.active { background: var(--wb-bg-active); }
+.dsh-page-pick {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 34px;
+  padding: 0 8px; border: 0; background: transparent; color: var(--wb-text);
+  text-align: left; font: 500 13px var(--wb-font); cursor: pointer; border-radius: var(--wb-radius-sm);
+}
+.dsh-page-idx {
+  flex: none; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 5px; background: var(--wb-bg-subtle); color: var(--wb-muted); font: 500 10.5px var(--wb-mono);
+}
+.dsh-page-row.active .dsh-page-idx { background: var(--wb-accent); color: #fff; }
+.dsh-page-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsh-page-check { flex: none; font-size: 10.5px; color: var(--wb-accent-text); font-weight: 600; }
+.dsh-page-actions { display: flex; align-items: center; gap: 1px; padding-right: 4px; }
+.dsh-page-act {
+  width: 26px; height: 26px; border: 0; border-radius: 5px; background: transparent;
+  color: var(--wb-muted); font-size: 12px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.dsh-page-act:hover { background: var(--wb-bg-active); color: var(--wb-text); }
+.dsh-page-act.dsh-page-del:hover { color: var(--wb-danger); background: var(--wb-danger-soft); }
+.dsh-page-input {
+  flex: 1; min-width: 0; height: 32px; margin: 0 4px; padding: 0 8px;
+  border: 1px solid var(--wb-accent); border-radius: var(--wb-radius-sm);
+  background: var(--wb-bg-input); color: var(--wb-text); font: 500 13px var(--wb-font); outline: none;
+}
+.dsh-page-confirm { display: flex; gap: 3px; padding-right: 4px; }
+.dsh-page-confirm-del {
+  height: 26px; padding: 0 8px; border: 0; border-radius: 5px; background: var(--wb-danger);
+  color: #fff; font: 600 11px var(--wb-font); cursor: pointer; white-space: nowrap;
+}
+.dsh-page-confirm-cancel {
+  height: 26px; padding: 0 6px; border: 0; border-radius: 5px; background: transparent;
+  color: var(--wb-muted); font: 500 11px var(--wb-font); cursor: pointer;
+}
+.dsh-page-confirm-cancel:hover { background: var(--wb-bg-hover); color: var(--wb-text); }
+.dsh-page-foot { padding: 5px 3px 1px; border-top: 1px solid var(--wb-border); font-size: 11px; color: var(--wb-muted); }

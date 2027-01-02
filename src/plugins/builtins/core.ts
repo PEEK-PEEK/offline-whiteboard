@@ -55,6 +55,56 @@ export function registerCorePlugins(api: PluginAPI): void {
         },
       })
       api.registerCommand({
+        id: 'core.new-page',
+        title: '新建页面（当前白板）',
+        description: '在当前白板内新建一个页面并切换过去',
+        icon: '＋',
+        category: '页面',
+        keywords: ['新建', '页面', '新的一页', '分页', 'page'],
+        run: (ctx) => {
+          const ed = ctx.editor
+          if (!ed) return
+          const before = ed.getPages()
+          const names = new Set(before.map((p) => p.name))
+          let n = 1
+          while (names.has(`页面 ${n}`)) n++
+          ed.createPage({ name: `页面 ${n}` })
+          const created = ed.getPages().find((p) => !before.some((b) => b.id === p.id))
+          if (created) ed.setCurrentPage(created.id)
+          ctx.toast('已新建页面')
+        },
+      })
+      api.registerCommand({
+        id: 'core.next-page',
+        title: '切换到下一页',
+        icon: '›',
+        category: '页面',
+        keywords: ['切换', '下一页', '页面', '翻页', 'page'],
+        run: (ctx) => {
+          const ed = ctx.editor
+          if (!ed) return
+          const pages = ed.getPages()
+          if (pages.length < 2) { ctx.toast('当前白板只有一页'); return }
+          const i = pages.findIndex((p) => p.id === ed.getCurrentPageId())
+          ed.setCurrentPage(pages[(i + 1) % pages.length].id)
+        },
+      })
+      api.registerCommand({
+        id: 'core.prev-page',
+        title: '切换到上一页',
+        icon: '‹',
+        category: '页面',
+        keywords: ['切换', '上一页', '页面', '翻页', 'page'],
+        run: (ctx) => {
+          const ed = ctx.editor
+          if (!ed) return
+          const pages = ed.getPages()
+          if (pages.length < 2) { ctx.toast('当前白板只有一页'); return }
+          const i = pages.findIndex((p) => p.id === ed.getCurrentPageId())
+          ed.setCurrentPage(pages[(i - 1 + pages.length) % pages.length].id)
+        },
+      })
+      api.registerCommand({
         id: 'core.bg-cycle',
         title: '切换背景：点阵 / 网格 / 素白',
         icon: '∷',

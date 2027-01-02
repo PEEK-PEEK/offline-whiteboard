@@ -16,7 +16,7 @@ import { EraseShapeUtil, maintainEraseDataOnLoad, flushBoardSeq } from './eraseS
 import { pluginRuntime } from './plugins/runtime'
 import type { AppBridge, PluginAPI } from './plugins/types'
 import { registerBuiltinPlugins } from './plugins/builtins'
-import { CommandPalette, DshMainMenu, PluginPanelHost, useRuntimeVersion } from './commands'
+import { CommandPalette, DshMainMenu, DshPageSwitcher, PluginPanelHost, useRuntimeVersion } from './commands'
 import {
   ERASER_BASE_RADII,
   PartialDrawShapeUtil,
@@ -32,6 +32,7 @@ import {
   type EraserSize,
 } from './partialEraser'
 
+const HiddenPageMenu = () => null
 const DOT_SPACING = 24 // 点阵逻辑间距(px,页面坐标)
 const BOARDS_KEY = 'dsh-boards-v1'
 const BG_KEY = 'dsh-bg-mode-v1'
@@ -2244,7 +2245,7 @@ function App() {
         shapeUtils={SHAPE_UTILS}
         tools={CUSTOM_TOOLS}
         onMount={handleMount}
-        components={{ MainMenu: DshMainMenu, Minimap: DshMinimap }}
+        components={{ MainMenu: DshMainMenu, Minimap: DshMinimap, PageMenu: HiddenPageMenu }}
       />
       {liveEditor && <BoardStateSync editor={liveEditor} applyBgFn={applyBg} />}
       {toolId === 'eraser' && (
@@ -2316,6 +2317,8 @@ function App() {
         </div>
       )}
       <div className="dsh-toolbar" role="toolbar" aria-label="画布快捷工具">
+        <DshPageSwitcher editor={liveEditor} />
+        <span className="dsh-tb-sep" aria-hidden="true" />
         <button
           className="dsh-tb-btn"
           data-testid="dsh-bg-btn"
@@ -2652,6 +2655,7 @@ function App() {
               <div className="dsh-help-sec">入口与主题外观</div>
               <div className="dsh-help-item">左上角三横杠菜单包含：白板与备份、插件管理、命令面板（Ctrl+K）、专注模式、背景样式、墨迹引擎、多人协同、帮助，以及 tldraw 原生编辑与偏好项。</div>
               <div className="dsh-help-item">左上胶囊按钮：背景点阵 / 网格 / 素白循环切换、专注模式（Ctrl+Shift+F 或右上角按钮退出）、实时帧率显示。切换背景与专注状态在菜单、胶囊和原生偏好中保持同步。</div>
+              <div className="dsh-help-item">左上白色气泡栏的页面按钮（当前页名 + ▾）：切换、新建、重命名、删除当前白板内的页面；Ctrl+K 命令面板也可搜索「新建页面 / 下一页 / 上一页」。单页白板不会多出杂项，多页是可选的。</div>
               <div className="dsh-help-item">主题外观：打开「白板与备份…」里的「主题外观」可选 浅色 / 深色 / 跟随系统，所有弹窗与画布同步变色。</div>
 
               <div className="dsh-help-sec">白板列表、备份与数据安全</div>

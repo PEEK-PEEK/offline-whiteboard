@@ -7,7 +7,7 @@ import {
   TldrawUiMenuItem,
   type TLUiMainMenuProps,
 } from 'tldraw'
-import { useEditor, useValue } from 'tldraw'
+import { useEditor, useValue, type Editor } from 'tldraw'
 import { pluginRuntime } from './plugins/runtime'
 import type { CommandDefinition } from './plugins/types'
 import { getRenderMode, setRenderMode, type RenderMode } from './inkCanvas'
@@ -87,6 +87,190 @@ export function DshMainMenu(props: TLUiMainMenuProps) {
         <TldrawUiMenuItem id="dsh-help" label="帮助…" onSelect={() => dispatchUiAction('help')} />
       </TldrawUiMenuGroup>
     </DefaultMainMenu>
+  )
+}
+
+/**
+ * 页面切换器：放在左上白色气泡栏（背景/专注/FPS 那一栏）里，替掉 tldraw 原生 PageMenu，避免重复入口。
+ * 显示「页面 + 当前页名」，点开即可切页、新建、重命名、两步删除；App 直接把 liveEditor 传进来，不依赖 tldraw 菜单上下文。
+ */
+export function DshPageSwitcher({ editor }: { editor: Editor | null }) {
+  const [pages, setPages] = useState<{ id: string; name: string }[]>([])
+  const [currentPageId, setCurrentPageId] = useState('')
+  const [open, setOpen] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editName, setEditName] = useState('')
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const btnRef = useRef<HTMLButtonElement | null>(null)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const cancelEditRef = useRef(false)
+  const currentPage = pages.find((p) => p.id === currentPageId)
+
+  useEffect(() => {
+    if (!editor) { setPages([]); setCurrentPageId(''); return }
+    const sync = () => {
+      const nextPages = editor.getPages().map((p) => ({ id: String(p.id), name: p.name }))
+      setPages((prev) => prev.length === nextPages.length && prev.every((p, i) => p.id === nextPages[i].id && p.name === nextPages[i].name) ? prev : nextPages)
+      const cur = String(editor.getCurrentPageId())
+      setCurrentPageId((prev) => (prev === cur ? prev : cur))
+    }
+    sync()
+    const unsub = editor.store.listen(sync, { scope: 'all', source: 'all' })
+    return () => { try { unsub() } catch {} }
+  }, [editor])
+
+  useEffect(() => {
+    if (open) return
+    setEditingId(null)
+    setPendingDeleteId(null)
+  }, [open])
+
+  useEffect(() => {
+    if (!editingId) return
+    const raf = requestAnimationFrame(() => {
+      try { inputRef.current?.focus(); inputRef.current?.select() } catch {}
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [editingId])
+
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: PointerEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (editingId) {
+        cancelEditRef.current = true
+        setEditingId(null)
+        return
+      }
+      if (pendingDeleteId) { setPendingDeleteId(null); return }
+      setOpen(false)
+      try { btnRef.current?.focus() } catch {}
+    }
+    document.addEventListener('pointerdown', onDown, true)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true)
+      document.removeEventListener('keydown', onKey, true)
+    }
+  }, [open, editingId, pendingDeleteId])
+
+  const startRename = (id: string, name: string) => {
+    cancelEditRef.current = false
+    setPendingDeleteId(null)
+    setEditName(name)
+    setEditingId(id)
+  }
+  const finishRename = () => {
+    if (cancelEditRef.current) { cancelEditRef.current = false; return }
+    if (!editingId || !editor) return
+    const name = editName.trim()
+    const page = editor.getPages().find((p) => String(p.id) === editingId)
+    if (name && page && page.name !== name) editor.renamePage(page.id, name)
+    setEditingId(null)
+  }
+  const createPage = () => {
+    if (!editor) return
+    const before = editor.getPages()
+    const names = new Set(before.map((p) => p.name))
+    let n = 1
+    while (names.has(`页面 ${n}`)) n++
+    editor.createPage({ name: `页面 ${n}` })
+    const created = editor.getPages().find((p) => !before.some((b) => b.id === p.id))
+    if (created) editor.setCurrentPage(created.id)
+    setOpen(false)
+  }
+  const confirmDelete = (id: string) => {
+    if (!editor || editor.getPages().length <= 1) return
+    const page = editor.getPages().find((p) => String(p.id) === id)
+    if (page) editor.deletePage(page.id)
+    setPendingDeleteId(null)
+  }
+  const pickPage = (id: string) => {
+    if (!editor) return
+    const page = editor.getPages().find((p) => String(p.id) === id)
+    if (page) editor.setCurrentPage(page.id)
+    setOpen(false)
+  }
+
+  if (!editor) return null
+  return (
+    <div className="dsh-page-wrap" ref={rootRef}>
+      <button
+        ref={btnRef}
+        type="button"
+        className={'dsh-page-btn' + (open ? ' open' : '')}
+        data-testid="page-menu.button"
+        title={`当前页面：${currentPage?.name || '页面'}（点击切换 / 管理页面）`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <svg className="dsh-page-btn-icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8h-9z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round"/><path d="M9.5 2.5v3h3" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round"/></svg>
+        <span className="dsh-page-btn-name">{currentPage?.name || 'Page 1'}</span>
+        <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>
+      </button>
+      {open && (
+        <div className="dsh-page-pop" role="menu" data-testid="dsh-page-pop">
+          <div className="dsh-page-head">
+            <div className="dsh-page-head-title">
+              <span className="dsh-page-title">页面</span>
+              <span className="dsh-page-count">{pages.length} 页</span>
+            </div>
+            <button type="button" className="dsh-btn dsh-btn-primary dsh-btn-sm" data-testid="dsh-page-new" onClick={createPage}>＋ 新建页面</button>
+          </div>
+          <div className="dsh-page-list">
+            {pages.map((p, idx) => {
+              const active = p.id === currentPageId
+              return (
+                <div key={p.id} className={'dsh-page-row' + (active ? ' active' : '')} data-testid="dsh-page-row">
+                  {editingId === p.id ? (
+                    <input
+                      ref={inputRef}
+                      className="dsh-page-input"
+                      value={editName}
+                      maxLength={40}
+                      aria-label="页面名称"
+                      onChange={(e) => setEditName(e.target.value)}
+                      onBlur={finishRename}
+                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur() } }}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="dsh-page-pick"
+                      onClick={() => pickPage(p.id)}
+                      title={`切换到「${p.name}」`}
+                    >
+                      <span className="dsh-page-idx">{idx + 1}</span>
+                      <span className="dsh-page-name">{p.name}</span>
+                      {active && <span className="dsh-page-check">当前</span>}
+                    </button>
+                  )}
+                  {pendingDeleteId === p.id ? (
+                    <span className="dsh-page-confirm">
+                      <button type="button" className="dsh-page-confirm-del" onClick={() => confirmDelete(p.id)}>确认删除</button>
+                      <button type="button" className="dsh-page-confirm-cancel" onClick={() => setPendingDeleteId(null)}>取消</button>
+                    </span>
+                  ) : (
+                    <span className="dsh-page-actions">
+                      <button type="button" className="dsh-page-act" title="重命名" aria-label={`重命名 ${p.name}`} onClick={() => startRename(p.id, p.name)}>✎</button>
+                      {pages.length > 1 && (
+                        <button type="button" className="dsh-page-act dsh-page-del" title="删除页面" aria-label={`删除 ${p.name}`} onClick={() => { setEditingId(null); setPendingDeleteId(p.id) }}>✕</button>
+                      )}
+                    </span>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          <div className="dsh-page-foot">点击页面即可切换；删除页面会同时删除该页内容</div>
+        </div>
+      )}
+    </div>
   )
 }
 

@@ -1,5 +1,10 @@
 // 构建前补丁（pnpm build 前置步骤：patch-tldraw → tsc --noEmit → vite build → sync-software）
 //
+// 0) 笔锋与跟手（2027-01-02 平衡版）：真实压感笔 thinning 0.80、压感×1.4、压力响应率 0.6、
+//    压力下限 pressureFloor 0.16（轻压不缩成发丝）、起笔 taper strokeWidth×0.45、收笔 taper strokeWidth×2.4；
+//    移除 tldraw「短笔画不套 taper、压力强制抬到 0.5」的提前返回分支，单点/极短笔画也按实际压力套起收锋，
+//    并设最小尖端半径 0.35px：按笔小点 = 拖出笔画起点（WYSIWYG 不闪），起笔/收笔笔锋同时保留。
+//    鼠标模拟压感路径不变。注：pressureRate 曾试 2.5，噪声下会鼓成球/糖葫芦，故 0.6。
 // 1) 笔迹滞后：降低 tldraw 自由笔迹的 streamline 参数（笔尖滞后元凶）
 //    原始: realPressureSettings streamline 0.62 / simulatePressure 0.64-0.74 / highlight 0.5
 //    调低后: 笔尖更跟手（渲染端点滞后减小），曲线仍由 perfect-freehand 平滑
@@ -21,6 +26,9 @@ const TLDRAW_VERSION_PREFIX = 'tldraw@3.15.6'
 const GET_PATH_REL = 'dist-esm/lib/shapes/draw/getPath.mjs'
 const THROTTLE_REL = 'dist-esm/lib/throttle.mjs'
 const EDITOR_REL = 'dist-esm/lib/editor/Editor.mjs'
+const SVG_INK_REL = 'dist-esm/lib/shapes/shared/freehand/svgInk.mjs'
+const STROKE_RADII_REL = 'dist-esm/lib/shapes/shared/freehand/setStrokePointRadii.mjs'
+const GET_STROKE_POINTS_REL = 'dist-esm/lib/shapes/shared/freehand/getStrokePoints.mjs'
 const problems = []
 
 function fail(msg) {
@@ -67,6 +75,22 @@ function findGetPathCandidates() {
   return dedupeExisting(paths)
 }
 
+const REAL_PRESSURE_BLOCK = `const realPressureSettings = (strokeWidth) => {
+  return {
+    size: 1 + strokeWidth * 1.2,
+    thinning: 0.8,
+    streamline: 0.28,
+    smoothing: 0.62,
+    simulatePressure: false,
+    easing: PEN_EASING,
+    pressureScale: 1.4,
+    pressureRate: 0.6,
+    pressureFloor: 0.16,
+    start: { taper: strokeWidth * 0.45 },
+    end: { taper: strokeWidth * 2.4 }
+  };
+};`
+
 function patchGetPath(file) {
   const before = readFileSync(file, 'utf8')
   let src = before
@@ -79,6 +103,8 @@ function patchGetPath(file) {
   )
   // 荧光笔 highlight: 0.5 → 0.3
   src = src.replace(/streamline: 0\.5,/g, 'streamline: 0.3,')
+  // 真实压感笔：增强提按对比与起收笔收锋（taper 随笔宽缩放；现有数据无需迁移，仅渲染参数变化）
+  src = src.replace(/const realPressureSettings = \(strokeWidth\) => \{[\s\S]*?\n\};/, REAL_PRESSURE_BLOCK)
   const changed = src !== before
   if (changed) writeFileSync(file, src)
   return { changed, src }
@@ -101,6 +127,107 @@ function verifyGetPath(file, src) {
     }
   }
   if (scanned === 0) fail(`${file}: 未扫描到任何 streamline 设置，源码结构可能已变化`)
+  // 笔锋参数（真实压感笔路径）
+  if (!src.includes('pressureScale: 1.4,')) fail(`${file}: 未找到 pressureScale: 1.4（笔锋补丁未生效）`)
+  if (!src.includes('pressureRate: 0.6,')) fail(`${file}: 未找到 pressureRate: 0.6（笔锋补丁未生效）`)
+  if (!src.includes('pressureFloor: 0.16,')) fail(`${file}: 未找到 pressureFloor: 0.16（轻压下限补丁未生效）`)
+  if (!src.includes('start: { taper: strokeWidth * 0.45 },')) fail(`${file}: 未找到起笔 taper 参数（起笔笔锋补丁未生效）`)
+  if (!src.includes('end: { taper: strokeWidth * 2.4 }')) fail(`${file}: 未找到收笔 taper 参数（笔锋补丁未生效）`)
+  if (src.includes('pressureRate: 2.5,')) fail(`${file}: 仍残留旧的 pressureRate: 2.5（糖葫芦球状伪影）`)
+  if (!/const realPressureSettings = \(strokeWidth\) => \{[\s\S]*?thinning: 0\.8,[\s\S]*?\n\};/.test(src)) fail(`${file}: realPressureSettings 的 thinning 不是 0.8`)
+  if (/thinning:\s*0\.62\b/.test(src)) fail(`${file}: 仍存在原版真实压感 thinning: 0.62`)
+}
+
+/* ---------------- 1b) svgInk.mjs：放开 start/end.taper 断言（起收笔收锋） ---------------- */
+function findTldrawFreehandCandidates(rel) {
+  const paths = ['node_modules/tldraw/' + rel]
+  for (const d of readPnpmEntries()) {
+    if (d.startsWith(TLDRAW_VERSION_PREFIX)) paths.push(join(PNPM_DIR, d, 'node_modules/tldraw', rel))
+  }
+  return dedupeExisting(paths)
+}
+
+function patchSvgInk(file) {
+  const before = readFileSync(file, 'utf8')
+  let src = before
+  src = src.replace(/  assert\(!start\.taper && !end\.taper, "cap taper not supported here"\);\n/, '')
+  src = src.replace(/  assert\(!start\.easing && !end\.easing, "cap easing not supported here"\);\n/, '')
+  const changed = src !== before
+  if (changed) writeFileSync(file, src)
+  return { changed, src }
+}
+
+function verifySvgInk(file, src) {
+  if (!src.includes('setStrokePointRadii(points, options);')) fail(`${file}: 未找到 setStrokePointRadii 调用，源码结构可能已变化`)
+  if (!src.includes('getStrokeOutlineTracks(strokePoints, options);')) fail(`${file}: 未找到 getStrokeOutlineTracks 调用，源码结构可能已变化`)
+  if (src.includes('cap taper not supported here')) fail(`${file}: 仍存在禁止 taper 的断言（笔锋补丁未生效）`)
+  if (src.includes('cap easing not supported here')) fail(`${file}: 仍存在禁止 taper easing 的断言`)
+}
+
+/* ---------------- 1c) setStrokePointRadii.mjs：真实压感响应率/压力放大 ---------------- */
+function patchSetStrokePointRadii(file) {
+  const before = readFileSync(file, 'utf8')
+  let src = before
+  // 1) 解构与 readPressure：新增可选 pressureFloor（默认 0 保持鼠标/高亮原行为）；
+  //    真实压感笔在 getPath 里设 pressureFloor=0.22，轻压不会缩成发丝，但收笔 taper 仍能收到尖端。
+  const headRe = /  const \{\n    size = 16,[\s\S]*?const \{ easing: taperStartEase = EASINGS\.easeOutQuad \} = start;/
+  const newHead = `  const {
+    size = 16,
+    thinning = 0.5,
+    simulatePressure = true,
+    easing = (t) => t,
+    start = {},
+    end = {},
+    pressureRate = RATE_OF_PRESSURE_CHANGE,
+    pressureScale = 1,
+    pressureFloor = 0
+  } = options;
+  const readPressure = (pressure) => Math.min(1, pressureFloor + (1 - pressureFloor) * Math.min(1, Math.max(0, pressure * pressureScale)));
+  const { easing: taperStartEase = EASINGS.easeOutQuad } = start;`
+  src = src.replace(headRe, newHead)
+  // 2) 移除 tldraw 对真实压感短笔画/单点的提前返回分支（不套 taper、压力强制抬到 0.5）：
+  //    让单点与极短笔画同长笔画一样按实际压力 + 起收笔 taper 计算半径，按笔小点与拖出笔画起点一致（WYSIWYG）。
+  src = src.replace(/  if \(!simulatePressure && totalLength < size\) \{[\s\S]*?\n  \} else \{/, '  {')
+  // 3) 尖端最小半径 0.01 → 0.35px：极小但可见，点一下不会完全消失，也不会有大黑点一拖就缩没的闪动。
+  src = src.replace('strokePoint.radius = Math.max(0.01, strokePoint.radius * Math.min(ts, te));', 'strokePoint.radius = Math.max(0.35, strokePoint.radius * Math.min(ts, te));')
+  src = src.replace('let prevPressure = strokePoints[0].pressure;', 'let prevPressure = readPressure(strokePoints[0].pressure);')
+  src = src.replace('p = min(1, prevPressure + (strokePoint.pressure - prevPressure) * 0.5);', 'p = min(1, prevPressure + (readPressure(strokePoint.pressure) - prevPressure) * 0.5);')
+  src = src.replace('let { pressure } = strokePoint;', 'let pressure = simulatePressure ? strokePoint.pressure : readPressure(strokePoint.pressure);')
+  src = src.replace(/\(sp \* RATE_OF_PRESSURE_CHANGE\)/g, '(sp * pressureRate)')
+  const changed = src !== before
+  if (changed) writeFileSync(file, src)
+  return { changed, src }
+}
+
+function verifySetStrokePointRadii(file, src) {
+  if (!src.includes('pressureRate = RATE_OF_PRESSURE_CHANGE,')) fail(`${file}: 未找到 pressureRate 参数（笔锋补丁未生效）`)
+  if (!src.includes('pressureScale = 1,')) fail(`${file}: 未找到 pressureScale 参数（笔锋补丁未生效）`)
+  if (!src.includes('pressureFloor = 0')) fail(`${file}: 未找到 pressureFloor 参数（轻压下限补丁未生效）`)
+  if (!src.includes('const readPressure = (pressure) => Math.min(1, pressureFloor +')) fail(`${file}: 未找到含 pressureFloor 的 readPressure 映射`)
+  if (src.includes('if (!simulatePressure && totalLength < size)')) fail(`${file}: 仍残留短笔画/单点跳过 taper 的提前返回分支`)
+  if (!src.includes('Math.max(0.35, strokePoint.radius * Math.min(ts, te))')) fail(`${file}: 尖端最小半径 0.35 补丁未生效`)
+  const rateUses = (src.match(/\(sp \* pressureRate\)/g) || []).length
+  if (rateUses < 2) fail(`${file}: pressureRate 使用点数不足（${rateUses}/2）`)
+  if (src.includes('(sp * RATE_OF_PRESSURE_CHANGE)')) fail(`${file}: 仍存在未替换的 RATE_OF_PRESSURE_CHANGE 计算`)
+  if (src.includes('let { pressure } = strokePoint;')) fail(`${file}: 仍存在未放大的原始 pressure 解构`)
+  if (src.includes('Math.max(max2, curr.pressure)')) fail(`${file}: 短笔画分支仍使用未放大 pressure`)
+  if (src.includes('let prevPressure = strokePoints[0].pressure;')) fail(`${file}: 初始 prevPressure 未做压力映射`)
+}
+
+/* ---------------- 1d) getStrokePoints.mjs：单点压力不再强制抬到 0.5（按笔黑点与拖出笔画起点一致） ---------------- */
+function patchGetStrokePoints(file) {
+  const before = readFileSync(file, 'utf8')
+  let src = before
+  src = src.replace('const maxPressureAmongPoints = Math.max(0.5, ...strokePoints.map((s) => s.pressure));', 'const maxPressureAmongPoints = Math.max(...strokePoints.map((s) => s.pressure));')
+  const changed = src !== before
+  if (changed) writeFileSync(file, src)
+  return { changed, src }
+}
+function verifyGetStrokePoints(file, src) {
+  if (!src.includes('const maxPressureAmongPoints = Math.max(...strokePoints.map((s) => s.pressure));')) {
+    fail(`${file}: 单点压力不再强制抬到 0.5 的补丁未生效（按笔黑点会一拖就收缩/消失）`)
+  }
+  if (src.includes('Math.max(0.5, ...strokePoints.map')) fail(`${file}: 仍残留单点压力强制 0.5 下限`)
 }
 
 /* ---------------- 2) throttle.mjs：targetFps 60 → 240 ---------------- */
@@ -573,6 +700,30 @@ if (tlSyncCandidates.length === 0) {
   }
 }
 
+const freehandPatches = [
+  { rel: SVG_INK_REL, patch: patchSvgInk, verify: verifySvgInk, label: 'svgInk.mjs 放开起收笔 taper 断言' },
+  { rel: STROKE_RADII_REL, patch: patchSetStrokePointRadii, verify: verifySetStrokePointRadii, label: 'setStrokePointRadii.mjs 真实压感响应率/压力放大/轻压下限' },
+  { rel: GET_STROKE_POINTS_REL, patch: patchGetStrokePoints, verify: verifyGetStrokePoints, label: 'getStrokePoints.mjs 单点按实际压力（所见即所得）' },
+]
+for (const item of freehandPatches) {
+  const candidates = findTldrawFreehandCandidates(item.rel)
+  if (candidates.length === 0) {
+    fail(`未找到 tldraw freehand 候选文件 ${item.rel}（请确认 pnpm install 已完成，且 tldraw 版本仍为 3.15.6）`)
+    continue
+  }
+  for (const f of candidates) {
+    try {
+      const r = item.patch(f)
+      if (r.changed) patchedFiles++
+      item.verify(f, r.src)
+      verifiedFiles++
+      console.log(`[patch-tldraw] ${item.label} ${r.changed ? '已补丁' : '已是补丁状态'} · 校验通过: ${f}`)
+    } catch (err) {
+      fail(`${f}: 处理异常 ${err?.message || err}`)
+    }
+  }
+}
+
 if (problems.length > 0) {
   logErr('[patch-tldraw] ✗✗✗ 补丁校验失败，终止构建（防止产出未打补丁的 tldraw 包）✗✗✗')
   for (const p of problems) console.error('  ✗ ' + p)
@@ -580,6 +731,6 @@ if (problems.length > 0) {
   console.error('请人工核对 tldraw 的 getPath.mjs / @tldraw/utils throttle.mjs 并同步修正 scripts/patch-tldraw.mjs。')
   process.exit(1)
 } else {
-  console.log(`[patch-tldraw] ✓ 全部生效: streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距；Canvas 模式跳过笔迹 DOM 渲染列表；notVisibleShapes 仅算非墨迹形状；BackToContent Canvas 模式短路；平移/缩放期跳过悬停检测；桌面端跳过跨标签广播；小地图 120ms 节流（落笔期间延后）`)
+  console.log(`[patch-tldraw] ✓ 全部生效: 真实压感笔笔锋（thinning 0.80、压感×1.4、pressureRate 0.6、轻压下限 0.16、起收笔 taper、单点按实际压力）与 streamline 0.62→0.28、0.64-0.74→0.28-0.38、highlight 0.5→0.3；throttle targetFps 60→240；形状 z-index ×4 间距；Canvas 模式跳过笔迹 DOM 渲染列表；notVisibleShapes 仅算非墨迹形状；BackToContent Canvas 模式短路；平移/缩放期跳过悬停检测；桌面端跳过跨标签广播；小地图 120ms 节流（落笔期间延后）`)
   console.log(`[patch-tldraw] ✓ 本次新补丁 ${patchedFiles} 个文件，校验通过 ${verifiedFiles} 个文件（幂等：重复执行安全）`)
 }

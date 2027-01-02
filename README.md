@@ -4,18 +4,20 @@
 >
 > 这是一个完全 **vibecoding** 项目：代码、文档与维护由 AI（DeepSeek Harness）完成，由 PEEK-PEEK 分享出来。如果它对你有用，拿去用或者改就好。
 
-**v1.4.2** · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw/tldraw) 3.15.6（保留 “Made with tldraw” 水印）
+**v1.5.0** · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw/tldraw) 3.15.6（保留 “Made with tldraw” 水印）
 
 ![界面截图（早期版本，仅示意）](docs/screenshot.png)
 
-*上图为早期版本截图（仅作示意）。当前界面：左上角 tldraw 原生三横杠菜单 + 背景 / 专注 / FPS 三个小按钮；三横杠菜单内含白板与备份…、插件管理…、命令面板…（Ctrl+K）、专注模式、切换背景、墨迹引擎切换、多人协同…、帮助…；选中橡皮后右上角出现纯图标橡皮面板。*
+*上图为早期版本截图（仅作示意）。当前界面：左上角 tldraw 原生三横杠菜单 + 白色气泡栏（页面切换 · 背景 / 专注 / FPS）；三横杠菜单内含白板与备份…、插件管理…、命令面板…（Ctrl+K）、专注模式、切换背景、墨迹引擎切换、多人协同…、帮助…；选中橡皮后右上角出现纯图标橡皮面板。*
 
 📖 **完整使用说明书：[docs/使用说明书.md](docs/使用说明书.md)**（启动方式、界面与操作、橡皮、数位笔手势、插件与命令面板、专注模式、多白板、备份恢复、P2P 协同、AI/DSH 集成、排错、构建与已知边界）
 
-## v1.4.2 热修复（2027-01-02）
+## v1.5.0 更新要点（2027-01-02）
 
-- **修复 v1.4.1 缩放回归**：把墨迹渲染引擎 `src/inkCanvas.ts` 恢复为发布前检验之前、你已验收的 `0391054` 版本；修复缩放时整幅内容像被复制/闪动、随光标偏移、清晰化变慢/朦胧感、变清晰瞬间闪频、未渲染区域延迟补出，以及空白区域框选仍能选中的问题。其余 v1.4.1 功能与修复全部保留。
-- **说明**：为恢复已验收的渲染表现，本版撤回了发布前检验对 `inkCanvas.ts` 的部分加固（空白便签/矩形上未完成笔迹的临时层级、非墨迹改尺寸时的 boundsCache 清理、旧擦痕纯 `dshSeq` meta 更新的快速忽略等）；这些不在此热修复范围，后续会逐项在真实大白板上验证后再考虑恢复。
+- **自研墨迹引擎再优化**：空闲时每次 2ms 分帧预热 Path2D / LOD 路径（摊平首次给 2395 条笔迹建路径约 70ms 的集中开销）；极低缩放档（≤0.125）用缓存中心折线 LOD 描边（极密瓦片首次栅格化约 16.7→5ms，≥0.177 档不变）；路径缓存命中不再展开点；擦除遮罩 id 集合按 store 变化惰性缓存；整个绘制帧共享瓦片预算、重瓦片独立成帧；落笔时排序缓存 + bands 复用。真实白板 2 副本（2405 形状）实测：落笔引擎绘制 p50 2.0→1.0ms、p95 2.8→1.7ms（rAF p95 7.0ms，>10ms 1/411）；缩小 0.2526→0.05 rAF max 20.8→13.9ms；高倍缩放段 >10ms 帧 12→3；中键平移引擎 p95 1.1ms；录屏 182 帧无闪空/跳变。
+- **数位笔笔锋与跟手重调**：真实压感笔 `thinning 0.80`、压感 ×1.4、`pressureRate 0.6`、轻压下限 0.16、起笔收锋 0.45×笔宽、收笔收锋 2.4×笔宽；单点与极短笔画按实际压力套起收锋、尖端最小半径 0.35px，按笔小点与拖出笔画起点一致（不再“按下有黑点、一拖就缩没”），同时保留起收笔锋与轻压厚度；鼠标模拟压感不变。
+- **页面切换入口**：新增左上白色气泡栏（背景 / 专注 / FPS 那一栏）的页面切换器（当前页名 + ▾），支持切换、新建、重命名、两步确认删除；隐藏 tldraw 原生 PageMenu 去重；命令面板新增「新建页面 / 下一页 / 上一页」；多页能力保留，单页白板不受影响。
+- **保留**：v1.4.2 热修复（`inkCanvas.ts` 基于已验收的 `0391054` 渲染表现）以及 v1.4.1/v1.4.0 的全部功能与修复。
 
 ## v1.4.1 更新要点
 
@@ -31,7 +33,7 @@
 - **数位笔与鼠标友好**：perfect-freehand 压感笔迹；Windows Ink 桶键/驱动快捷键手势（侧键 1 = 画笔、侧键 2 = 套索框选、两键同按 = 平移、笔尾 = 橡皮）；鼠标与数位笔混用不误退钢笔模式。
 - **非破坏性局部橡皮 + 目标绑定擦痕**：局部擦除保留原笔迹，擦痕绑定目标 `dshTargets` 与相对变换 `dshTf`——移动/缩放被擦笔迹时擦除洞跟随、新笔迹不被老擦痕误擦；整笔擦除先灰显再删除，实心形状内部可命中；单击也能擦，一步撤销；4 档橡皮大小与快速滑动放大开关。
 - **双渲染模式**：默认 Canvas 瓦片墨迹引擎（`src/inkCanvas.ts`，自研瓦片/band 画布/擦痕遮罩），三横杠菜单「墨迹引擎」可一键切换 SVG 矢量（无需刷新）；导出 PNG / SVG / `.tldr`。
-- **多白板与本地备份**：新建/切换/重命名/删除白板；自动备份三代保留（`.json` / `.prev.json` / `.prev2.json`）带空快照保护与恢复上一代；切板/关窗前 flush 持久化队列。JSON 备份不含图片素材二进制（素材在 IndexedDB）。
+- **多白板、多页与本地备份**：新建/切换/重命名/删除白板；左上白色气泡栏的页面切换器可切换、新建、重命名、删除当前白板页面（原生页面能力保留，单页白板不受影响）；自动备份三代保留（`.json` / `.prev.json` / `.prev2.json`）带空快照保护与恢复上一代；切板/关窗前 flush 持久化队列。JSON 备份不含图片素材二进制（素材在 IndexedDB）。
 - **P2P 多人协同（零服务器）**：三横杠菜单 →「多人协同…」，用邀请码/应答码通过 WebRTC DataChannel 点对点同步；白板内容不经任何中转服务器；各自 `Ctrl+Z` 只撤销自己的操作；朋友加入自动新建独立协同板，不覆盖原白板。
 - **AI 实时共画与手写对话（默认关闭）**：开启「AI 协作」后，本机 DSH agent 可通过 MCP 单工具 `whiteboard_canvas` 读写画布、流式共画 `live_draw`、与白板手写实时对话（`companion_start/next/reply/stop`）；关闭时不导出画布、不开放本机实时通道。AI `update`/`delete` 默认只动 AI 自建（`meta.dshAgent`）形状，动用户形状需显式 `allowUserShapes: true`，锁定形状禁动。
 - **可选本地离线识字**：设置面板内一键下载 PP-OCRv4 + ONNX Runtime WASM（下载约 30MB、安装后约 21MB，装到数据目录），纯离线识别中文手写；绿色包默认不含模型文件；空闲自动退出释内存，可卸载。
@@ -39,10 +41,10 @@
 
 ## 下载与快速开始
 
-从 [GitHub Releases](https://github.com/PEEK-PEEK/offline-whiteboard/releases) 下载 v1.4.2：
+从 [GitHub Releases](https://github.com/PEEK-PEEK/offline-whiteboard/releases) 下载 v1.5.0：
 
 ### Windows 绿色版（推荐）
-1. 解压 `offline-whiteboard-v1.4.2-win-x64.zip`（约 111 MB，解压后约 272 MB）。
+1. 解压 `offline-whiteboard-v1.5.0-win-x64.zip`（约 111 MB，解压后约 272 MB）。
 2. 双击 `离线白板\离线白板.exe`，无需安装。
 3. 数据默认保存在 `离线白板\data\`：白板数据库（IndexedDB）、自动备份 `data\backups\`、插件 `data\plugins\`、Agent 导出 `data\agent\`。可在「白板与备份… → 数据存放位置」更改。
 4. 首次启动新版时，如果旧版数据在 `%APPDATA%\离线白板\`，软件会**自动非破坏性复制**到 `data\`，旧文件保留不删。
@@ -50,13 +52,13 @@
 > 若从 Electron 父进程的终端环境启动，请先清除 `ELECTRON_RUN_AS_NODE` 与 `CHROME_CRASHPAD_PIPE_NAME` 两个环境变量；双击启动不受影响。
 
 ### 浏览器单文件版
-双击 `offline-whiteboard-v1.4.2-browser.html`（约 4.1MB，Chrome / Edge），全部资源内联、离线可用。数据保存在浏览器 IndexedDB，与桌面版互不影响；浏览器版保留多标签同步，不含自动磁盘备份与 AI 协作导出。
+双击 `offline-whiteboard-v1.5.0-browser.html`（约 4.1MB，Chrome / Edge），全部资源内联、离线可用。数据保存在浏览器 IndexedDB，与桌面版互不影响；浏览器版保留多标签同步，不含自动磁盘备份与 AI 协作导出。
 
 ### 发布包内容
 | 文件 | 用途 |
 |---|---|
-| `offline-whiteboard-v1.4.2-win-x64.zip` | Windows 绿色版；内含 `离线白板.exe`、`LICENSE`、`LICENSE-离线白板.txt`、`LICENSES.chromium.html`、`NOTICE.md`、`使用说明书.md` 与 `resources/app/` |
-| `offline-whiteboard-v1.4.2-browser.html` | 浏览器单文件版 |
+| `offline-whiteboard-v1.5.0-win-x64.zip` | Windows 绿色版；内含 `离线白板.exe`、`LICENSE`、`LICENSE-离线白板.txt`、`LICENSES.chromium.html`、`NOTICE.md`、`使用说明书.md` 与 `resources/app/` |
+| `offline-whiteboard-v1.5.0-browser.html` | 浏览器单文件版 |
 | `NOTICE.md` / `RELEASE_NOTES.md` / `SHA256SUMS.txt` | 第三方许可与合规说明、版本说明、校验和 |
 
 ## 从源码构建与测试
@@ -68,7 +70,7 @@ pnpm build
 
 `pnpm build` 依次执行 `scripts/patch-tldraw.mjs`（对本地 tldraw 3.15.6 打构建期补丁并做生效断言）→ `tsc --noEmit` → `vite build`（产出单文件 `dist/index.html`）→ `scripts/sync-software.mjs`（同步到 `software/离线白板/resources/app`，并同步说明书、NOTICE、LICENSE）。`tldraw` 精确锁定 `3.15.6`。
 
-回归测试：`node tests/run-all.mjs`（默认调试端口 9223，可用 `WB_DEBUG_PORT` 覆盖；**必须使用隔离实例** `--user-data-dir=<临时目录> --remote-debugging-port=9223` 启动，注意 Windows 保留端口段勿用；测试只在临时新建白板上操作并在结束后恢复白板列表/删除临时板）。当前 **18 套 350 项断言**，覆盖双模式像素级擦除、z 序、长笔防闪、小地图/数位笔、插件/UI、备份安全、P2P 协同、AI 实时共画/手写对话、数据导入/浏览器迁移、中键平移惯性、缩放闪回、背景叠层、整板快速拖动等。`tests/legacy-quarantine/` 为旧危险脚本归档，不运行。
+回归测试：`node tests/run-all.mjs`（默认调试端口 9223，可用 `WB_DEBUG_PORT` 覆盖；**必须使用隔离实例** `--user-data-dir=<临时目录> --remote-debugging-port=9223` 启动，注意 Windows 保留端口段勿用；测试只在临时新建白板上操作并在结束后恢复白板列表/删除临时板）。当前 **18 套 351 项断言**，覆盖双模式像素级擦除、z 序、长笔防闪、小地图/数位笔、插件/UI、备份安全、P2P 协同、AI 实时共画/手写对话、数据导入/浏览器迁移、中键平移惯性、缩放闪回、背景叠层、整板快速拖动等。`tests/legacy-quarantine/` 为旧危险脚本归档，不运行。
 
 ## 许可证与合规
 

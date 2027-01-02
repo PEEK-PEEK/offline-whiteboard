@@ -84,6 +84,22 @@ type InkPaths = {
 }
 
 const pathCache = new WeakMap<object, Map<string, InkPaths>>()
+// 极低缩放（bucket ≤ 0.125）专用的中心折线 Path2D 缓存：与完整轮廓路径分开存放，避免互相挤占缓存。
+// 该档位下 m 号笔迹在瓦片里只有约 0.9px 宽，用统一笔宽描边中心线肉眼几乎无差别，但栅格化快 2~3 倍。
+const lodPathCache = new WeakMap<object, Path2D>()
+// 形状原始点数缓存（按 props 引用）：用于瓦片构建前的成本预估，把重瓦片单独放到独立一帧，避免与其它构建叠加成 20~35ms 帧
+const shapePointCountCache = new WeakMap<object, number>()
+function getShapePointCount(shape: TLShape): number {
+  const props = shape.props as unknown as { segments?: { points?: unknown[] }[] } | undefined
+  if (!props) return 0
+  const cached = shapePointCountCache.get(props as object)
+  if (cached !== undefined) return cached
+  let n = 0
+  const segs = props.segments
+  if (segs) for (let i = 0; i < segs.length; i++) n += segs[i].points?.length || 0
+  shapePointCountCache.set(props as object, n)
+  return n
+}
 let pathHits = 0
 let pathMisses = 0
 
@@ -104,8 +120,8 @@ function themeColorPart(c: ThemeColor | string | undefined, key: 'solid' | 'semi
   return fallback
 }
 
-/** 构建与 DrawShapeSvg 等价的 Path2D（按 props 引用 + zoom/dark 状态缓存） */
-function getInkPaths(shape: TLShape, _zoomLevel: number, dark: boolean): InkPaths | null {
+/** 构建与 DrawShapeSvg 等价的 Path2D（按 props 引用 + zoom/dark 状态缓存）；lowDetail 仅用于极低缩放档的 LOD 描边 */
+function getInkPaths(shape: TLShape, _zoomLevel: number, dark: boolean, lowDetail = false): InkPaths | null {
   const props = shape.props as unknown as {
     segments?: { type: string; points: { x: number; y: number; z?: number }[] }[]
     color?: string
@@ -119,30 +135,52 @@ function getInkPaths(shape: TLShape, _zoomLevel: number, dark: boolean): InkPath
   }
   if (!props?.segments?.length) return null
   if (props.fill === 'pattern') return null
-  const allPoints = getPointsFromSegments(props.segments)
-  if (!allPoints.length) return null
-  const showAsComplete = props.isComplete || props.segments[props.segments.length - 1]?.type === 'straight'
+  const segments = props.segments
+  // 先只统计原始点数做缓存键判断，命中时不再展开全部点（大地图上每次绘制/瓦片构建都省掉逐点 Vec 分配）
+  let rawPointCount = 0
+  for (let i = 0; i < segments.length; i++) rawPointCount += segments[i].points?.length || 0
+  if (!rawPointCount) return null
+  const showAsComplete = props.isComplete || segments[segments.length - 1]?.type === 'straight'
   let sw = ((STROKE_SIZES[props.size || 'm'] ?? 3.5) + 1) * (props.scale || 1)
   // 路径变体不再随缩放切换（原 tldraw 在 zoom<0.5 / <0.2 及 1.5/sw 阈值处切换 forceSolid 与 dotAdjustment）：
   // 那会让每次缩放跨阈值时整批笔迹重建 Path2D（实测一次 400~1100 个 miss，单帧 20~108ms）。
   // 这里始终使用完整自由笔迹路径，缓存只随 dark / 完成态 / 笔宽变化，缩放换档只重建栅格瓦片、不再重建路径。
   const forceSolid = false
   const dotAdjustment = 0.1
-  if (!forceSolid && !props.isPen && props.dash === 'draw' && allPoints.length === 1) {
+  if (!forceSolid && !props.isPen && props.dash === 'draw' && rawPointCount === 1) {
     sw += rng(shape.id)() * (sw / 6)
   }
+  // 极低档 LOD：仅对非闭合填充的自由笔迹生效；单点/闭合填充仍走完整路径，避免丢填充或圆点。
+  const useLod = lowDetail && props.dash === 'draw' && rawPointCount > 1 && !(props.isClosed && props.fill && props.fill !== 'none')
   const zoomKey = (dark ? 4 : 0) | (showAsComplete ? 8 : 0)
-  const propKey = String(zoomKey) + ':' + String(sw)
+  const propKey = (useLod ? 'l' : '') + String(zoomKey) + ':' + String(sw)
   let propMap = pathCache.get(props as unknown as object)
   if (!propMap) { propMap = new Map(); pathCache.set(props as unknown as object, propMap) }
   const cached = propMap.get(propKey)
   if (cached) { pathHits++; return cached }
+  // 只在未命中时展开点（单点数与 getPointsFromSegments 的展开点数判定一致：仅 1 个原始点时为单点）
+  const allPoints = getPointsFromSegments(segments)
+  if (!allPoints.length) return null
   pathMisses++
 
   const theme = getDefaultColorTheme({ isDarkMode: dark })
   const colorKey = (props.color || 'black') as keyof typeof theme
   const themeCol = theme[colorKey]
   const inkColor = themeColorPart(themeCol, 'solid', '#000')
+  if (useLod) {
+    let lod = lodPathCache.get(props as unknown as object)
+    if (!lod) {
+      lod = new Path2D()
+      lod.moveTo(allPoints[0].x, allPoints[0].y)
+      for (let i = 1; i < allPoints.length; i++) lod.lineTo(allPoints[i].x, allPoints[i].y)
+      lodPathCache.set(props as unknown as object, lod)
+    }
+    // 常数笔宽取典型压感笔宽（约 1.15 × 自由笔迹基准 size），在 ≤0.125 档位下仅约 1 个瓦片像素，不承载笔锋细节
+    const lodWidth = (1 + sw * 1.2) * 1.15
+    const result: InkPaths = { ink: lod, inkMode: 'stroke', inkColor, strokeWidth: lodWidth, lineDash: null, isFilledDot: false }
+    propMap.set(propKey, result)
+    return result
+  }
   const options = getFreehandOptions(props, sw, showAsComplete, forceSolid)
   let result: InkPaths
 
@@ -229,6 +267,8 @@ const MAX_TILE_BYTES = 128 * 1024 * 1024
 const GRID_CELL = 512
 const BUCKETS = [0.125, 0.177, 0.25, 0.354, 0.5, 0.707, 1, 1.414, 2, 2.5, 3, 4]
 const TILE_PAD = 12
+// 仅在最粗的瓦片分辨率档（实际显示缩放 ≤0.125）启用 LOD 折线描边：此时中号笔迹在瓦片里不足 1px 宽
+const LOD_BUCKET_MAX = 0.125
 
 function pickBucket(zoom: number, dpr: number): number {
   const want = Math.max(0.01, zoom * dpr)
@@ -329,9 +369,16 @@ class InkEngine {
   private bandInfoSource: TLShape[] | null = null
   private bandInfoRefs: TLShape[] = []
   private bandNonInkInfo = new Map<TLShape, { bounds: Bounds | null; overlap: boolean }>()
-  private lastBandsSource: TLShape[] | null = null
   private lastBandsVp: Bounds | null = null
   private lastBandsResult: BandGroup[] = []
+  // 落笔时 getCurrentPageShapes() 每帧返回新的未排序数组（约 2400 形状排序 ~0.9ms/帧）：
+  // 缓存已按 index 排好的顺序；只要形状 id/index 序列不变（仅未完成笔迹 props 在变），原地更新记录引用，零排序。
+  private sortedShapesCache: TLShape[] = []
+  private sortedShapesPos = new Map<string, number>()
+  private lastRawShapes: TLShape[] = []
+  private lastRawShapeIds: string[] = []
+  private lastRawShapeIndexes: string[] = []
+  private orderChangedFlag = true
   private zCache = new Map<string, number>()
   private zDirty = true
 
@@ -357,6 +404,7 @@ class InkEngine {
   private rebuildPending = false
   // 缩放预算构建期间使用的「带擦除遮罩的笔迹 id」集合（null 表示需要逐笔询问 eraseMasksForDrawShape，例如旧式无目标擦痕）
   private currentMaskedIds: Set<string> | null = null
+  private maskedIdsDirty = true
   // 预算构建仍有未完成瓦片时保持预算模式（即使相机早已停下），避免剩余瓦片突然同步建满产生尖峰
   private pendingBuildActive = false
   // 视口（页面坐标）上次绘制值：用于识别平移等相机变化，平移期也启用瓦片预算
@@ -365,6 +413,13 @@ class InkEngine {
   private lastViewMaxX = NaN
   private lastViewMaxY = NaN
   private lastCameraChangeAt = 0
+  // 空闲时按分帧预算预热完整 Path2D 缓存：避免首次缩小/切板后首次看到大量笔迹时集中构造轮廓造成 60~80ms 单帧卡顿。
+  private warmCursor = 0
+  private warmScheduled = false
+  private warmDone = false
+  private warmDark = false
+  private warmIdleHandle: number | null = null
+  private disposed = false
 
   constructor(editor: Editor) {
     this.editor = editor
@@ -407,6 +462,15 @@ class InkEngine {
     const out = b ? { minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY } : null
     this.boundsCache.set(id, out)
     return out
+  }
+
+  /** 带擦除遮罩的笔迹 id 集合：按 store 变化惰性重算并缓存，避免绘制每条笔迹都重复查询擦除目标（极密瓦片里很可观） */
+  private getMaskedIds(): Set<string> | null {
+    if (this.maskedIdsDirty) {
+      this.currentMaskedIds = this.collectMaskedIds()
+      this.maskedIdsDirty = false
+    }
+    return this.currentMaskedIds
   }
 
   /**
@@ -507,29 +571,77 @@ class InkEngine {
   private getPageShapesInBandOrder(): TLShape[] {
     const ed = this.editor
     const shapes = ed.getCurrentPageShapes()
-    if (shapes.length < 2) return shapes
+    if (shapes.length < 2) { this.orderChangedFlag = true; return shapes }
     const pageId = ed.getCurrentPageId()
     let flat = true
     for (let i = 0; i < shapes.length; i++) {
       if (shapes[i].parentId !== pageId) { flat = false; break }
     }
-    if (flat) {
-      // 扁平页：IndexKey 是可直接字符串比较的 fractional index，等价于 tldraw sortByIndex；
-      // 避免 getCurrentPageShapesSorted() 逐形状 getShape + 递归构造（2400 笔大板每帧省 ~1ms）。
-      shapes.sort((a, b) => (a.index < b.index ? -1 : a.index > b.index ? 1 : 0))
-      return shapes
+    if (!flat) { this.orderChangedFlag = true; return ed.getCurrentPageShapesSorted() }
+    const n = shapes.length
+    const cached = this.sortedShapesCache
+    let sameStructure = cached.length === n
+    if (sameStructure) {
+      // raw 顺序通常稳定（新形状追加在末尾）：逐位比对 id/index 序列，确认集合与顺序都没变
+      const ids = this.lastRawShapeIds, idxs = this.lastRawShapeIndexes
+      for (let i = 0; i < n; i++) {
+        const s = shapes[i]
+        if (s.id !== ids[i] || s.index !== idxs[i]) { sameStructure = false; break }
+      }
     }
-    return ed.getCurrentPageShapesSorted()
+    if (sameStructure) {
+      // 只有记录内容可能变化（落笔时只有未完成笔迹这一条）：把新记录放进已排序序列的对应位置，不排序、不重建 band
+      let dirtyNonIncomplete = false
+      let ok = true
+      const prevRaw = this.lastRawShapes
+      for (let i = 0; i < n; i++) {
+        const cur = shapes[i]
+        if (prevRaw[i] === cur) continue
+        const pos = this.sortedShapesPos.get(cur.id)
+        if (pos === undefined) { ok = false; break }
+        cached[pos] = cur
+        // 未完成笔迹不进 band 边界信息、也不改变 band 成员；其余任何记录变化（完成、移动、非墨迹编辑、擦痕）都保守走完整重算
+        if (!(cur.type === 'draw' && isCanvasInkSupported(cur) && (cur.props as { isComplete?: boolean } | undefined)?.isComplete === false)) {
+          dirtyNonIncomplete = true
+        }
+      }
+      if (ok) {
+        this.lastRawShapes = shapes.slice()
+        if (!dirtyNonIncomplete) {
+          this.orderChangedFlag = false
+          return cached
+        }
+        // 让 computeBands 重新做引用序列校验（cached 数组是原地更新的，不能靠引用不等发现）
+        this.bandInfoSource = null
+        this.orderChangedFlag = true
+        return cached
+      }
+    }
+    // 结构变化（增删/换序/重排 index/切板）：完整排序并重建位置索引
+    const sorted = shapes.slice()
+    sorted.sort((a, b) => (a.index < b.index ? -1 : a.index > b.index ? 1 : 0))
+    this.sortedShapesCache = sorted
+    this.sortedShapesPos.clear()
+    for (let i = 0; i < sorted.length; i++) this.sortedShapesPos.set(sorted[i].id, i)
+    this.lastRawShapes = shapes.slice()
+    this.lastRawShapeIds = new Array(n)
+    this.lastRawShapeIndexes = new Array(n)
+    for (let i = 0; i < n; i++) { this.lastRawShapeIds[i] = shapes[i].id; this.lastRawShapeIndexes[i] = shapes[i].index }
+    this.orderChangedFlag = true
+    return sorted
   }
 
   private computeBands(vpB: Bounds): BandGroup[] {
     const all = this.getPageShapesInBandOrder()
+    let refsChanged = false
     if (all !== this.bandInfoSource) {
-      if (!this.bandInfoRefsMatch(all)) this.rebuildBandBoundaryInfo(all)
+      if (!this.bandInfoRefsMatch(all)) { this.rebuildBandBoundaryInfo(all); refsChanged = true }
       else this.bandInfoSource = all
     }
     const lv = this.lastBandsVp
-    if (all === this.lastBandsSource && lv &&
+    // 落笔期间每帧只有未完成笔迹的 props 在变（不参与 band 边界）：非未完成记录序列未变且视口未变时直接复用上一帧 bands，
+    // 不再每帧重扫 2400+ 形状切 band（仍每帧同步读 store，增删/排序/非墨迹移动都会使记录序列失配并当帧重建）。
+    if (!refsChanged && !this.orderChangedFlag && lv &&
       lv.minX === vpB.minX && lv.minY === vpB.minY && lv.maxX === vpB.maxX && lv.maxY === vpB.maxY) {
       return this.lastBandsResult
     }
@@ -557,7 +669,6 @@ class InkEngine {
       }
     }
     if (cur.length) bands.push({ key: (prevKept || 'start') + '>end', shapes: cur, afterId: prevKept, beforeId: null })
-    this.lastBandsSource = all
     this.lastBandsVp = { minX: vpB.minX, minY: vpB.minY, maxX: vpB.maxX, maxY: vpB.maxY }
     this.lastBandsResult = bands
     return bands
@@ -671,9 +782,18 @@ class InkEngine {
     return out
   }
 
+  /** 估算一张瓦片首次栅格化是否偏重（点数×bucket² 为主、形状数补充）：仅用于预算调度，不影响绘制结果 */
+  private estimateTileHeavy(tileShapes: TLShape[], bucket: number): boolean {
+    if (!tileShapes.length) return false
+    let pts = 0
+    for (let i = 0; i < tileShapes.length; i++) pts += getShapePointCount(tileShapes[i])
+    // 阈值来自真实白板2 实测：bucket .25 的 300+ 形状（~15ms）与 bucket 4 的少数长笔（~14ms）都判重，分开到独立帧构建
+    return pts * bucket * bucket + tileShapes.length * 3 > 1200
+  }
+
   /** 绘制一条带擦除遮罩的笔迹到 scratch 再合成（只擦自身，不穿透其它笔迹）；无遮罩直接画到目标 ctx */
   private drawShapeWithOptionalMasks(ctx: CanvasRenderingContext2D, shape: TLShape, zoom: number, dark: boolean, tileX0: number, tileY0: number, bucket: number) {
-    const paths = getInkPaths(shape, zoom, dark)
+    const paths = getInkPaths(shape, zoom, dark, bucket <= LOD_BUCKET_MAX)
     if (!paths) return
     const m = this.editor.getShapePageTransform(shape.id)
     if (!m) return
@@ -682,8 +802,15 @@ class InkEngine {
       : 1
 
     const legacy = getLegacyMasksOf(shape)
-    const pageMasksLocal = legacy.length ? [] : eraseMasksForDrawShape(this.editor, shape)
-    const masks = legacy.length ? legacy : pageMasksLocal
+    let masks: MaskStroke[]
+    if (legacy.length) masks = legacy
+    else {
+      // 在当前帧的遮罩 id 集合已知且不含本笔迹时，直接跳过逐笔 eraseMasksForDrawShape（省去每条笔迹一次包围盒/擦除索引查询）；
+      // known === null 表示存在旧式无目标擦痕，必须逐笔求值兜底。
+      const known = this.currentMaskedIds
+      if (known !== null && !known.has(String(shape.id))) masks = EMPTY_MASKS
+      else masks = eraseMasksForDrawShape(this.editor, shape)
+    }
     if (!masks.length) {
       ctx.setTransform(bucket * m.a, bucket * m.b, bucket * m.c, bucket * m.d, (m.e - tileX0) * bucket, (m.f - tileY0) * bucket)
       paintPaths(ctx, paths, alpha, false)
@@ -740,10 +867,10 @@ class InkEngine {
     ctx.setTransform(1, 0, 0, 1, 0, 0)
   }
 
-  private drawShapeVectorOnBand(ctx: CanvasRenderingContext2D, shape: TLShape, zoom: number, dark: boolean, grey: boolean) {
+  private drawShapeVectorOnBand(ctx: CanvasRenderingContext2D, shape: TLShape, zoom: number, dark: boolean, grey: boolean, bucket: number) {
     const m = this.editor.getShapePageTransform(shape.id)
     if (!m) return
-    const paths = getInkPaths(shape, zoom, dark)
+    const paths = getInkPaths(shape, zoom, dark, bucket <= LOD_BUCKET_MAX)
     if (!paths) return
     const shapeAlpha = typeof (shape as unknown as { opacity?: number }).opacity === 'number'
       ? (shape as unknown as { opacity: number }).opacity
@@ -791,16 +918,20 @@ class InkEngine {
       // 失效旧瓦片并释放字节计数，下面立即重建
       this.tileBytes -= existing.bytes
       this.tiles.delete(key)
-    } else if (budget && budget.built > 0 && performance.now() > budget.deadline) {
-      // 本帧预算已用完：通常留待下一帧构建（由矢量层兜底）；但视口内的瓦片里一旦含带擦除遮罩的笔迹，
-      // 绝不能落到无遮罩的 drawShapeVectorOnBand（被擦掉的部分会在待建期间闪回），必须强制同步整张建出。
-      // deferMaskedSafe=true 的情形可安全延后：换档重建预构建阶段（旧画布继续显示，不走矢量兜底），
+    } else if (budget && budget.built > 0) {
+      // 本帧预算已用完或本瓦片预估较重：留待下一帧构建（由矢量层兜底）。
+      // 重瓦片只在“本帧第一个新构建”时放行（budget.built === 0），避免 15ms 级首次栅格化与其它瓦片叠加成 20~35ms 长帧；
+      // 轻瓦片继续填满本帧预算。
+      // 但视口内的瓦片里一旦含带擦除遮罩的笔迹，绝不能落到无遮罩的 drawShapeVectorOnBand（被擦掉的部分会在待建期间闪回），
+      // 必须强制同步整张建出。deferMaskedSafe=true 可安全延后：换档重建预构建阶段（旧画布继续显示，不走矢量兜底），
       // 或瓦片完全在视口外（pending 矢量兜底只看视口内笔迹，这些带遮罩笔迹不可见）。
-      if (!deferMaskedSafe && this.tileHasMaskedShape(tileShapes)) {
-        // 继续走下面同步构建
-      } else {
-        budget.deferred = true
-        return null
+      if (performance.now() > budget.deadline || this.estimateTileHeavy(tileShapes, bucket)) {
+        if (!deferMaskedSafe && this.tileHasMaskedShape(tileShapes)) {
+          // 继续走下面同步构建
+        } else {
+          budget.deferred = true
+          return null
+        }
       }
     }
 
@@ -850,6 +981,8 @@ class InkEngine {
   private handleDiff(entry: { changes?: { added?: Record<string, TLShape>; updated?: Record<string, [TLShape, TLShape]>; removed?: Record<string, TLShape> } }) {
     const changes = entry?.changes
     if (!changes) return
+    let warmDirty = false
+    let maskDirty = false
     const invalidateBounds: Array<Bounds | null> = []
     const updatedEntries = changes.updated as Record<string, [TLShape, TLShape]> | undefined
     // 大量对象同时变换（框选全选拖动、整组缩放等）：逐形状查新旧 bounds + 逐形状遍历瓦片代价极高，
@@ -867,10 +1000,12 @@ class InkEngine {
       this.boundsCache.delete(s.id)
       this.zDirty = true
       if (isEraseShape(s)) {
+        maskDirty = true
         this.invalidateEraseBounds(s)
         return
       }
       if (isCanvasInkSupported(s)) {
+        warmDirty = true
         const p = s.props as unknown as { isComplete?: boolean }
         if (p.isComplete === false) return
         this.addHotVec(String(s.id))
@@ -885,10 +1020,12 @@ class InkEngine {
       this.boundsCache.delete(s.id)
       this.zDirty = true
       if (isEraseShape(s)) {
+        maskDirty = true
         this.invalidateEraseBounds(s)
         return
       }
       if (isCanvasInkSupported(s)) {
+        warmDirty = true
         if (!massUpdate) invalidateBounds.push(oldB === undefined ? this.boundsOfRawShape(s) : oldB)
         else massDirty = true
       } else {
@@ -901,6 +1038,7 @@ class InkEngine {
 
     const handleUpdated = (from: TLShape, to: TLShape) => {
       if (!to || to.typeName !== 'shape') return
+      if (isEraseShape(to) || isEraseShape(from) || (from && from.meta !== to.meta)) maskDirty = true
       if (from && from.index !== to.index) this.zDirty = true
       if (isEraseShape(to)) {
         if (!massUpdate) this.invalidateEraseBounds(to)
@@ -910,6 +1048,7 @@ class InkEngine {
       const nowSupported = isCanvasInkSupported(to)
       const wasSupported = isCanvasInkSupported(from)
       if (nowSupported) {
+        warmDirty = true
         // 纯 meta 更新（例如后台补打 dshSeq）不改变像素也不改变 band：直接忽略，避免无谓重建
         if (wasSupported &&
           from.props === to.props && from.x === to.x && from.y === to.y &&
@@ -984,6 +1123,12 @@ class InkEngine {
         this.invalidateTilesInBounds(b)
       }
     }
+    if (warmDirty) {
+      this.warmDone = false
+      this.warmCursor = 0
+      this.scheduleWarm()
+    }
+    if (maskDirty) this.maskedIdsDirty = true
   }
 
   private boundsOfRawShape(s: TLShape): Bounds | null {
@@ -1148,6 +1293,54 @@ class InkEngine {
     stats.bitmapBytes = this.tileBytes
   }
 
+  /* ---------- 空闲路径预热（不改变画面，只为首次缩放/平移提前构造 Path2D） ---------- */
+  private scheduleWarm() {
+    if (this.warmDone || this.warmScheduled || this.disposed || !isInkCanvasEnabled()) return
+    const g = globalThis as unknown as {
+      requestIdleCallback?: (cb: (d: { timeRemaining: () => number }) => void, opts?: { timeout: number }) => number
+    }
+    if (typeof g.requestIdleCallback !== 'function') return
+    this.warmScheduled = true
+    this.warmIdleHandle = g.requestIdleCallback(() => {
+      this.warmScheduled = false
+      this.warmIdleHandle = null
+      this.warmStep()
+    }, { timeout: 900 })
+  }
+
+  private warmStep() {
+    if (this.disposed || !isInkCanvasEnabled()) return
+    const g = globalThis as Record<string, unknown>
+    const now = performance.now()
+    const ed = this.editor
+    // 用户正在交互/落笔/缩放平移/补瓦片时让路；这些状态结束后再找下一个空闲片
+    let busy = this.liveActive || this.hotSet.size > 0 || this.rebuildPending || this.pendingBuildActive ||
+      g.__dshZooming === true || g.__dshMiddlePanning === true || g.__dshFastDragging === true ||
+      now - this.lastZoomChangeAt < 450 || now - this.lastCameraChangeAt < 450
+    try { if (ed.inputs.isPointing || ed.getEditingShapeId()) busy = true } catch {}
+    if (busy) { this.scheduleWarm(); return }
+    const dark = ed.user.getIsDarkMode()
+    if (dark !== this.warmDark) { this.warmDark = dark; this.warmCursor = 0; this.warmDone = false }
+    let shapes: TLShape[]
+    try { shapes = ed.getCurrentPageShapes() } catch { return }
+    if (this.warmCursor > shapes.length) this.warmCursor = 0
+    const t0 = performance.now()
+    let i = this.warmCursor
+    for (; i < shapes.length; i++) {
+      if (performance.now() - t0 > 2.0) break
+      const s = shapes[i]
+      if (!s || s.typeName !== 'shape' || s.type !== 'draw') continue
+      if (!isCanvasInkSupported(s)) continue
+      if ((s.props as { isComplete?: boolean } | undefined)?.isComplete === false) continue
+      getInkPaths(s, 1, dark)
+      // 极低档 LOD 折线路径也一并预热（构造很便宜，避免首次缩小到最粗档时在密瓦片构建里临时创建）
+      getInkPaths(s, 1, dark, true)
+    }
+    this.warmCursor = i
+    if (i >= shapes.length) { this.warmDone = true; this.warmCursor = 0; return }
+    this.scheduleWarm()
+  }
+
   private findHost(): HTMLElement | null {
     return (this.container.querySelector('.tl-html-layer.tl-shapes') as HTMLElement | null) ||
       (this.container.querySelector('.tl-canvas') as HTMLElement | null)
@@ -1284,6 +1477,8 @@ class InkEngine {
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     const zoom = ed.getZoomLevel()
     const dark = ed.user.getIsDarkMode()
+    if (this.warmDone && this.warmDark !== dark) { this.warmDone = false; this.warmCursor = 0 }
+    this.scheduleWarm()
     const wantBucket = pickBucket(zoom, dpr)
     const nowMs = performance.now()
     if (zoom !== this.lastDrawZoom || dpr !== this.lastDrawDpr) {
@@ -1341,8 +1536,8 @@ class InkEngine {
     }
     const bucket = this.bucket
     const zoomingRecently = nowMs - this.lastZoomChangeAt < 350
-    // 仅缩放/换档相关帧需要判断哪些笔迹带擦除遮罩；普通绘制帧不扫描全页
-    this.currentMaskedIds = (this.rebuildPending || zoomingRecently) ? this.collectMaskedIds() : null
+    // 带擦除遮罩的笔迹 id 集合按 store 变化惰性缓存：普通帧零扫描；瓦片构建时未命中集合的笔迹可跳过逐笔擦除查询
+    this.currentMaskedIds = this.getMaskedIds()
     // 空间网格由 ensureBandGrid 每帧按记录引用序列同步校验，不依赖 handleDiff 的异步时序
     if (this.zDirty) { this.zCache.clear(); this.zDirty = false }
     // 每次真正绘制帧同步读取 store 计算当前 bands（与 drawFrame 处于同一 store 时刻，增删笔迹/重排绝不落后一帧）
@@ -1368,10 +1563,16 @@ class InkEngine {
     }
     const cameraRecently = nowMs - this.lastCameraChangeAt < 350
 
+    // 整个 drawFrame 共用一份瓦片构建预算（换档重建与正常补建共用）：换档在本帧内完成后落入正常绘制时，
+    // 不能再重置 built/deadline 而在同一帧继续同步建出多张重瓦片（曾出现 14ms + 6ms 叠成 21ms 的单帧）。
+    const rawTileBudget = (globalThis as Record<string, unknown>).__dshTileBudgetMs
+    const tileBudgetMs = typeof rawTileBudget === 'number' ? rawTileBudget : 3.2
+    let frameBuildBudget: { deadline: number; built: number; deferred: boolean } | null = null
+
     // 换档重建期：只按预算构建新档瓦片，不改动画布；旧画布继续显示旧档栅格（随相机 CSS 缩放）。
     // 先建与当前视口相交的瓦片，视口内全部就绪立刻切换（清晰化不等视口外 pad 区域）；视口外瓦片随后分帧补齐。
     if (this.rebuildPending) {
-      const budget = { deadline: performance.now() + 5.0, built: 0, deferred: false }
+      const budget = (frameBuildBudget = { deadline: performance.now() + 5.0, built: 0, deferred: false })
       let viewportPending = false
       const padCells: Array<{ bg: BandGroup; grid: BandGrid; tx: number; ty: number; vectorOnly: Set<string> }> = []
       for (const bg of bands) {
@@ -1433,10 +1634,8 @@ class InkEngine {
 
     // 缩放进行中（延迟换档期间视口变化让新瓦片进入）启用每帧 ~3.2ms 的瓦片构建预算，待建瓦片的笔迹用矢量兜底；
     // 纯平移/编辑/冷启动则同步建满（不产生逐帧矢量兜底开销）。
-    const rawTileBudget = (globalThis as Record<string, unknown>).__dshTileBudgetMs
-    const tileBudgetMs = typeof rawTileBudget === 'number' ? rawTileBudget : 3.2
     const buildBudget = ((zoomingRecently || cameraRecently || this.pendingBuildActive) && this.tiles.size > 0)
-      ? { deadline: performance.now() + tileBudgetMs, built: 0, deferred: false }
+      ? (frameBuildBudget ?? (frameBuildBudget = { deadline: performance.now() + tileBudgetMs, built: 0, deferred: false }))
       : undefined
     let anyPending = false
 
@@ -1535,12 +1734,18 @@ class InkEngine {
         const outside = bd && (bd.maxX < visB.minX || bd.minX > visB.maxX || bd.maxY < visB.minY || bd.minY > visB.maxY)
         if (outside) { bandCulledCount++; continue }
         bandDrawnCount++
-        if (!vectorOnly.has(s.id)) {
+        let drawShape = s
+        const isVec = vectorOnly.has(s.id)
+        if (!isVec) {
           if (!bandPending || !pendingShapeIds.has(s.id)) continue
           // 视口外（仅位于 pad 预取带内）的待建瓦片无需矢量兜底：不可见，逐帧画它只会浪费主线程
           if (bd && (bd.maxX < vpB.minX || bd.minX > vpB.maxX || bd.maxY < vpB.minY || bd.minY > vpB.maxY)) continue
+        } else {
+          // 未完成笔迹 props 每帧都在变，bands 可能复用上一帧成员；绘制前按 id 取当前 store 记录，保证实时笔迹不落后一帧
+          const fresh = this.editor.getShape(s.id)
+          if (fresh) drawShape = fresh
         }
-        this.drawShapeVectorOnBand(ctx, s, zoom, dark, erasing.has(s.id))
+        this.drawShapeVectorOnBand(ctx, drawShape, zoom, dark, erasing.has(s.id), bucket)
       }
       drawn += bandDrawnCount
       culled += bandCulledCount
@@ -1549,7 +1754,7 @@ class InkEngine {
       if (erasing.size) {
         for (const s of bg.shapes) {
           if (!erasing.has(s.id) || vectorOnly.has(s.id)) continue
-          this.drawShapeVectorOnBand(ctx, s, zoom, dark, true)
+          this.drawShapeVectorOnBand(ctx, s, zoom, dark, true, bucket)
         }
       }
       if (skippable) {
@@ -1578,8 +1783,15 @@ class InkEngine {
   }
 
   dispose() {
+    this.disposed = true
     if (this.rafId) cancelAnimationFrame(this.rafId)
     if (this.bucketCheckTimer != null) { clearTimeout(this.bucketCheckTimer); this.bucketCheckTimer = null }
+    if (this.warmIdleHandle != null) {
+      const g = globalThis as unknown as { cancelIdleCallback?: (id: number) => void }
+      try { if (typeof g.cancelIdleCallback === 'function') g.cancelIdleCallback(this.warmIdleHandle) } catch {}
+      this.warmIdleHandle = null
+    }
+    this.warmScheduled = false
     for (const c of this.bandCanvases) c.remove()
     this.bandCanvases.length = 0
     this.bandGrids.clear()
@@ -1646,6 +1858,7 @@ export function mountInkCanvas(editor: Editor): () => void {
   g.__inkEngine = engine
 
   engine.schedule()
+  engine['scheduleWarm']()
   return () => {
     mounted = false
     syncCanvasModeAtom()
