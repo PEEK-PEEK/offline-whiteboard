@@ -4,13 +4,19 @@
 >
 > 这是一个完全 **vibecoding** 项目：代码、文档与维护由 AI（DeepSeek Harness）完成，由 PEEK-PEEK 分享出来。如果它对你有用，拿去用或者改就好。
 
-**v1.5.0** · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw/tldraw) 3.15.6（保留 “Made with tldraw” 水印）
+**v1.5.1** · Windows x64 · 代码 MIT · 基于 [tldraw](https://github.com/tldraw/tldraw) 3.15.6（保留 “Made with tldraw” 水印）
 
 ![界面截图（早期版本，仅示意）](docs/screenshot.png)
 
 *上图为早期版本截图（仅作示意）。当前界面：左上角 tldraw 原生三横杠菜单 + 白色气泡栏（页面切换 · 背景 / 专注 / FPS）；三横杠菜单内含白板与备份…、插件管理…、命令面板…（Ctrl+K）、专注模式、切换背景、墨迹引擎切换、多人协同…、帮助…；选中橡皮后右上角出现纯图标橡皮面板。*
 
 📖 **完整使用说明书：[docs/使用说明书.md](docs/使用说明书.md)**（启动方式、界面与操作、橡皮、数位笔手势、插件与命令面板、专注模式、多白板、备份恢复、P2P 协同、AI/DSH 集成、排错、构建与已知边界）
+
+## v1.5.1 热修复（2027-01-02）
+
+- **数位笔侧键/笔尾橡皮键切换修复**：不再由我们自定义手势重复处理笔尾/橡皮键（button 5）——此前会与 tldraw 原生「按下切 eraser、松手恢复原工具」冲突，导致松手后工具恢复错乱、偶发失灵/卡住；同时修正侧键松手被 `inputs.isPointing` 误判而延迟或被吞的问题。现在笔尾/橡皮键交给原生处理（按下 eraser、松手恢复原工具），侧键 `buttons 32/64/96` 手势 1~2ms 同步切换并及时恢复。
+- **画笔十字准心稳定显示**：系统/浏览器在笔尖接触时会隐藏原生 CSS 光标，导致频繁落笔/抬笔时准心闪隐；现在画笔工具改用自绘的细十字准心，落笔、移动、抬笔期间持续跟随显示，切到其它工具自动隐藏并恢复原生光标。
+- **回归**：`verify-pen-and-minimap` 新增 5 项断言（B3–B7，共 24 项）；全量回归扩至 **18 套 356 项通过**。真实白板 2 副本（2405 形状）边写 rAF p95 7.1ms、准心持续显示；侧键切换同步耗时约 1–10ms。
 
 ## v1.5.0 更新要点（2027-01-02）
 
@@ -41,10 +47,10 @@
 
 ## 下载与快速开始
 
-从 [GitHub Releases](https://github.com/PEEK-PEEK/offline-whiteboard/releases) 下载 v1.5.0：
+从 [GitHub Releases](https://github.com/PEEK-PEEK/offline-whiteboard/releases) 下载 v1.5.1：
 
 ### Windows 绿色版（推荐）
-1. 解压 `offline-whiteboard-v1.5.0-win-x64.zip`（约 111 MB，解压后约 272 MB）。
+1. 解压 `offline-whiteboard-v1.5.1-win-x64.zip`（约 111 MB，解压后约 272 MB）。
 2. 双击 `离线白板\离线白板.exe`，无需安装。
 3. 数据默认保存在 `离线白板\data\`：白板数据库（IndexedDB）、自动备份 `data\backups\`、插件 `data\plugins\`、Agent 导出 `data\agent\`。可在「白板与备份… → 数据存放位置」更改。
 4. 首次启动新版时，如果旧版数据在 `%APPDATA%\离线白板\`，软件会**自动非破坏性复制**到 `data\`，旧文件保留不删。
@@ -52,13 +58,13 @@
 > 若从 Electron 父进程的终端环境启动，请先清除 `ELECTRON_RUN_AS_NODE` 与 `CHROME_CRASHPAD_PIPE_NAME` 两个环境变量；双击启动不受影响。
 
 ### 浏览器单文件版
-双击 `offline-whiteboard-v1.5.0-browser.html`（约 4.1MB，Chrome / Edge），全部资源内联、离线可用。数据保存在浏览器 IndexedDB，与桌面版互不影响；浏览器版保留多标签同步，不含自动磁盘备份与 AI 协作导出。
+双击 `offline-whiteboard-v1.5.1-browser.html`（约 4.1MB，Chrome / Edge），全部资源内联、离线可用。数据保存在浏览器 IndexedDB，与桌面版互不影响；浏览器版保留多标签同步，不含自动磁盘备份与 AI 协作导出。
 
 ### 发布包内容
 | 文件 | 用途 |
 |---|---|
-| `offline-whiteboard-v1.5.0-win-x64.zip` | Windows 绿色版；内含 `离线白板.exe`、`LICENSE`、`LICENSE-离线白板.txt`、`LICENSES.chromium.html`、`NOTICE.md`、`使用说明书.md` 与 `resources/app/` |
-| `offline-whiteboard-v1.5.0-browser.html` | 浏览器单文件版 |
+| `offline-whiteboard-v1.5.1-win-x64.zip` | Windows 绿色版；内含 `离线白板.exe`、`LICENSE`、`LICENSE-离线白板.txt`、`LICENSES.chromium.html`、`NOTICE.md`、`使用说明书.md` 与 `resources/app/` |
+| `offline-whiteboard-v1.5.1-browser.html` | 浏览器单文件版 |
 | `NOTICE.md` / `RELEASE_NOTES.md` / `SHA256SUMS.txt` | 第三方许可与合规说明、版本说明、校验和 |
 
 ## 从源码构建与测试
@@ -70,7 +76,7 @@ pnpm build
 
 `pnpm build` 依次执行 `scripts/patch-tldraw.mjs`（对本地 tldraw 3.15.6 打构建期补丁并做生效断言）→ `tsc --noEmit` → `vite build`（产出单文件 `dist/index.html`）→ `scripts/sync-software.mjs`（同步到 `software/离线白板/resources/app`，并同步说明书、NOTICE、LICENSE）。`tldraw` 精确锁定 `3.15.6`。
 
-回归测试：`node tests/run-all.mjs`（默认调试端口 9223，可用 `WB_DEBUG_PORT` 覆盖；**必须使用隔离实例** `--user-data-dir=<临时目录> --remote-debugging-port=9223` 启动，注意 Windows 保留端口段勿用；测试只在临时新建白板上操作并在结束后恢复白板列表/删除临时板）。当前 **18 套 351 项断言**，覆盖双模式像素级擦除、z 序、长笔防闪、小地图/数位笔、插件/UI、备份安全、P2P 协同、AI 实时共画/手写对话、数据导入/浏览器迁移、中键平移惯性、缩放闪回、背景叠层、整板快速拖动等。`tests/legacy-quarantine/` 为旧危险脚本归档，不运行。
+回归测试：`node tests/run-all.mjs`（默认调试端口 9223，可用 `WB_DEBUG_PORT` 覆盖；**必须使用隔离实例** `--user-data-dir=<临时目录> --remote-debugging-port=9223` 启动，注意 Windows 保留端口段勿用；测试只在临时新建白板上操作并在结束后恢复白板列表/删除临时板）。当前 **18 套 356 项断言**，覆盖双模式像素级擦除、z 序、长笔防闪、小地图/数位笔、插件/UI、备份安全、P2P 协同、AI 实时共画/手写对话、数据导入/浏览器迁移、中键平移惯性、缩放闪回、背景叠层、整板快速拖动等。`tests/legacy-quarantine/` 为旧危险脚本归档，不运行。
 
 ## 许可证与合规
 

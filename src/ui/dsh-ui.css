@@ -549,3 +549,16 @@ body.dsh-fast-dragging, body.dsh-fast-dragging * {
 }
 .dsh-page-confirm-cancel:hover { background: var(--wb-bg-hover); color: var(--wb-text); }
 .dsh-page-foot { padding: 5px 3px 1px; border-top: 1px solid var(--wb-border); font-size: 11px; color: var(--wb-muted); }
+
+/* 画笔自绘十字准心：替代 tldraw 原生 SVG crosshair，避免笔尖接触/抬起时系统光标隐藏导致准心闪烁 */
+body.dsh-draw-cursor .tl-canvas,
+body.dsh-draw-cursor .tl-canvas * { cursor: none !important; }
+.dsh-draw-crosshair {
+  position: fixed; left: 0; top: 0; width: 18px; height: 18px; pointer-events: none; z-index: 600;
+  opacity: .62; display: none; will-change: transform;
+  background:
+    linear-gradient(var(--dsh-cross, #1b1d21), var(--dsh-cross, #1b1d21)) center / 1.3px 100% no-repeat,
+    linear-gradient(var(--dsh-cross, #1b1d21), var(--dsh-cross, #1b1d21)) center / 100% 1.3px no-repeat;
+  filter: drop-shadow(0 0 0.6px var(--dsh-cross-halo, rgba(255, 255, 255, .95)))
+          drop-shadow(0 0 0.6px var(--dsh-cross-halo, rgba(255, 255, 255, .95)));
+}

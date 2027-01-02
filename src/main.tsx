@@ -613,7 +613,8 @@ function setupPenButtons(editor: Editor): () => void {
   let restingTool = editor.getCurrentToolId()
   let gestureActive = false
   let penMod: PenTool | null = null
-  let eraserHeld = false
+  // 笔尾/橡皮键（button === 5）由 tldraw 原生负责切换/恢复工具；这里只跟踪放行，避免双重切换冲突
+  let nativeEraserHeld = false
   let penTipDown = false
   let lastPenContactAt = 0
   let lastMouseRightDownAt = 0
@@ -632,7 +633,7 @@ function setupPenButtons(editor: Editor): () => void {
     const id = editor.getCurrentToolId()
     if (id !== toolMirror) {
       toolMirror = id
-      if (!gestureActive && penMod == null && !eraserHeld && !ctrlAlt1Down && !ctrlAlt2Down) restingTool = id
+      if (!gestureActive && penMod == null && !nativeEraserHeld && !ctrlAlt1Down && !ctrlAlt2Down) restingTool = id
     }
   }, { scope: 'session' })
   const setToolTracked = (t: string) => {
@@ -641,7 +642,13 @@ function setupPenButtons(editor: Editor): () => void {
   }
 
   const strokeInProgress = () => {
-    try { return editor.inputs.isPointing || editor.getPath().indexOf('draw.drawing') !== -1 } catch { return false }
+    try {
+      const path = String(editor.getPath())
+      if (path.indexOf('.drawing') !== -1) return true
+      // 仅当笔尖确实按下且正在指针交互时才算落笔：侧键/橡皮键 pointerdown 也会让 isPointing=true，
+      // 不能拿 isPointing 单独当“正在写字”，否则松侧键的捕获阶段会被误判并延迟/吞掉手势。
+      return penTipDown && editor.inputs.isPointing
+    } catch { return false }
   }
 
   const keyModNow = (): PenTool | null =>
@@ -666,7 +673,6 @@ function setupPenButtons(editor: Editor): () => void {
   }
 
   const decide = (e: PointerEvent): PenTool | null => {
-    if (eraserHeld) return 'eraser'
     const b = e.buttons
     if ((b & 32) && (b & 64)) return 'hand'
     if (b & 32) return 'draw'
@@ -681,10 +687,17 @@ function setupPenButtons(editor: Editor): () => void {
     }
     if (e.pointerType !== 'pen') return
     if (e.type === 'pointerdown' || (e.type === 'pointermove' && e.buttons !== 0)) lastPenContactAt = performance.now()
-    if (e.type === 'pointerdown' && e.button === 5) eraserHeld = true
-    if ((e.type === 'pointerup' || e.type === 'pointercancel') && (e.button === 5 || e.buttons === 0)) eraserHeld = false
+    if (e.type === 'pointerdown' && e.button === 5) nativeEraserHeld = true
+    if ((e.type === 'pointerup' || e.type === 'pointercancel') && (e.button === 5 || e.buttons === 0)) nativeEraserHeld = false
+    if (e.type === 'pointermove' && e.buttons === 0) nativeEraserHeld = false
     if (e.type === 'pointerdown' && e.button === 0) penTipDown = true
     if ((e.type === 'pointerup' || e.type === 'pointercancel') && (e.button === 0 || e.buttons === 0)) penTipDown = false
+    // 笔尾/橡皮键（button 5）放行给 tldraw 原生逻辑：它会在按下时保存当前工具、切到 eraser，抬起时恢复；
+    // 我们若再自己切一次，会把 tldraw 的 _restoreToolId 记成 eraser，导致松手后工具错乱/卡住/失灵。
+    if (nativeEraserHeld || e.button === 5) {
+      if (penMod != null) { penMod = null; later(applyGesture, 0) }
+      return
+    }
 
     const next = decide(e)
     if (next !== penMod) {
@@ -716,7 +729,7 @@ function setupPenButtons(editor: Editor): () => void {
   const resetModifiers = () => {
     ctrlAlt1Down = false
     ctrlAlt2Down = false
-    eraserHeld = false
+    nativeEraserHeld = false
     penTipDown = false
     penMod = null
     later(applyGesture, 50)
@@ -904,6 +917,83 @@ function setupEraserCursor(editor: Editor): () => void {
     window.removeEventListener('pointerup', onUp, true)
     window.removeEventListener('dsh-middle-pan-state', onPanState as EventListener)
     ring.remove()
+  }
+}
+
+// 画笔十字准心：系统/浏览器在笔尖接触时会隐藏原生 CSS 光标，频繁落笔/抬笔就会看到准心一闪一闪。
+// 改用自绘的固定 DOM 准心（细线、低对比），笔尖接触期间持续跟随真实指针坐标；只在 draw 工具且指针位于画布上时显示。
+function setupDrawCrosshair(editor: Editor): () => void {
+  const container = editor.getContainer()
+  const cross = document.createElement('div')
+  cross.className = 'dsh-draw-crosshair'
+  cross.style.display = 'none'
+  document.body.appendChild(cross)
+  let x = 0
+  let y = 0
+  let inside = false
+  let toolDraw = false
+  let raf = 0
+  let lastTarget: EventTarget | null = null
+  const computeInside = () => {
+    const el = lastTarget as HTMLElement | null
+    inside = !!(toolDraw && el && typeof el.closest === 'function' && el.closest('.tl-canvas') && !el.closest('.tlui-layout'))
+  }
+  const update = () => {
+    const active = toolDraw && inside
+    if (active) {
+      cross.style.display = 'block'
+      cross.style.transform = `translate3d(${(x - 9).toFixed(1)}px, ${(y - 9).toFixed(1)}px, 0)`
+    } else {
+      cross.style.display = 'none'
+    }
+  }
+  const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; update() }) }
+  // 只在 draw 工具下做命中判断（用事件目标而非 elementFromPoint，避免非画笔工具/大板下额外 DOM 命中开销）
+  const onMove = (ev: PointerEvent) => {
+    if (ev.pointerType === 'touch') { inside = false; schedule(); return }
+    lastTarget = ev.target
+    x = ev.clientX
+    y = ev.clientY
+    computeInside()
+    schedule()
+  }
+  const onDown = (ev: PointerEvent) => {
+    if (ev.pointerType === 'touch') return
+    lastTarget = ev.target
+    x = ev.clientX
+    y = ev.clientY
+    computeInside()
+    schedule()
+  }
+  const onLeave = () => { inside = false; schedule() }
+  const onBlur = () => { inside = false; schedule() }
+  const syncTool = () => {
+    toolDraw = editor.getCurrentToolId() === 'draw'
+    document.body.classList.toggle('dsh-draw-cursor', toolDraw)
+    computeInside()
+    try {
+      const dark = editor.user.getIsDarkMode()
+      cross.style.setProperty('--dsh-cross', dark ? '#f3f2ee' : '#1b1d21')
+      cross.style.setProperty('--dsh-cross-halo', dark ? 'rgba(0,0,0,0.75)' : 'rgba(255,255,255,0.95)')
+    } catch {}
+    schedule()
+  }
+  // window 捕获阶段：即使画布在 pointerdown 时 setPointerCapture，准心仍拿到真实坐标
+  window.addEventListener('pointermove', onMove, { capture: true, passive: true })
+  window.addEventListener('pointerdown', onDown, { capture: true, passive: true })
+  container.addEventListener('pointerleave', onLeave)
+  window.addEventListener('blur', onBlur)
+  const unsub = editor.store.listen(syncTool, { scope: 'session' })
+  syncTool()
+  return () => {
+    if (raf) cancelAnimationFrame(raf)
+    unsub()
+    window.removeEventListener('pointermove', onMove, true)
+    window.removeEventListener('pointerdown', onDown, true)
+    container.removeEventListener('pointerleave', onLeave)
+    window.removeEventListener('blur', onBlur)
+    document.body.classList.remove('dsh-draw-cursor')
+    cross.remove()
   }
 }
 
@@ -1505,6 +1595,7 @@ function App() {
     // 注意顺序：必须在 setupDots 之后调用，applyBg 才能查询到 .dsh-dots 并按当前背景设置显隐（grid/plain 时隐藏自定义点阵）
     safeSetup('applyBg', () => { applyBg(editor, bgRef.current) })
     safeSetup('eraserCursor', () => setupEraserCursor(editor))
+    safeSetup('drawCrosshair', () => setupDrawCrosshair(editor))
     safeSetup('penModeRelease', () => setupPenModeRelease(editor))
     safeSetup('penGestureGuard', () => setupPenGestureGuard(editor))
     safeSetup('inkCanvas', () => mountInkCanvas(editor))

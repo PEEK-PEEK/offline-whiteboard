@@ -117,6 +117,41 @@ try {
     await sleep(200)
     expect('B2 真实鼠标左键点击后退出钢笔模式（鼠标可用）', await ev(`window.__editor.getInstanceState().isPenMode`), false)
 
+    // ================= PART A2: 笔尾/侧键切换与画笔十字准心 =================
+    await ev(`window.__editor.setCurrentTool('draw')`); await sleep(200)
+    const keySwitch = JSON.parse(await ev(`(async () => {
+      const ed = window.__editor
+      const origSet = Element.prototype.setPointerCapture, origRel = Element.prototype.releasePointerCapture
+      Element.prototype.setPointerCapture = function(){}; Element.prototype.releasePointerCapture = function(){}
+      const el = document.querySelector('.tl-canvas') || document.querySelector('.tl-container')
+      const fire = (type, init) => el.dispatchEvent(new PointerEvent(type, Object.assign({ pointerType:'pen', bubbles:true, cancelable:true, clientX:500, clientY:350, isPrimary:true, pointerId:11 }, init)))
+      const log = []
+      fire('pointerdown', { buttons:32, button:5, pressure:0.4 }); await new Promise(r=>setTimeout(r,80)); log.push(ed.getCurrentToolId())
+      fire('pointermove', { buttons:32, button:-1, pressure:0.4 }); await new Promise(r=>setTimeout(r,80)); log.push(ed.getCurrentToolId())
+      fire('pointerup', { buttons:0, button:5, pressure:0 }); await new Promise(r=>setTimeout(r,80)); log.push(ed.getCurrentToolId())
+      Element.prototype.setPointerCapture = origSet; Element.prototype.releasePointerCapture = origRel
+      ed.setCurrentTool('draw'); await new Promise(r=>setTimeout(r,60))
+      fire('pointermove', { buttons:64, button:-1 }); await new Promise(r=>setTimeout(r,60)); const afterSelectKey = ed.getCurrentToolId()
+      fire('pointermove', { buttons:0, button:-1 }); await new Promise(r=>setTimeout(r,60)); const released = ed.getCurrentToolId()
+      ed.setCurrentTool('draw')
+      return JSON.stringify({ log, afterSelectKey, released })
+    })()`))
+    expect('B3 笔尾/橡皮键按下切 eraser、抬起恢复 draw（无双切/卡住）', keySwitch.log, ['eraser','eraser','draw'])
+    expect('B4 侧键2(buttons64)按住切 select、松开恢复 draw', [keySwitch.afterSelectKey, keySwitch.released], ['select','draw'])
+    await sleep(150)
+    await mouse('mouseMoved', 520, 360, { pen: true }); await sleep(200)
+    const hoverCross = JSON.parse(await ev(`(()=>{const c=document.querySelector('.dsh-draw-crosshair'); const cv=document.querySelector('.tl-canvas'); return JSON.stringify({ display: c?getComputedStyle(c).display:null, cls: document.body.classList.contains('dsh-draw-cursor'), cursor: cv?getComputedStyle(cv).cursor:null })})()`))
+    expect('B5 画笔工具悬停：自绘十字准心显示且原生十字光标隐藏', hoverCross, { display: 'block', cls: true, cursor: 'none' })
+    await mouse('mousePressed', 520, 360, { pen: true, force: 0.4 }); await sleep(20)
+    await mouse('mouseMoved', 560, 370, { buttons: 1, pen: true, force: 0.4 }); await sleep(40)
+    const drawCross = JSON.parse(await ev(`(()=>{const c=document.querySelector('.dsh-draw-crosshair'); return JSON.stringify({ display: c?getComputedStyle(c).display:null, tool: window.__editor.getCurrentToolId() })})()`))
+    await mouse('mouseReleased', 560, 370, { pen: true, force: 0.05, buttons: 0 }); await sleep(120)
+    const liftCross = await ev(`getComputedStyle(document.querySelector('.dsh-draw-crosshair')).display`)
+    expect('B6 落笔与抬笔期间自绘准心持续显示（不闪隐）', [drawCross.display, liftCross, drawCross.tool], ['block','block','draw'])
+    await ev(`window.__editor.setCurrentTool('select')`); await sleep(160)
+    const selCross = JSON.parse(await ev(`(()=>{const c=document.querySelector('.dsh-draw-crosshair'); const cv=document.querySelector('.tl-canvas'); return JSON.stringify({ display: c?getComputedStyle(c).display:null, cls: document.body.classList.contains('dsh-draw-cursor'), cursor: cv?getComputedStyle(cv).cursor?.slice(0,4):null })})()`))
+    expect('B7 切回选择工具：准心隐藏、原生光标恢复', selCross, { display:'none', cls:false, cursor:'url(' })
+
     // ================= PART B: 小地图只画未被擦掉的墨迹（Canvas 与 SVG 两模式） =================
     async function shotMinimap() {
       const rect = JSON.parse(await ev(`(()=>{const c=document.querySelector('.tlui-minimap canvas');if(!c)return 'null';const r=c.getBoundingClientRect();return JSON.stringify({x:Math.round(r.left),y:Math.round(r.top),width:Math.round(r.width),height:Math.round(r.height)})})()`))
